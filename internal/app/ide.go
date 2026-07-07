@@ -28,7 +28,8 @@ func (a *App) WriteFile(path, content string) error {
 }
 
 // ListDirectory returns the entries in a directory, sorted directories-first then
-// alphabetically. Hidden files/directories (names starting with ".") are skipped.
+// alphabetically. Hidden files (.env, .gitignore, …) are included; only ".git"
+// is skipped since its internals are never edited directly.
 func (a *App) ListDirectory(path string) ([]FileEntry, error) {
 	dirEntries, err := os.ReadDir(path)
 	if err != nil {
@@ -37,7 +38,7 @@ func (a *App) ListDirectory(path string) ([]FileEntry, error) {
 
 	var entries []FileEntry
 	for _, e := range dirEntries {
-		if e.Name()[0] == '.' {
+		if e.Name() == ".git" {
 			continue
 		}
 		entries = append(entries, FileEntry{
