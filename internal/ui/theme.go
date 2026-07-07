@@ -34,7 +34,17 @@ func (tiramisuTheme) Color(name fyne.ThemeColorName, _ fyne.ThemeVariant) color.
 
 func (tiramisuTheme) Font(s fyne.TextStyle) fyne.Resource { return theme.DefaultTheme().Font(s) }
 
+// blankIcon is a fully transparent icon used to suppress the tree's disclosure
+// arrows (folder state is shown by the open/closed folder icons instead). Only
+// the file tree uses MoveDown/NavigateNext, so blanking them is app-safe.
+var blankIcon = fyne.NewStaticResource("blank.svg",
+	[]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`))
+
 func (tiramisuTheme) Icon(n fyne.ThemeIconName) fyne.Resource {
+	switch n {
+	case theme.IconNameMoveDown, theme.IconNameNavigateNext:
+		return blankIcon
+	}
 	return theme.DefaultTheme().Icon(n)
 }
 

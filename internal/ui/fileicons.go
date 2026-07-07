@@ -71,12 +71,12 @@ var iconByExt = map[string]string{
 	"ini": "settings", "conf": "settings", "cfg": "settings", "env": "settings",
 }
 
-// nodeIcon returns the icon resource for a tree node: a folder icon for
-// directories, otherwise a by-name / by-extension match (falling back to a
-// generic file icon).
-func nodeIcon(name string, isDir bool) fyne.Resource {
+// nodeIcon returns the icon resource for a tree node: an (open or closed)
+// folder icon for directories, otherwise a by-name / by-extension match
+// (falling back to a generic file icon).
+func nodeIcon(name string, isDir, open bool) fyne.Resource {
 	if isDir {
-		return loadIcon(folderIconName(name))
+		return loadIcon(folderIconName(name, open))
 	}
 	lower := strings.ToLower(name)
 	if key, ok := iconByName[lower]; ok {
@@ -96,18 +96,22 @@ func nodeIcon(name string, isDir bool) fyne.Resource {
 	return loadIcon("file")
 }
 
-// folderIconName gives a few well-known folders a themed icon.
-func folderIconName(name string) string {
+// folderIconName gives a few well-known folders a themed icon, with an -open
+// variant when the branch is expanded.
+func folderIconName(name string, open bool) string {
+	base := "folder"
 	switch strings.ToLower(name) {
 	case ".git":
-		return "folder-git"
+		base = "folder-git"
 	case "node_modules":
-		return "folder-node"
+		base = "folder-node"
 	case "src", "internal", "cmd", "pkg", "lib":
-		return "folder-src"
+		base = "folder-src"
 	case "dist", "build", "out", "bin":
-		return "folder-dist"
-	default:
-		return "folder"
+		base = "folder-dist"
 	}
+	if open {
+		return base + "-open"
+	}
+	return base
 }

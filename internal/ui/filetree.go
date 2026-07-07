@@ -39,15 +39,17 @@ func (u *UI) newFileTree(root string, onOpen func(path string)) *widget.Tree {
 		img.SetMinSize(fyne.NewSize(16, 16))
 		return container.NewHBox(img, widget.NewLabel("placeholder-name"))
 	}
+	var tree *widget.Tree
 	update := func(id widget.TreeNodeID, branch bool, o fyne.CanvasObject) {
 		row := o.(*fyne.Container)
 		img := row.Objects[0].(*canvas.Image)
 		lbl := row.Objects[1].(*widget.Label)
 		lbl.SetText(baseName(id))
-		img.Resource = nodeIcon(baseName(id), branch)
+		open := branch && tree != nil && tree.IsBranchOpen(id)
+		img.Resource = nodeIcon(baseName(id), branch, open)
 		img.Refresh()
 	}
-	tree := widget.NewTree(childUIDs, isBranch, create, update)
+	tree = widget.NewTree(childUIDs, isBranch, create, update)
 	tree.OnSelected = func(id widget.TreeNodeID) {
 		if id != "" && !u.isDir(id) {
 			onOpen(id)
