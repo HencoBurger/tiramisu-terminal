@@ -1,6 +1,9 @@
 package ui
 
 import (
+	"sort"
+	"strings"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
@@ -33,12 +36,26 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 	provSel := widget.NewSelect(providers, nil)
 	provSel.SetSelected(orDefault(tab.Provider, "claude"))
 
+	// Main, worker, and image models are all picked from the same provider
+	// model list (the worker/image models run on the same provider).
 	modelEntry := widget.NewSelectEntry(nil)
 	modelEntry.SetText(tab.Model)
+	workerEntry := widget.NewSelectEntry(nil)
+	workerEntry.SetText(tab.WorkerModel)
+	imageEntry := widget.NewSelectEntry(nil)
+	imageEntry.SetText(tab.ImageModel)
+
+	// The worker/image lists include a blank first entry so they can be cleared
+	// back to "same as main / none".
+	setOptions := func(opts []string) {
+		modelEntry.SetOptions(opts)
+		workerEntry.SetOptions(append([]string{""}, opts...))
+		imageEntry.SetOptions(append([]string{""}, opts...))
+	}
 
 	loadModels := func(provider string) {
 		if provider == "claude" {
-			modelEntry.SetOptions([]string{"", "sonnet", "opus", "haiku"})
+			setOptions([]string{"", "haiku", "opus", "sonnet"})
 			return
 		}
 		go func() {
@@ -50,16 +67,15 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 			for _, m := range models {
 				opts = append(opts, m.ID)
 			}
-			u.do(func() { modelEntry.SetOptions(opts) })
+			sort.Slice(opts, func(i, j int) bool {
+				return strings.ToLower(opts[i]) < strings.ToLower(opts[j])
+			})
+			u.do(func() { setOptions(opts) })
 		}()
 	}
 	loadModels(provSel.Selected)
 	provSel.OnChanged = loadModels
 
-	workerEntry := widget.NewEntry()
-	workerEntry.SetText(tab.WorkerModel)
-	imageEntry := widget.NewEntry()
-	imageEntry.SetText(tab.ImageModel)
 	effortSel := widget.NewSelect([]string{"", "minimal", "low", "medium", "high", "xhigh"}, nil)
 	effortSel.SetSelected(tab.Effort)
 
