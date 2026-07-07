@@ -31,10 +31,11 @@ const notifyMinDuration = 5 * time.Second
 // a multiline-paste guard, and command-finished notifications (via OSC 133
 // markers injected through PROMPT_COMMAND).
 type terminalPanel struct {
-	ui     *UI
-	tab    *TabState
-	bridge *ptyBridge
-	root   fyne.CanvasObject
+	ui      *UI
+	tab     *TabState
+	bridge  *ptyBridge
+	root    fyne.CanvasObject
+	overlay *fyne.Container // scrollback viewer layer (hidden while live)
 
 	mu         sync.Mutex
 	cmdStarted time.Time
@@ -47,8 +48,30 @@ func newTerminalPanel(u *UI, st *TabState) *terminalPanel {
 	t.bridge.input.onIntercept = t.interceptInput
 	t.bridge.input.onEnter = t.noteCommandStart
 	t.bridge.outputHook = t.scanOutput
-	t.root = container.NewStack(t.bridge.term)
+	t.overlay = container.NewStack()
+	t.overlay.Hide()
+	// The widget drops wheel events; the proxy catches them so wheel-up can
+	// open the scrollback viewer.
+	t.root = container.NewStack(newTermScrollProxy(t.bridge.term, t.onWheel), t.overlay)
 	return t
+}
+
+// onWheel opens the scrollback viewer on wheel-up over the live terminal.
+func (t *terminalPanel) onWheel(up bool) {
+	if !up || t.overlay.Visible() {
+		return
+	}
+	t.overlay.Objects = []fyne.CanvasObject{
+		newScrollbackView(t.ui, t.bridge.snapshotRing(), t.closeScrollback),
+	}
+	t.overlay.Show()
+	t.overlay.Refresh()
+}
+
+func (t *terminalPanel) closeScrollback() {
+	t.overlay.Hide()
+	t.overlay.Objects = nil
+	t.focus()
 }
 
 func (t *terminalPanel) Object() fyne.CanvasObject { return t.root }
