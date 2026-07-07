@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"sync"
@@ -8,6 +9,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 
 	"tiramisu/internal/app"
@@ -253,6 +255,8 @@ type closeConfirmer interface {
 	confirmClose(proceed func())
 }
 
+// closeTab asks the user to confirm before closing any tab. Editor tabs with
+// unsaved changes get a stronger warning; everything else gets a plain confirm.
 func (u *UI) closeTab(idx int) {
 	u.mu.Lock()
 	if idx < 0 || idx >= len(u.tabs) {
@@ -261,11 +265,24 @@ func (u *UI) closeTab(idx int) {
 	}
 	tab := u.tabs[idx]
 	u.mu.Unlock()
-	if cc, ok := tab.content.(closeConfirmer); ok {
-		cc.confirmClose(func() { u.doCloseTab(tab) })
-		return
+
+	message := fmt.Sprintf("Close tab %q?", tab.State.Name)
+	if dc, ok := tab.content.(dirtyChecker); ok && dc.hasUnsavedChanges() {
+		message = fmt.Sprintf("%q has unsaved changes. Close and discard them?", tab.State.Name)
 	}
-	u.doCloseTab(tab)
+	d := dialog.NewConfirm("Close tab", message, func(ok bool) {
+		if ok {
+			u.doCloseTab(tab)
+		}
+	}, u.win)
+	d.SetConfirmText("Close")
+	d.SetDismissText("Keep open")
+	d.Show()
+}
+
+// dirtyChecker lets a tab report unsaved work for a stronger close prompt.
+type dirtyChecker interface {
+	hasUnsavedChanges() bool
 }
 
 // doCloseTab removes a tab by identity (its index may have shifted since a

@@ -8,7 +8,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -190,30 +189,13 @@ func (p *idePanel) persistState() {
 
 // hasDirtyBuffers reports whether nvim has unsaved changes (best-effort; used by
 // the close guard).
-func (p *idePanel) hasDirtyBuffers() bool {
-	if c := p.currentClient(); c != nil {
-		if dirty, err := c.DirtyBuffers(); err == nil {
-			return len(dirty) > 0
-		}
-	}
+// hasUnsavedChanges reports unsaved editor buffers for the close prompt. It
+// reads the autocmd-tracked dirty set only (never a synchronous RPC call), so
+// it can't block the UI goroutine on an unresponsive nvim.
+func (p *idePanel) hasUnsavedChanges() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.dirtySet) > 0
-}
-
-// confirmClose prompts before discarding unsaved editor buffers.
-func (p *idePanel) confirmClose(proceed func()) {
-	if !p.hasDirtyBuffers() {
-		proceed()
-		return
-	}
-	dialog.NewConfirm("Unsaved changes",
-		"This editor has unsaved changes. Close and discard them?",
-		func(ok bool) {
-			if ok {
-				proceed()
-			}
-		}, p.ui.win).Show()
 }
 
 func (p *idePanel) onClose() {
