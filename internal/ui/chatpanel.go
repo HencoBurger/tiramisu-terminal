@@ -89,6 +89,10 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 		command:    c.onCommand,
 		attach:     func() { c.attachClipboardImage(true) },
 		pasteImage: func() { c.attachClipboardImage(false) },
+		stop: func() {
+			c.onCommand("stop")
+			c.systemNote("Run cancelled.")
+		},
 	})
 
 	bottom := container.NewVBox(c.statusLbl, c.formArea, c.input.object())
@@ -284,6 +288,7 @@ func (c *chatPanel) updateMeters() {
 		c.statusLbl.SetText(st)
 		c.statusLbl.Show()
 	}
+	c.input.setBusy(busy)
 	c.updateAgentsButton(activeW, totalW)
 }
 

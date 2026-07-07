@@ -107,6 +107,7 @@ type chatInputCallbacks struct {
 	command    func(action string)
 	attach     func() // attach button (announces if no image found)
 	pasteImage func() // Ctrl+V (silent if no image found)
+	stop       func() // cancel the in-flight run (send button while busy)
 }
 
 // chatInput is the entry + send button + slash-command autocomplete popup.
@@ -117,6 +118,8 @@ type chatInput struct {
 	cb    chatInputCallbacks
 	popup *widget.PopUpMenu
 	chip  *fyne.Container // staged-attachment thumbnail strip
+	send  *widget.Button
+	busy  bool // send button is in stop mode
 
 	// Prompt history for ↑/↓ recall. histIdx == len(history) means "live":
 	// the user is editing draft, not a recalled prompt.
@@ -133,8 +136,15 @@ func newChatInput(u *UI, cb chatInputCallbacks) *chatInput {
 	ci.entry.onHistory = ci.navigateHistory
 	ci.chip = container.NewHBox()
 
-	send := widget.NewButtonWithIcon("", theme.MailSendIcon(), ci.submit)
-	send.Importance = widget.HighImportance
+	ci.send = widget.NewButtonWithIcon("", theme.MailSendIcon(), func() {
+		if ci.busy && ci.cb.stop != nil {
+			ci.cb.stop()
+			return
+		}
+		ci.submit()
+	})
+	ci.send.Importance = widget.HighImportance
+	send := ci.send
 	attach := widget.NewButtonWithIcon("", theme.ContentAddIcon(), func() {
 		if ci.cb.attach != nil {
 			ci.cb.attach()
@@ -186,6 +196,23 @@ func (ci *chatInput) navigateHistory(up bool) (string, bool) {
 	ci.navigating = true
 	defer func() { ci.navigating = false }()
 	return ci.history[ci.histIdx], true
+}
+
+// setBusy switches the send button between send and stop modes. UI goroutine.
+// Enter still submits while busy (messages queue); only the button converts.
+func (ci *chatInput) setBusy(busy bool) {
+	if ci.busy == busy {
+		return
+	}
+	ci.busy = busy
+	if busy {
+		ci.send.SetIcon(theme.MediaStopIcon())
+		ci.send.Importance = widget.DangerImportance
+	} else {
+		ci.send.SetIcon(theme.MailSendIcon())
+		ci.send.Importance = widget.HighImportance
+	}
+	ci.send.Refresh()
 }
 
 // setAttachments renders the staged images as thumbnails, each with a remove
