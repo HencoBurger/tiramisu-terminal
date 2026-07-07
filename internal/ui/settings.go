@@ -72,6 +72,9 @@ func (u *UI) showSettings() {
 		container.NewTabItem("Limits", limits),
 		container.NewTabItem("Providers", secrets),
 	)
+	if session := u.sessionOverridesTab(); session != nil {
+		tabs.Append(session)
+	}
 
 	d := dialog.NewCustomConfirm("Settings", "Save", "Cancel", tabs, func(ok bool) {
 		if !ok {
@@ -96,6 +99,48 @@ func (u *UI) showSettings() {
 	d.Resize(fyne.NewSize(560, 480))
 	d.Show()
 }
+
+// sessionOverridesTab builds the per-window override controls (theme/sound/
+// permission mode). Empty override = fall back to the global default. Saves
+// immediately on change via SaveWindowSession.
+func (u *UI) sessionOverridesTab() *container.TabItem {
+	if u.session == nil {
+		return nil
+	}
+	ws := u.session
+
+	theme := widget.NewSelect([]string{"", "dark", "light"}, func(v string) {
+		ws.ThemeOverride = v
+		u.saveSession()
+	})
+	theme.SetSelected(ws.ThemeOverride)
+	sound := widget.NewSelect([]string{"", "ding", "chime", "pop"}, func(v string) {
+		ws.SoundOverride = v
+		u.saveSession()
+	})
+	sound.SetSelected(ws.SoundOverride)
+	perm := widget.NewSelect([]string{"", "acceptEdits", "bypassPermissions"}, func(v string) {
+		ws.PermModeOverride = v
+		u.saveSession()
+	})
+	perm.SetSelected(ws.PermModeOverride)
+	workdir := widget.NewEntry()
+	workdir.SetText(ws.DefaultWorkDir)
+	workdir.OnChanged = func(v string) { ws.DefaultWorkDir = v; u.saveSession() }
+
+	form := labeledForm(
+		formRow{"Theme override", theme},
+		formRow{"Sound override", sound},
+		formRow{"Permission override", perm},
+		formRow{"Default work dir", workdir},
+	)
+	return container.NewTabItem("This session", form)
+}
+
+// saveSession persists override changes. It routes through the debounced save
+// so the current tab list is included (SaveWindowSession would otherwise write
+// the session's stale Tabs field and clobber live tab state).
+func (u *UI) saveSession() { u.scheduleSave() }
 
 // providerModels fetches the model list for a provider (used by the model picker).
 func (u *UI) providerModels(provider string) ([]app.ModelInfo, error) {

@@ -59,18 +59,37 @@ type chatInput struct {
 	root     *fyne.Container
 	onSubmit func(text string)
 	onCmd    func(action string)
+	onAttach func()
 	popup    *widget.PopUpMenu
+	chip     *widget.Label
 }
 
-func newChatInput(u *UI, onSubmit func(text string), onCmd func(action string)) *chatInput {
-	ci := &chatInput{ui: u, onSubmit: onSubmit, onCmd: onCmd}
+func newChatInput(u *UI, onSubmit func(text string), onCmd func(action string), onAttach func()) *chatInput {
+	ci := &chatInput{ui: u, onSubmit: onSubmit, onCmd: onCmd, onAttach: onAttach}
 	ci.entry = newChatEntry(ci.submit)
 	ci.entry.OnChanged = ci.onChanged
+	ci.chip = widget.NewLabel("")
 
 	send := widget.NewButtonWithIcon("", theme.MailSendIcon(), ci.submit)
 	send.Importance = widget.HighImportance
-	ci.root = container.NewBorder(nil, nil, nil, send, ci.entry)
+	attach := widget.NewButtonWithIcon("", theme.ContentAddIcon(), func() {
+		if ci.onAttach != nil {
+			ci.onAttach()
+		}
+	})
+	attach.Importance = widget.LowImportance
+	row := container.NewBorder(nil, nil, attach, send, ci.entry)
+	ci.root = container.NewVBox(ci.chip, row)
 	return ci
+}
+
+// setAttachmentCount updates the attached-image chip.
+func (ci *chatInput) setAttachmentCount(n int) {
+	if n == 0 {
+		ci.chip.SetText("")
+	} else {
+		ci.chip.SetText("📎 " + itoa(n) + " image(s) attached")
+	}
 }
 
 func (ci *chatInput) object() fyne.CanvasObject { return ci.root }

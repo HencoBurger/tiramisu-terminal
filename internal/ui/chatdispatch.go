@@ -23,7 +23,10 @@ func (c *chatPanel) onSubmit(text string) {
 		return
 	}
 	busy := c.isBusy()
-	msg := c.tab.addMessage(&ChatMessage{Role: "user", Content: text, Queued: busy})
+	images := c.pendingImages
+	c.pendingImages = nil
+	c.input.setAttachmentCount(0)
+	msg := c.tab.addMessage(&ChatMessage{Role: "user", Content: text, Images: images, Queued: busy})
 
 	// Auto-name on the first user message.
 	if c.countUserMessages() == 1 {
@@ -32,16 +35,16 @@ func (c *chatPanel) onSubmit(text string) {
 	}
 
 	if busy {
-		c.queue = append(c.queue, queuedMsg{text: text, msgID: msg.ID})
+		c.queue = append(c.queue, queuedMsg{text: text, images: images, msgID: msg.ID})
 		c.markDirty()
 		return
 	}
-	c.dispatch(text)
+	c.dispatch(text, images)
 	c.markDirty()
 }
 
 // dispatch sends one message to the correct backend and flips the tab busy.
-func (c *chatPanel) dispatch(text string) {
+func (c *chatPanel) dispatch(text string, images []string) {
 	c.beginRunStats()
 	c.tab.setStatus(StatusThink)
 
@@ -54,9 +57,9 @@ func (c *chatPanel) dispatch(text string) {
 		hasAssistant := c.hasAssistantMessage()
 		var err error
 		if hasAssistant {
-			err = c.ui.app.AgentSend(c.tab.ID, provider, c.tab.Model, c.tab.WorkerModel, c.tab.ImageModel, c.tab.WorkDir, text, nil, c.tab.Mode, c.tab.Effort)
+			err = c.ui.app.AgentSend(c.tab.ID, provider, c.tab.Model, c.tab.WorkerModel, c.tab.ImageModel, c.tab.WorkDir, text, images, c.tab.Mode, c.tab.Effort)
 		} else {
-			err = c.ui.app.AgentStart(c.tab.ID, provider, c.tab.Model, c.tab.WorkerModel, c.tab.ImageModel, c.tab.WorkDir, text, nil, c.tab.Mode, c.tab.Effort)
+			err = c.ui.app.AgentStart(c.tab.ID, provider, c.tab.Model, c.tab.WorkerModel, c.tab.ImageModel, c.tab.WorkDir, text, images, c.tab.Mode, c.tab.Effort)
 		}
 		if err != nil {
 			c.dispatchFailed(err)
@@ -103,7 +106,7 @@ func (c *chatPanel) drainQueue() {
 		}
 	}
 	c.tab.mu.Unlock()
-	c.dispatch(next.text)
+	c.dispatch(next.text, next.images)
 	c.markDirty()
 }
 

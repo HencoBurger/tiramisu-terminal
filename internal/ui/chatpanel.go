@@ -34,7 +34,8 @@ type chatPanel struct {
 	dirty    bool
 	throttle *time.Timer
 
-	queue []queuedMsg
+	queue         []queuedMsg
+	pendingImages []string
 }
 
 type queuedMsg struct {
@@ -56,7 +57,7 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 	header := container.NewBorder(nil, nil,
 		c.buildHeaderLeft(), c.meterLbl, widget.NewLabel(""))
 
-	c.input = newChatInput(u, c.onSubmit, c.onCommand)
+	c.input = newChatInput(u, c.onSubmit, c.onCommand, c.attachClipboardImage)
 
 	bottom := container.NewVBox(c.statusLbl, c.formArea, c.input.object())
 	c.root = container.NewBorder(header, bottom, nil, nil, c.scroll)
@@ -280,6 +281,23 @@ func (c *chatPanel) assistantLabel() string {
 		return c.tab.Model
 	}
 	return titleCase(p)
+}
+
+// attachClipboardImage pulls an image from the clipboard (via the pure-Go
+// xclip/wl-paste helper) and stages it for the next message. Claude CLI ignores
+// images; only native vision models consume them.
+func (c *chatPanel) attachClipboardImage() {
+	dataURL, err := c.ui.app.GetClipboardImage()
+	if err != nil || dataURL == "" {
+		c.systemNote("No image found on the clipboard.")
+		return
+	}
+	if c.tab.Provider == "" || c.tab.Provider == "claude" {
+		c.systemNote("Images are only supported by Ollama/OpenRouter vision models, not Claude CLI.")
+		return
+	}
+	c.pendingImages = append(c.pendingImages, dataURL)
+	c.input.setAttachmentCount(len(c.pendingImages))
 }
 
 func (c *chatPanel) systemNote(text string) {
