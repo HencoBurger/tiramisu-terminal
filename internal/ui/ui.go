@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"os"
 	"regexp"
 	"sync"
 	"time"
@@ -76,7 +77,22 @@ func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
 func (u *UI) do(fn func()) { fyne.Do(fn) }
 
 // Start shows the session picker, then the main tab shell once a session loads.
+// TIRAMISU_DEV_TAB={chat|terminal|ide} skips the picker and opens a scratch
+// session with one tab of that type — a dev/testing shortcut, not used in
+// normal runs.
 func (u *UI) Start() {
+	if typ := os.Getenv("TIRAMISU_DEV_TAB"); typ != "" {
+		ws, err := u.app.CreateWindowSession("dev")
+		if err == nil {
+			u.enterSession(&ws)
+			tab := u.addTab(typ, os.Getenv("TIRAMISU_DEV_WORKDIR"), "")
+			if cmd := os.Getenv("TIRAMISU_DEV_CMD"); cmd != "" {
+				tab.State.InitialCommand = cmd
+			}
+			u.win.ShowAndRun()
+			return
+		}
+	}
 	u.showSessionPicker()
 	u.win.ShowAndRun()
 }
