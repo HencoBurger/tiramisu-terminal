@@ -58,6 +58,7 @@ func (c *chatPanel) dispatch(text string, images []string) {
 		models := app.AgentModels{
 			Model:  c.tab.Model,
 			Worker: c.tab.WorkerModel,
+			Vision: c.tab.VisionModel,
 			Image:  c.tab.ImageModel,
 			Video:  c.tab.VideoModel,
 			Effort: c.tab.Effort,

@@ -31,6 +31,7 @@ type TabConfig struct {
 	Model         string `json:"model"`
 	Provider      string `json:"provider,omitempty"`
 	WorkerModel   string `json:"workerModel,omitempty"`
+	VisionModel   string `json:"visionModel,omitempty"`
 	ImageModel    string `json:"imageModel,omitempty"`
 	VideoModel    string `json:"videoModel,omitempty"`
 	Effort        string `json:"effort,omitempty"`

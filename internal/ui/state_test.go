@@ -21,6 +21,7 @@ func TestTabConfigRoundTrip(t *testing.T) {
 		Model:         "opus",
 		Provider:      "openrouter",
 		WorkerModel:   "haiku",
+		VisionModel:   "qwen-vl",
 		ImageModel:    "sdxl",
 		VideoModel:    "veo",
 		Effort:        "high",

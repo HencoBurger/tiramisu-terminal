@@ -111,9 +111,10 @@ type AgentSession struct {
 	Provider    string
 	Model       string
 	WorkerModel string
-	// ImageModel is an image-capable model with two roles ("" = neither):
-	// describing image attachments for a main model without vision
-	// (resolveImageTurns), and powering the generate_image tool.
+	// VisionModel describes image attachments for a main model without
+	// vision (resolveImageTurns; "" = pass images through unchanged).
+	VisionModel string
+	// ImageModel powers the generate_image tool ("" = tool not offered).
 	ImageModel string
 	// VideoModel powers the generate_video tool ("" = tool not offered).
 	VideoModel string
@@ -334,7 +335,8 @@ func (a *App) isProtectedPath(p string) bool {
 type AgentModels struct {
 	Model  string
 	Worker string
-	Image  string
+	Vision string // describes image attachments (image input capability)
+	Image  string // generates images (image output capability)
 	Video  string
 	Effort string
 }
@@ -399,6 +401,7 @@ func (a *App) startAgentRun(tabID, provider string, m AgentModels, workDir strin
 		Provider:    provider,
 		Model:       m.Model,
 		WorkerModel: m.Worker,
+		VisionModel: m.Vision,
 		ImageModel:  m.Image,
 		VideoModel:  m.Video,
 		Effort:      m.Effort,
@@ -739,7 +742,12 @@ func (a *App) resolveImageTurns(ctx context.Context, session *AgentSession) {
 	if supported, known := a.modelSupportsImages(session.Provider, session.Model); known && supported {
 		return // main model sees images natively — nothing to do
 	}
-	imgModel := session.ImageModel
+	// Prefer the dedicated vision model; fall back to the image (generation)
+	// model for configs from before the two roles were split.
+	imgModel := session.VisionModel
+	if imgModel == "" {
+		imgModel = session.ImageModel
+	}
 	if imgModel == "" || imgModel == session.Model {
 		return // no translator configured — pass through as before
 	}

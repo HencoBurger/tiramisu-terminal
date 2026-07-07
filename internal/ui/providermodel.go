@@ -40,19 +40,22 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 	// model list (the worker/image models run on the same provider).
 	modelEntry := newModelEntry(tab.Model)
 	workerEntry := newModelEntry(tab.WorkerModel)
+	visionEntry := newModelEntry(tab.VisionModel)
 	imageEntry := newModelEntry(tab.ImageModel)
 	videoEntry := newModelEntry(tab.VideoModel)
 
-	// Each list is capability-scoped: main/worker get chat models, the image
-	// and video lists only models that can *generate* those (per OpenRouter's
-	// output_modalities; Ollama reports none, so its lists are unfiltered).
-	// The helper lists include a blank first entry so they can be cleared back
-	// to "same as main / none". All entries accept free text and filter their
-	// dropdown as you type.
+	// Each list is capability-scoped: main/worker get chat models, vision gets
+	// models with image *input* (describing attachments), image/video get
+	// models that *generate* those (OpenRouter output_modalities; Ollama
+	// reports no capability data, so its lists stay unfiltered). The helper
+	// lists include a blank first entry so they can be cleared back to "same
+	// as main / none". All entries accept free text and filter their dropdown
+	// as you type.
 	loadModels := func(provider string) {
 		if provider == "claude" {
 			modelEntry.setAll([]string{"", "haiku", "opus", "sonnet"})
 			workerEntry.setAll(nil)
+			visionEntry.setAll(nil)
 			imageEntry.setAll(nil)
 			videoEntry.setAll(nil)
 			return
@@ -65,24 +68,28 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 			sort.Slice(models, func(i, j int) bool {
 				return strings.ToLower(models[i].ID) < strings.ToLower(models[j].ID)
 			})
-			var chat, image, video []string
+			var chat, vision, image, video []string
 			anyCaps := false
 			for _, m := range models {
 				chat = append(chat, m.ID)
+				if m.SupportsImages {
+					vision = append(vision, m.ID)
+				}
 				if m.OutputsImages {
 					image = append(image, m.ID)
 				}
 				if m.OutputsVideo {
 					video = append(video, m.ID)
 				}
-				anyCaps = anyCaps || m.OutputsImages || m.OutputsVideo
+				anyCaps = anyCaps || m.SupportsImages || m.OutputsImages || m.OutputsVideo
 			}
 			if !anyCaps {
-				image, video = chat, chat // no capability data (Ollama): don't over-filter
+				vision, image, video = chat, chat, chat // no capability data (Ollama): don't over-filter
 			}
 			u.do(func() {
 				modelEntry.setAll(chat)
 				workerEntry.setAll(append([]string{""}, chat...))
+				visionEntry.setAll(append([]string{""}, vision...))
 				imageEntry.setAll(append([]string{""}, image...))
 				videoEntry.setAll(append([]string{""}, video...))
 			})
@@ -98,8 +105,9 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 		formRow{"Provider", provSel},
 		formRow{"Model", modelEntry},
 		formRow{"Worker model", workerEntry},
-		formRow{"Image model", imageEntry},
-		formRow{"Video model", videoEntry},
+		formRow{"Vision model (describe)", visionEntry},
+		formRow{"Image model (generate)", imageEntry},
+		formRow{"Video model (generate)", videoEntry},
 		formRow{"Reasoning effort", effortSel},
 	)
 	d := dialog.NewCustomConfirm("Provider & model", "Apply", "Cancel", form, func(ok bool) {
@@ -109,6 +117,7 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 		tab.Provider = provSel.Selected
 		tab.Model = modelEntry.Text
 		tab.WorkerModel = workerEntry.Text
+		tab.VisionModel = visionEntry.Text
 		tab.ImageModel = imageEntry.Text
 		tab.VideoModel = videoEntry.Text
 		tab.Effort = effortSel.Selected

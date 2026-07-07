@@ -62,7 +62,8 @@ type TabState struct {
 	Provider     string // "" | "claude" | "ollama" | "openrouter"
 	Model        string
 	WorkerModel  string
-	ImageModel   string
+	VisionModel  string // describes attached images (image input)
+	ImageModel   string // generates images (image output)
 	VideoModel   string
 	Effort       string
 	ShellProfile string // terminal tabs: named ShellProfile to launch
@@ -146,6 +147,7 @@ func (t *TabState) toConfig() app.TabConfig {
 		Model:         t.Model,
 		Provider:      t.Provider,
 		WorkerModel:   t.WorkerModel,
+		VisionModel:   t.VisionModel,
 		ImageModel:    t.ImageModel,
 		VideoModel:    t.VideoModel,
 		Effort:        t.Effort,
@@ -170,6 +172,7 @@ func tabFromConfig(c app.TabConfig) *TabState {
 		Provider:     c.Provider,
 		Model:        c.Model,
 		WorkerModel:  c.WorkerModel,
+		VisionModel:  c.VisionModel,
 		ImageModel:   c.ImageModel,
 		VideoModel:   c.VideoModel,
 		Effort:       c.Effort,
