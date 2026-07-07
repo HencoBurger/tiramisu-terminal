@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/base64"
 	"image/color"
+	"os/exec"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -11,6 +12,11 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
+
+// openExternally hands a file to the desktop's default application.
+func openExternally(path string) {
+	_ = exec.Command("xdg-open", path).Start()
+}
 
 // msgView renders one ChatMessage as a tinted card with a colored speaker
 // accent bar and a bold header, so who-said-what is obvious at a glance. The
@@ -92,11 +98,23 @@ func (v *msgView) update() {
 			v.body.Add(img)
 		}
 	}
+	for _, path := range m.Videos {
+		v.body.Add(videoRow(path))
+	}
 
 	for i := range m.Tools {
 		v.body.Add(newToolBlock(&m.Tools[i]))
 	}
 	v.body.Refresh()
+}
+
+// videoRow renders a generated video as a play button (Fyne has no inline
+// video playback; this opens the system player) plus the file name.
+func videoRow(path string) fyne.CanvasObject {
+	btn := widget.NewButtonWithIcon("Play "+baseName(path), theme.MediaPlayIcon(), func() {
+		openExternally(path)
+	})
+	return container.NewHBox(btn)
 }
 
 // imageFromRef renders an image reference — a data URL (user attachments) or

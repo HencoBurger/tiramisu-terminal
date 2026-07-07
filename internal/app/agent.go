@@ -115,6 +115,8 @@ type AgentSession struct {
 	// describing image attachments for a main model without vision
 	// (resolveImageTurns), and powering the generate_image tool.
 	ImageModel string
+	// VideoModel powers the generate_video tool ("" = tool not offered).
+	VideoModel string
 	// Effort is the reasoning effort for the main model ("" = provider default;
 	// e.g. minimal/low/medium/high/xhigh where the model supports it).
 	Effort  string
@@ -327,19 +329,29 @@ func (a *App) isProtectedPath(p string) bool {
 	return ap == sp
 }
 
+// AgentModels bundles a tab's model selection for a native run: the main
+// model plus the optional helper models and reasoning effort.
+type AgentModels struct {
+	Model  string
+	Worker string
+	Image  string
+	Video  string
+	Effort string
+}
+
 // AgentStart begins a fresh native-provider conversation in a tab.
-func (a *App) AgentStart(tabID, provider, model, workerModel, imageModel, workDir, prompt string, images []string, mode, effort string) error {
+func (a *App) AgentStart(tabID, provider string, m AgentModels, workDir, prompt string, images []string, mode string) error {
 	a.stopAgentForTab(tabID)
 	history := []ChatTurn{
 		{Role: "user", Content: prompt, Images: images},
 	}
-	a.startAgentRun(tabID, provider, model, workerModel, imageModel, workDir, history, mode, effort)
+	a.startAgentRun(tabID, provider, m, workDir, history, mode)
 	return nil
 }
 
 // AgentSend continues a tab's native conversation. Self-heals to a fresh start if the
 // tab isn't tracked (after an app restart or a provider switch) — never hard-errors.
-func (a *App) AgentSend(tabID, provider, model, workerModel, imageModel, workDir, prompt string, images []string, mode, effort string) error {
+func (a *App) AgentSend(tabID, provider string, m AgentModels, workDir, prompt string, images []string, mode string) error {
 	a.agentMu.RLock()
 	session, ok := a.agentSessions[tabID]
 	a.agentMu.RUnlock()
@@ -347,17 +359,17 @@ func (a *App) AgentSend(tabID, provider, model, workerModel, imageModel, workDir
 		// Restore persisted context across restarts so follow-ups keep their history.
 		if hist, _ := a.loadAgentHistory(tabID); len(hist) > 0 {
 			history := append(append([]ChatTurn{}, hist...), ChatTurn{Role: "user", Content: prompt, Images: images})
-			a.startAgentRun(tabID, provider, model, workerModel, imageModel, workDir, history, mode, effort)
+			a.startAgentRun(tabID, provider, m, workDir, history, mode)
 			return nil
 		}
-		return a.AgentStart(tabID, provider, model, workerModel, imageModel, workDir, prompt, images, mode, effort)
+		return a.AgentStart(tabID, provider, m, workDir, prompt, images, mode)
 	}
 
 	a.stopAgentForTab(tabID)
 	session.mu.Lock()
 	history := append(append([]ChatTurn{}, session.history...), ChatTurn{Role: "user", Content: prompt, Images: images})
 	session.mu.Unlock()
-	a.startAgentRun(tabID, provider, model, workerModel, imageModel, workDir, history, mode, effort)
+	a.startAgentRun(tabID, provider, m, workDir, history, mode)
 	return nil
 }
 
@@ -367,7 +379,7 @@ func (a *App) AgentStop(tabID string) error {
 	return nil
 }
 
-func (a *App) startAgentRun(tabID, provider, model, workerModel, imageModel, workDir string, history []ChatTurn, mode, effort string) {
+func (a *App) startAgentRun(tabID, provider string, m AgentModels, workDir string, history []ChatTurn, mode string) {
 	if mode == "" {
 		mode = "build"
 	}
@@ -385,10 +397,11 @@ func (a *App) startAgentRun(tabID, provider, model, workerModel, imageModel, wor
 	session := &AgentSession{
 		TabID:       tabID,
 		Provider:    provider,
-		Model:       model,
-		WorkerModel: workerModel,
-		ImageModel:  imageModel,
-		Effort:      effort,
+		Model:       m.Model,
+		WorkerModel: m.Worker,
+		ImageModel:  m.Image,
+		VideoModel:  m.Video,
+		Effort:      m.Effort,
 		WorkDir:     workDir,
 		Mode:        mode,
 		cancel:      cancel,
@@ -400,7 +413,7 @@ func (a *App) startAgentRun(tabID, provider, model, workerModel, imageModel, wor
 	a.agentSessions[tabID] = session
 	a.agentMu.Unlock()
 
-	log.Printf("[agent %s] run: provider=%s model=%s mode=%s context budget=%d tokens", tabID, provider, model, mode, a.contextBudget(session))
+	log.Printf("[agent %s] run: provider=%s model=%s mode=%s context budget=%d tokens", tabID, provider, m.Model, mode, a.contextBudget(session))
 	go a.runAgent(ctx, session)
 }
 
@@ -444,10 +457,13 @@ func (a *App) runAgent(ctx context.Context, session *AgentSession) {
 	case "brainstorm":
 		tools = append(readOnlyTools(tools), updateDocTool())
 	}
-	// Image generation rides on the tab's image model (any mode: it only
-	// writes into the generated-images folder).
+	// Image/video generation ride on the tab's helper models (any mode: they
+	// only write into the generated-* folders).
 	if session.ImageModel != "" {
 		tools = append(tools, a.imageGenTool(session))
+	}
+	if session.VideoModel != "" {
+		tools = append(tools, a.videoGenTool(session))
 	}
 	err := a.agentLoop(ctx, session, session.Provider, session.Model, tools, true)
 
@@ -1176,6 +1192,71 @@ func (a *App) imageGenTool(session *AgentSession) Tool {
 				res += "\nModel note: " + clip(text, 300)
 			}
 			return res, nil
+		},
+	}
+}
+
+// videoGenTool lets the orchestrator create videos with the tab's video model
+// (OpenRouter's async job API — generation typically takes minutes, so the
+// status line streams progress). Same containment rule as generate_image.
+func (a *App) videoGenTool(session *AgentSession) Tool {
+	return Tool{
+		Name:        "generate_video",
+		Description: "Generate a short video from a text prompt using the configured video model. Generation takes several minutes; the video is saved into the working directory and shown to the user when done. Optionally pass source_images (file paths) as starting frames for image-to-video.",
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"prompt": map[string]interface{}{
+					"type":        "string",
+					"description": "Detailed description of the video to generate.",
+				},
+				"source_images": map[string]interface{}{
+					"type":        "array",
+					"items":       map[string]interface{}{"type": "string"},
+					"description": "Optional file paths (inside the working directory) of starting-frame images for image-to-video.",
+				},
+			},
+			"required": []string{"prompt"},
+		},
+		Run: func(ctx context.Context, workDir string, args map[string]interface{}) (string, error) {
+			prompt := argString(args, "prompt")
+			if strings.TrimSpace(prompt) == "" {
+				return "", fmt.Errorf("prompt is required")
+			}
+			frames, err := loadSourceImages(workDir, args)
+			if err != nil {
+				return "", err
+			}
+			prov, err := a.providerFor(session.Provider)
+			if err != nil {
+				return "", err
+			}
+			gen, ok := prov.(interface {
+				GenerateVideo(ctx context.Context, model, prompt string, frameImages []string, onProgress func(string, time.Duration)) ([]byte, error)
+			})
+			if !ok {
+				return "", fmt.Errorf("provider %s cannot generate videos", session.Provider)
+			}
+			a.emitActivity(session.TabID, fmt.Sprintf("generating video (%s)… this can take minutes", session.VideoModel))
+			defer a.emitActivity(session.TabID, "")
+			data, err := gen.GenerateVideo(ctx, session.VideoModel, prompt, frames,
+				func(status string, elapsed time.Duration) {
+					a.emitActivity(session.TabID, fmt.Sprintf("generating video (%s)… %s, %s",
+						session.VideoModel, status, elapsed.Round(time.Second)))
+				})
+			if err != nil {
+				return "", err
+			}
+			dir := filepath.Join(workDir, "generated-videos")
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return "", err
+			}
+			path := filepath.Join(dir, fmt.Sprintf("vid-%d.mp4", atomic.AddInt64(&genImageSeq, 1)))
+			if err := os.WriteFile(path, data, 0644); err != nil {
+				return "", err
+			}
+			a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "video", Text: path})
+			return "Video saved to " + path + " and offered to the user (they open it in their video player).", nil
 		},
 	}
 }

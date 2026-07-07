@@ -295,6 +295,128 @@ func (c *openAICompat) GenerateImage(ctx context.Context, model, prompt string, 
 	return urls, msg.Content, nil
 }
 
+// GenerateVideo runs OpenRouter's async video job API: submit, poll until
+// complete, download. frameImages (data URLs) seed image-to-video. onProgress
+// (optional) receives status updates while polling. Returns the video bytes.
+func (c *openAICompat) GenerateVideo(ctx context.Context, model, prompt string, frameImages []string, onProgress func(status string, elapsed time.Duration)) ([]byte, error) {
+	base := strings.TrimSuffix(c.chatURL, "/chat/completions")
+	submit := map[string]interface{}{"model": model, "prompt": prompt}
+	if len(frameImages) > 0 {
+		submit["frame_images"] = frameImages
+	}
+	var job struct {
+		ID         string `json:"id"`
+		PollingURL string `json:"polling_url"`
+		Status     string `json:"status"`
+		Error      any    `json:"error"`
+	}
+	if err := c.postJSON(ctx, base+"/videos", submit, &job); err != nil {
+		return nil, err
+	}
+	if job.ID == "" {
+		return nil, fmt.Errorf("video submission returned no job id")
+	}
+	pollURL := job.PollingURL
+	if pollURL == "" {
+		pollURL = base + "/videos/" + job.ID
+	}
+
+	start := time.Now()
+	const pollEvery = 15 * time.Second
+	const maxWait = 15 * time.Minute
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(pollEvery):
+		}
+		var st struct {
+			Status       string   `json:"status"`
+			UnsignedURLs []string `json:"unsigned_urls"`
+			Error        any      `json:"error"`
+		}
+		if err := c.getJSON(ctx, pollURL, &st); err != nil {
+			return nil, err
+		}
+		if onProgress != nil {
+			onProgress(st.Status, time.Since(start))
+		}
+		switch st.Status {
+		case "completed":
+			if len(st.UnsignedURLs) == 0 {
+				return nil, fmt.Errorf("video completed but no download URL returned")
+			}
+			return c.download(ctx, st.UnsignedURLs[0])
+		case "failed", "cancelled", "error":
+			return nil, fmt.Errorf("video generation %s: %v", st.Status, st.Error)
+		}
+		if time.Since(start) > maxWait {
+			return nil, fmt.Errorf("video generation timed out after %s (job %s)", maxWait, job.ID)
+		}
+	}
+}
+
+// postJSON / getJSON / download are small authenticated HTTP helpers for the
+// non-streaming job APIs.
+func (c *openAICompat) postJSON(ctx context.Context, url string, body interface{}, out interface{}) error {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return c.doJSON(req, out)
+}
+
+func (c *openAICompat) getJSON(ctx context.Context, url string, out interface{}) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(req, out)
+}
+
+func (c *openAICompat) doJSON(req *http.Request, out interface{}) error {
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("%s %s: %d: %s", req.Method, req.URL.Path, resp.StatusCode, clip(string(data), 300))
+	}
+	return json.Unmarshal(data, out)
+}
+
+func (c *openAICompat) download(ctx context.Context, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("video download failed: %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 512<<20))
+}
+
 // streamOnce performs a single request/stream cycle. The returned bool reports
 // whether any delta reached a UI callback (which makes the attempt non-retryable).
 func (c *openAICompat) streamOnce(ctx context.Context, body []byte, cb StreamCallbacks) (StreamResult, bool, error) {

@@ -55,11 +55,18 @@ func (c *chatPanel) dispatch(text string, images []string) {
 
 	if provider != "claude" {
 		hasAssistant := c.hasAssistantMessage()
+		models := app.AgentModels{
+			Model:  c.tab.Model,
+			Worker: c.tab.WorkerModel,
+			Image:  c.tab.ImageModel,
+			Video:  c.tab.VideoModel,
+			Effort: c.tab.Effort,
+		}
 		var err error
 		if hasAssistant {
-			err = c.ui.app.AgentSend(c.tab.ID, provider, c.tab.Model, c.tab.WorkerModel, c.tab.ImageModel, c.tab.WorkDir, text, images, c.tab.Mode, c.tab.Effort)
+			err = c.ui.app.AgentSend(c.tab.ID, provider, models, c.tab.WorkDir, text, images, c.tab.Mode)
 		} else {
-			err = c.ui.app.AgentStart(c.tab.ID, provider, c.tab.Model, c.tab.WorkerModel, c.tab.ImageModel, c.tab.WorkDir, text, images, c.tab.Mode, c.tab.Effort)
+			err = c.ui.app.AgentStart(c.tab.ID, provider, models, c.tab.WorkDir, text, images, c.tab.Mode)
 		}
 		if err != nil {
 			c.dispatchFailed(err)

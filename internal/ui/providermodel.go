@@ -44,13 +44,17 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 	workerEntry.SetText(tab.WorkerModel)
 	imageEntry := widget.NewSelectEntry(nil)
 	imageEntry.SetText(tab.ImageModel)
+	videoEntry := widget.NewSelectEntry(nil)
+	videoEntry.SetText(tab.VideoModel)
 
-	// The worker/image lists include a blank first entry so they can be cleared
-	// back to "same as main / none".
+	// The worker/image/video lists include a blank first entry so they can be
+	// cleared back to "same as main / none". Video models (e.g. google/veo-3.1)
+	// may not appear in the chat-model list — the entry accepts free text.
 	setOptions := func(opts []string) {
 		modelEntry.SetOptions(opts)
 		workerEntry.SetOptions(append([]string{""}, opts...))
 		imageEntry.SetOptions(append([]string{""}, opts...))
+		videoEntry.SetOptions(append([]string{""}, opts...))
 	}
 
 	loadModels := func(provider string) {
@@ -84,6 +88,7 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 		formRow{"Model", modelEntry},
 		formRow{"Worker model", workerEntry},
 		formRow{"Image model", imageEntry},
+		formRow{"Video model", videoEntry},
 		formRow{"Reasoning effort", effortSel},
 	)
 	d := dialog.NewCustomConfirm("Provider & model", "Apply", "Cancel", form, func(ok bool) {
@@ -94,6 +99,7 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 		tab.Model = modelEntry.Text
 		tab.WorkerModel = workerEntry.Text
 		tab.ImageModel = imageEntry.Text
+		tab.VideoModel = videoEntry.Text
 		tab.Effort = effortSel.Selected
 		u.scheduleSave()
 		onDone()

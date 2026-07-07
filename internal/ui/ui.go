@@ -174,6 +174,7 @@ func (u *UI) newTabState(typ TabType, workDir, name string) *TabState {
 			s.mu.Lock()
 			st.Provider, st.Model = s.Provider, s.Model
 			st.WorkerModel, st.ImageModel = s.WorkerModel, s.ImageModel
+			st.VideoModel = s.VideoModel
 			st.Effort = s.Effort
 			s.mu.Unlock()
 		}

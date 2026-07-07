@@ -50,8 +50,8 @@ func TestOllamaChatEndToEnd(t *testing.T) {
 		mu.Unlock()
 	})
 
-	if err := a.AgentStart(st.ID, "ollama", "qwen3-vl:2b", "", "", st.WorkDir,
-		"Reply with a short greeting. Do not use any tools.", nil, "build", ""); err != nil {
+	if err := a.AgentStart(st.ID, "ollama", app.AgentModels{Model: "qwen3-vl:2b"}, st.WorkDir,
+		"Reply with a short greeting. Do not use any tools.", nil, "build"); err != nil {
 		t.Fatalf("AgentStart: %v", err)
 	}
 

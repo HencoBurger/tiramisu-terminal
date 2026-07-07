@@ -31,6 +31,7 @@ type ChatMessage struct {
 	Tools       []ToolUse
 	Reasoning   string
 	Images      []string
+	Videos      []string // generated video file paths (open externally)
 	Timestamp   int64
 	IsStreaming bool
 	Queued      bool
@@ -62,6 +63,7 @@ type TabState struct {
 	Model        string
 	WorkerModel  string
 	ImageModel   string
+	VideoModel   string
 	Effort       string
 	ShellProfile string // terminal tabs: named ShellProfile to launch
 	Mode         ConvMode
@@ -145,6 +147,7 @@ func (t *TabState) toConfig() app.TabConfig {
 		Provider:      t.Provider,
 		WorkerModel:   t.WorkerModel,
 		ImageModel:    t.ImageModel,
+		VideoModel:    t.VideoModel,
 		Effort:        t.Effort,
 		ShellProfile:  t.ShellProfile,
 		Type:          t.Type,
@@ -168,6 +171,7 @@ func tabFromConfig(c app.TabConfig) *TabState {
 		Model:        c.Model,
 		WorkerModel:  c.WorkerModel,
 		ImageModel:   c.ImageModel,
+		VideoModel:   c.VideoModel,
 		Effort:       c.Effort,
 		ShellProfile: c.ShellProfile,
 		Mode:         "build",

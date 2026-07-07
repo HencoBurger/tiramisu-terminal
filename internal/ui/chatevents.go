@@ -99,6 +99,12 @@ func applyAgentEvent(t *TabState, ev app.AgentEvent, fx chatEffects) bool {
 			t.updateLastAssistant(func(m *ChatMessage) { m.Images = append(m.Images, ev.Text) })
 		}
 
+	case "video":
+		// A generated video (file path) — rendered as an open-externally row.
+		if ev.Text != "" {
+			t.updateLastAssistant(func(m *ChatMessage) { m.Videos = append(m.Videos, ev.Text) })
+		}
+
 	case "worker_start":
 		t.upsertWorker(ev.WorkerID, func(w *WorkerInfo) {
 			w.Model = ev.Model
