@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,8 +111,9 @@ type AgentSession struct {
 	Provider    string
 	Model       string
 	WorkerModel string
-	// ImageModel is a vision-capable model that describes image attachments for
-	// the main model when the main model has no image input ("" = none).
+	// ImageModel is an image-capable model with two roles ("" = neither):
+	// describing image attachments for a main model without vision
+	// (resolveImageTurns), and powering the generate_image tool.
 	ImageModel string
 	// Effort is the reasoning effort for the main model ("" = provider default;
 	// e.g. minimal/low/medium/high/xhigh where the model supports it).
@@ -441,6 +443,11 @@ func (a *App) runAgent(ctx context.Context, session *AgentSession) {
 		tools = readOnlyTools(tools)
 	case "brainstorm":
 		tools = append(readOnlyTools(tools), updateDocTool())
+	}
+	// Image generation rides on the tab's image model (any mode: it only
+	// writes into the generated-images folder).
+	if session.ImageModel != "" {
+		tools = append(tools, a.imageGenTool(session))
 	}
 	err := a.agentLoop(ctx, session, session.Provider, session.Model, tools, true)
 
@@ -1099,6 +1106,104 @@ type askUserQuestion struct {
 type askUserArgs struct {
 	Questions []askUserQuestion `json:"questions"`
 }
+
+// imageGenTool lets the orchestrator create images with the tab's image model.
+// Output files land only in <workDir>/generated-images with generated names, so
+// the tool is safe to expose without a permission prompt (no arbitrary writes).
+func (a *App) imageGenTool(session *AgentSession) Tool {
+	return Tool{
+		Name:        "generate_image",
+		Description: "Generate an image from a text prompt using the configured image model. The image is saved into the working directory and shown to the user automatically. Use for any request to create, draw, or render a picture.",
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"prompt": map[string]interface{}{
+					"type":        "string",
+					"description": "Detailed description of the image to generate.",
+				},
+			},
+			"required": []string{"prompt"},
+		},
+		Run: func(ctx context.Context, workDir string, args map[string]interface{}) (string, error) {
+			prompt := argString(args, "prompt")
+			if strings.TrimSpace(prompt) == "" {
+				return "", fmt.Errorf("prompt is required")
+			}
+			prov, err := a.providerFor(session.Provider)
+			if err != nil {
+				return "", err
+			}
+			gen, ok := prov.(interface {
+				GenerateImage(ctx context.Context, model, prompt string) ([]string, string, error)
+			})
+			if !ok {
+				return "", fmt.Errorf("provider %s cannot generate images", session.Provider)
+			}
+			a.emitActivity(session.TabID, fmt.Sprintf("generating image (%s)…", session.ImageModel))
+			defer a.emitActivity(session.TabID, "")
+			urls, text, err := gen.GenerateImage(ctx, session.ImageModel, prompt)
+			if err != nil {
+				return "", err
+			}
+			var paths []string
+			for _, u := range urls {
+				p, err := saveDataURLImage(workDir, u)
+				if err != nil {
+					log.Printf("[agent %s] saving generated image: %v", session.TabID, err)
+					continue
+				}
+				paths = append(paths, p)
+				a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "image", Text: p})
+			}
+			if len(paths) == 0 {
+				return "", fmt.Errorf("no image could be saved")
+			}
+			res := "Image saved to " + strings.Join(paths, ", ") + " and already displayed to the user."
+			if text != "" {
+				res += "\nModel note: " + clip(text, 300)
+			}
+			return res, nil
+		},
+	}
+}
+
+// saveDataURLImage decodes a data:image/...;base64 URL into
+// <workDir>/generated-images/img-<n>.<ext> and returns the path.
+func saveDataURLImage(workDir, dataURL string) (string, error) {
+	rest, ok := strings.CutPrefix(dataURL, "data:")
+	if !ok {
+		return "", fmt.Errorf("not a data URL")
+	}
+	meta, b64, ok := strings.Cut(rest, ",")
+	if !ok {
+		return "", fmt.Errorf("malformed data URL")
+	}
+	ext := ".png"
+	switch {
+	case strings.HasPrefix(meta, "image/jpeg"):
+		ext = ".jpg"
+	case strings.HasPrefix(meta, "image/webp"):
+		ext = ".webp"
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", fmt.Errorf("decoding image: %w", err)
+	}
+	dir := filepath.Join(workDir, "generated-images")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("img-%d%s", atomic.AddInt64(&genImageSeq, 1), ext)
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, raw, 0644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// genImageSeq numbers generated-image files uniquely within a run; combined
+// with per-start seeding it avoids collisions across restarts.
+var genImageSeq = time.Now().Unix()
 
 // askUserTool lets the model put structured questions to the user mid-run. The
 // UI renders exactly these questions/options (no prose scraping); the call

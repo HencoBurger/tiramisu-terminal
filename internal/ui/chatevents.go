@@ -92,6 +92,13 @@ func applyAgentEvent(t *TabState, ev app.AgentEvent, fx chatEffects) bool {
 			t.setWorker("")
 		}
 
+	case "image":
+		// A generated image (file path) — attach to the current assistant
+		// message so it renders inline.
+		if ev.Text != "" {
+			t.updateLastAssistant(func(m *ChatMessage) { m.Images = append(m.Images, ev.Text) })
+		}
+
 	case "worker_start":
 		t.upsertWorker(ev.WorkerID, func(w *WorkerInfo) {
 			w.Model = ev.Model

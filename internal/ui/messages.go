@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/base64"
 	"image/color"
 	"strings"
 
@@ -86,10 +87,38 @@ func (v *msgView) update() {
 		}
 	}
 
+	for _, ref := range m.Images {
+		if img := imageFromRef(ref); img != nil {
+			v.body.Add(img)
+		}
+	}
+
 	for i := range m.Tools {
 		v.body.Add(newToolBlock(&m.Tools[i]))
 	}
 	v.body.Refresh()
+}
+
+// imageFromRef renders an image reference — a data URL (user attachments) or
+// a file path (generated images) — as an inline thumbnail.
+func imageFromRef(ref string) fyne.CanvasObject {
+	var img *canvas.Image
+	if rest, ok := strings.CutPrefix(ref, "data:"); ok {
+		_, b64, ok := strings.Cut(rest, ",")
+		if !ok {
+			return nil
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil
+		}
+		img = canvas.NewImageFromResource(fyne.NewStaticResource("attachment", raw))
+	} else {
+		img = canvas.NewImageFromFile(ref)
+	}
+	img.FillMode = canvas.ImageFillContain
+	img.SetMinSize(fyne.NewSize(280, 260))
+	return img
 }
 
 // mdRichText renders finished assistant prose as formatted markdown.

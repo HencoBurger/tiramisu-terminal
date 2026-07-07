@@ -53,6 +53,7 @@ type oaChatRequest struct {
 	Tools           []oaToolDef            `json:"tools,omitempty"`
 	ReasoningEffort string                 `json:"reasoning_effort,omitempty"` // Ollama: "none" to skip thinking
 	Reasoning       interface{}            `json:"reasoning,omitempty"`        // OpenRouter: {exclude:true}
+	Modalities      []string               `json:"modalities,omitempty"`       // OpenRouter image output: ["image","text"]
 }
 
 // toOAMessage converts a ChatTurn to an OpenAI message. Turns with images become
@@ -216,6 +217,70 @@ func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []
 		}
 	}
 	return lastRes, lastErr
+}
+
+// GenerateImage requests image output from an image-capable model (OpenRouter's
+// modalities API; non-streaming). Returns the generated images as data URLs plus
+// any accompanying text.
+func (c *openAICompat) GenerateImage(ctx context.Context, model, prompt string) ([]string, string, error) {
+	reqBody := oaChatRequest{
+		Model:      model,
+		Messages:   []interface{}{map[string]interface{}{"role": "user", "content": prompt}},
+		Modalities: []string{"image", "text"},
+	}
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.chatURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20)) // images arrive base64-inline
+	if err != nil {
+		return nil, "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("image generation failed (%d): %s", resp.StatusCode, clip(string(data), 300))
+	}
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+				Images  []struct {
+					ImageURL struct {
+						URL string `json:"url"`
+					} `json:"image_url"`
+				} `json:"images"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, "", fmt.Errorf("bad image response: %w", err)
+	}
+	if len(out.Choices) == 0 {
+		return nil, "", fmt.Errorf("image model returned no choices")
+	}
+	msg := out.Choices[0].Message
+	var urls []string
+	for _, im := range msg.Images {
+		if im.ImageURL.URL != "" {
+			urls = append(urls, im.ImageURL.URL)
+		}
+	}
+	if len(urls) == 0 {
+		return nil, "", fmt.Errorf("model returned no images (is %q an image-generation model?)", model)
+	}
+	return urls, msg.Content, nil
 }
 
 // streamOnce performs a single request/stream cycle. The returned bool reports
