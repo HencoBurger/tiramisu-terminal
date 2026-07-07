@@ -11,11 +11,13 @@ import (
 
 // chatEntry is a multiline entry where Enter submits and Shift+Enter inserts a
 // newline (the chat convention). Ctrl+V additionally checks the clipboard for
-// an image and stages it, since Fyne's clipboard only carries text.
+// an image and stages it, since Fyne's clipboard only carries text. Up/Down at
+// the text's edge recall past prompts (onHistory).
 type chatEntry struct {
 	widget.Entry
 	onSend       func()
 	onPasteImage func()
+	onHistory    func(up bool) (string, bool)
 	shift        bool
 }
 
@@ -23,9 +25,35 @@ func newChatEntry(onSend, onPasteImage func()) *chatEntry {
 	e := &chatEntry{onSend: onSend, onPasteImage: onPasteImage}
 	e.MultiLine = true
 	e.Wrapping = fyne.TextWrapWord
-	e.SetPlaceHolder("Message… (Enter to send, Shift+Enter for newline, / for commands, Ctrl+V to paste an image)")
+	e.SetPlaceHolder("Message… (Enter to send, Shift+Enter for newline, ↑/↓ for history, / for commands, Ctrl+V to paste an image)")
 	e.ExtendBaseWidget(e)
 	return e
+}
+
+// recallHistory handles Up/Down prompt recall. Only triggers at the text's
+// vertical edge (first row going up, last row going down) so cursor movement
+// inside a multiline draft still works.
+func (e *chatEntry) recallHistory(up bool) bool {
+	if e.onHistory == nil {
+		return false
+	}
+	if up && e.CursorRow != 0 {
+		return false
+	}
+	if !up && e.CursorRow < strings.Count(e.Text, "\n") {
+		return false
+	}
+	text, ok := e.onHistory(up)
+	if !ok {
+		return false
+	}
+	e.SetText(text)
+	// Cursor to the end of the recalled text.
+	lines := strings.Split(text, "\n")
+	e.CursorRow = len(lines) - 1
+	e.CursorColumn = len([]rune(lines[len(lines)-1]))
+	e.Refresh()
+	return true
 }
 
 // TypedShortcut intercepts paste to also stage a clipboard image (if any),
@@ -38,13 +66,22 @@ func (e *chatEntry) TypedShortcut(s fyne.Shortcut) {
 }
 
 func (e *chatEntry) TypedKey(k *fyne.KeyEvent) {
-	if k.Name == fyne.KeyReturn || k.Name == fyne.KeyEnter {
+	switch k.Name {
+	case fyne.KeyReturn, fyne.KeyEnter:
 		if e.shift {
 			e.Entry.TypedKey(k)
 		} else {
 			e.onSend()
 		}
 		return
+	case fyne.KeyUp:
+		if e.recallHistory(true) {
+			return
+		}
+	case fyne.KeyDown:
+		if e.recallHistory(false) {
+			return
+		}
 	}
 	e.Entry.TypedKey(k)
 }
@@ -79,12 +116,20 @@ type chatInput struct {
 	cb    chatInputCallbacks
 	popup *widget.PopUpMenu
 	chip  *widget.Label
+
+	// Prompt history for ↑/↓ recall. histIdx == len(history) means "live":
+	// the user is editing draft, not a recalled prompt.
+	history    []string
+	histIdx    int
+	draft      string
+	navigating bool // SetText from recall in progress; don't reset histIdx
 }
 
 func newChatInput(u *UI, cb chatInputCallbacks) *chatInput {
 	ci := &chatInput{ui: u, cb: cb}
 	ci.entry = newChatEntry(ci.submit, cb.pasteImage)
 	ci.entry.OnChanged = ci.onChanged
+	ci.entry.onHistory = ci.navigateHistory
 	ci.chip = widget.NewLabel("")
 
 	send := widget.NewButtonWithIcon("", theme.MailSendIcon(), ci.submit)
@@ -98,6 +143,48 @@ func newChatInput(u *UI, cb chatInputCallbacks) *chatInput {
 	row := container.NewBorder(nil, nil, attach, send, ci.entry)
 	ci.root = container.NewVBox(ci.chip, row)
 	return ci
+}
+
+// seedHistory preloads past prompts (restored conversation) for ↑ recall.
+func (ci *chatInput) seedHistory(prompts []string) {
+	ci.history = append(ci.history, prompts...)
+	ci.histIdx = len(ci.history)
+}
+
+// rememberPrompt appends a submitted prompt (consecutive duplicates skipped).
+func (ci *chatInput) rememberPrompt(text string) {
+	if n := len(ci.history); n > 0 && ci.history[n-1] == text {
+		ci.histIdx = len(ci.history)
+		return
+	}
+	ci.history = append(ci.history, text)
+	ci.histIdx = len(ci.history)
+}
+
+// navigateHistory implements ↑/↓ recall, keeping the in-progress draft.
+func (ci *chatInput) navigateHistory(up bool) (string, bool) {
+	if up {
+		if ci.histIdx == 0 || len(ci.history) == 0 {
+			return "", false
+		}
+		if ci.histIdx == len(ci.history) {
+			ci.draft = ci.entry.Text
+		}
+		ci.histIdx--
+	} else {
+		if ci.histIdx >= len(ci.history) {
+			return "", false
+		}
+		ci.histIdx++
+		if ci.histIdx == len(ci.history) {
+			ci.navigating = true
+			defer func() { ci.navigating = false }()
+			return ci.draft, true
+		}
+	}
+	ci.navigating = true
+	defer func() { ci.navigating = false }()
+	return ci.history[ci.histIdx], true
 }
 
 // setAttachmentCount updates the attached-image chip.
@@ -118,6 +205,8 @@ func (ci *chatInput) submit() {
 	if text == "" {
 		return
 	}
+	ci.rememberPrompt(text)
+	ci.draft = ""
 	ci.entry.SetText("")
 	if strings.HasPrefix(text, "/") {
 		word := text
@@ -136,7 +225,11 @@ func (ci *chatInput) submit() {
 }
 
 // onChanged shows a command autocomplete popup while the text is a bare "/word".
+// User edits (not history recall) drop back to the live draft position.
 func (ci *chatInput) onChanged(text string) {
+	if !ci.navigating {
+		ci.histIdx = len(ci.history)
+	}
 	if !strings.HasPrefix(text, "/") || strings.ContainsAny(text, " \n") {
 		ci.hidePopup()
 		return

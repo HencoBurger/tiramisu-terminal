@@ -315,13 +315,18 @@ func (c *chatPanel) restoreHistory() {
 	if err != nil || len(msgs) == 0 {
 		return
 	}
+	var prompts []string
 	for _, m := range msgs {
 		cm := &ChatMessage{Role: m.Role, Content: m.Content}
 		for _, tl := range m.Tools {
 			cm.Tools = append(cm.Tools, ToolUse{ID: tl.ID, Name: tl.Name, Input: tl.Input, Output: tl.Output, HasOut: tl.Output != ""})
 		}
+		if m.Role == "user" {
+			prompts = append(prompts, m.Content)
+		}
 		c.tab.addMessage(cm)
 	}
+	c.input.seedHistory(prompts)
 	c.ui.do(c.refreshFull)
 }
 
