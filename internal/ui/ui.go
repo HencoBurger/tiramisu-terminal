@@ -1,0 +1,400 @@
+package ui
+
+import (
+	"regexp"
+	"sync"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/widget"
+
+	"tiramisu/internal/app"
+)
+
+// TabContent is the per-type body of a tab (chat / terminal / ide). The shell
+// owns tab lifecycle; content implementations own their subsystem (PTY, nvim,
+// agent stream). Every method is called on the UI goroutine.
+type TabContent interface {
+	Object() fyne.CanvasObject // the widget shown in the content stack
+	onShow()                   // tab became active
+	onHide()                   // tab hidden (another became active)
+	onClose()                  // tab permanently closed — release resources
+	focus()                    // give keyboard focus to the primary widget
+	// persistState folds any content-owned state (open files, active file)
+	// back into the TabState before it is serialized.
+	persistState()
+}
+
+// Tab pairs persisted+runtime state with its rendered content.
+type Tab struct {
+	State   *TabState
+	content TabContent
+}
+
+// UI is the Fyne application shell: one window hosting a tab bar + a content
+// stack, backed by the framework-free domain layer via app.App and its Bus.
+type UI struct {
+	fyneApp fyne.App
+	win     fyne.Window
+	app     *app.App
+
+	session *app.WindowSession
+
+	mu     sync.Mutex
+	tabs   []*Tab
+	active int
+
+	tabBar     *tabBar
+	stack      *fyne.Container // content area (one child visible at a time)
+	rootSplit  fyne.CanvasObject
+	tabCounter int
+
+	saveTimer *time.Timer
+
+	// unsub collects bus unsubscribe funcs, released on shutdown.
+	unsub []func()
+}
+
+// New builds the UI shell around an already-started app.App.
+func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
+	u := &UI{fyneApp: fyneApp, win: win, app: a}
+	a.OpenDirDialog = nil // Fyne opens dialogs directly, not through the App shim
+
+	u.unsub = append(u.unsub, a.Bus.Subscribe("window:set-title", func(args []any) {
+		if len(args) == 1 {
+			if title, ok := args[0].(string); ok {
+				u.do(func() { win.SetTitle(title) })
+			}
+		}
+	}))
+	return u
+}
+
+// do runs fn on the UI goroutine. Safe to call from bus handlers (domain
+// goroutines) and from the UI goroutine itself.
+func (u *UI) do(fn func()) { fyne.Do(fn) }
+
+// Start shows the session picker, then the main tab shell once a session loads.
+func (u *UI) Start() {
+	u.showSessionPicker()
+	u.win.ShowAndRun()
+}
+
+// Shutdown persists state and releases resources. Called from the window close
+// intercept.
+func (u *UI) Shutdown() {
+	u.flushSave()
+	u.mu.Lock()
+	tabs := append([]*Tab{}, u.tabs...)
+	u.mu.Unlock()
+	for _, t := range tabs {
+		t.content.onClose()
+	}
+	for _, un := range u.unsub {
+		un()
+	}
+	app.Shutdown(u.app)
+}
+
+// --- session loading ---
+
+// enterSession swaps the window content from the picker to the tab shell and
+// restores the session's tabs.
+func (u *UI) enterSession(ws *app.WindowSession) {
+	u.session = ws
+	u.win.SetTitle(ws.Name)
+
+	u.tabBar = newTabBar(u)
+	u.stack = container.NewStack()
+	u.rootSplit = container.NewBorder(u.tabBar.object(), nil, nil, nil, u.stack)
+	u.win.SetContent(u.rootSplit)
+	u.installShortcuts()
+
+	if len(ws.Tabs) == 0 {
+		u.addTab("chat", "", "")
+	} else {
+		for _, c := range ws.Tabs {
+			u.restoreTab(c)
+		}
+		u.setActive(0)
+	}
+	u.refreshTabBar()
+}
+
+// --- tab creation ---
+
+func (u *UI) newTabState(typ TabType, workDir, name string) *TabState {
+	u.tabCounter++
+	if name == "" {
+		name = "Tab " + itoa(u.tabCounter)
+	}
+	if workDir == "" && u.session != nil {
+		workDir = u.session.DefaultWorkDir
+	}
+	return &TabState{
+		ID:      generateTabID(u.tabCounter),
+		Name:    name,
+		WorkDir: workDir,
+		Mode:    "build",
+		Type:    typ,
+		Status:  StatusIdle,
+	}
+}
+
+// addTab creates, mounts, and activates a new tab of the given type.
+func (u *UI) addTab(typ TabType, workDir, name string) *Tab {
+	st := u.newTabState(typ, workDir, name)
+	return u.mountTab(st, true)
+}
+
+// restoreTab rebuilds a tab from persisted config without activating it.
+func (u *UI) restoreTab(c app.TabConfig) *Tab {
+	st := tabFromConfig(c)
+	u.tabCounter++
+	return u.mountTab(st, false)
+}
+
+func (u *UI) mountTab(st *TabState, activate bool) *Tab {
+	content := u.buildContent(st)
+	tab := &Tab{State: st, content: content}
+	obj := content.Object()
+	obj.Hide()
+
+	u.mu.Lock()
+	u.tabs = append(u.tabs, tab)
+	idx := len(u.tabs) - 1
+	u.mu.Unlock()
+
+	u.stack.Add(obj)
+	u.refreshTabBar()
+	if activate {
+		u.setActive(idx)
+	}
+	u.scheduleSave()
+	return tab
+}
+
+// buildContent constructs the type-specific content for a tab.
+func (u *UI) buildContent(st *TabState) TabContent {
+	switch st.Type {
+	case "terminal":
+		return newTerminalPanel(u, st)
+	case "ide":
+		return newIDEPanel(u, st)
+	default:
+		return newChatPanel(u, st)
+	}
+}
+
+// --- activation & tab-bar ---
+
+func (u *UI) setActive(idx int) {
+	u.mu.Lock()
+	if idx < 0 || idx >= len(u.tabs) {
+		u.mu.Unlock()
+		return
+	}
+	prev := u.active
+	tabs := u.tabs
+	u.active = idx
+	u.mu.Unlock()
+
+	if prev >= 0 && prev < len(tabs) && prev != idx {
+		tabs[prev].content.Object().Hide()
+		tabs[prev].content.onHide()
+	}
+	cur := tabs[idx]
+	cur.content.Object().Show()
+	cur.content.onShow()
+	cur.content.focus()
+	u.refreshTabBar()
+}
+
+func (u *UI) activeTab() *Tab {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.active < 0 || u.active >= len(u.tabs) {
+		return nil
+	}
+	return u.tabs[u.active]
+}
+
+func (u *UI) refreshTabBar() {
+	if u.tabBar == nil {
+		return
+	}
+	u.do(func() { u.tabBar.rebuild() })
+}
+
+// --- tab operations (called from tab bar / shortcuts) ---
+
+func (u *UI) closeTab(idx int) {
+	u.mu.Lock()
+	if idx < 0 || idx >= len(u.tabs) {
+		u.mu.Unlock()
+		return
+	}
+	tab := u.tabs[idx]
+	u.tabs = append(u.tabs[:idx], u.tabs[idx+1:]...)
+	if u.active >= len(u.tabs) {
+		u.active = len(u.tabs) - 1
+	}
+	newActive := u.active
+	empty := len(u.tabs) == 0
+	u.mu.Unlock()
+
+	tab.content.onClose()
+	u.stack.Remove(tab.content.Object())
+
+	if empty {
+		u.addTab("chat", "", "")
+		return
+	}
+	u.setActive(newActive)
+	u.refreshTabBar()
+	u.scheduleSave()
+}
+
+func (u *UI) closeOthers(idx int) {
+	u.mu.Lock()
+	if idx < 0 || idx >= len(u.tabs) {
+		u.mu.Unlock()
+		return
+	}
+	keep := u.tabs[idx]
+	others := make([]*Tab, 0, len(u.tabs)-1)
+	for i, t := range u.tabs {
+		if i != idx {
+			others = append(others, t)
+		}
+	}
+	u.tabs = []*Tab{keep}
+	u.active = 0
+	u.mu.Unlock()
+
+	for _, t := range others {
+		t.content.onClose()
+		u.stack.Remove(t.content.Object())
+	}
+	u.setActive(0)
+	u.refreshTabBar()
+	u.scheduleSave()
+}
+
+func (u *UI) renameTab(idx int, name string) {
+	u.mu.Lock()
+	if idx >= 0 && idx < len(u.tabs) {
+		u.tabs[idx].State.Name = name
+	}
+	u.mu.Unlock()
+	u.refreshTabBar()
+	u.scheduleSave()
+}
+
+func (u *UI) moveTab(idx, delta int) {
+	u.mu.Lock()
+	to := idx + delta
+	if idx < 0 || idx >= len(u.tabs) || to < 0 || to >= len(u.tabs) {
+		u.mu.Unlock()
+		return
+	}
+	u.tabs[idx], u.tabs[to] = u.tabs[to], u.tabs[idx]
+	if u.active == idx {
+		u.active = to
+	} else if u.active == to {
+		u.active = idx
+	}
+	u.mu.Unlock()
+	u.refreshTabBar()
+	u.scheduleSave()
+}
+
+func (u *UI) cycleTab(delta int) {
+	u.mu.Lock()
+	n := len(u.tabs)
+	if n == 0 {
+		u.mu.Unlock()
+		return
+	}
+	next := (u.active + delta + n) % n
+	u.mu.Unlock()
+	u.setActive(next)
+}
+
+// --- persistence (1s debounce → SaveWindowSession) ---
+
+func (u *UI) scheduleSave() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.saveTimer != nil {
+		u.saveTimer.Stop()
+	}
+	u.saveTimer = time.AfterFunc(time.Second, u.flushSave)
+}
+
+func (u *UI) flushSave() {
+	u.mu.Lock()
+	if u.session == nil {
+		u.mu.Unlock()
+		return
+	}
+	tabs := append([]*Tab{}, u.tabs...)
+	ws := *u.session
+	u.mu.Unlock()
+
+	configs := make([]app.TabConfig, 0, len(tabs))
+	for _, t := range tabs {
+		t.content.persistState()
+		configs = append(configs, t.State.toConfig())
+	}
+	ws.Tabs = configs
+	_ = u.app.SaveWindowSession(ws)
+}
+
+// --- helpers ---
+
+var defaultTabNameRe = regexp.MustCompile(`^Tab \d+$`)
+
+func isDefaultTabName(name string) bool { return defaultTabNameRe.MatchString(name) }
+
+func generateTabID(counter int) string {
+	return "tab-" + itoa(int(time.Now().UnixMilli())) + "-" + itoa(counter)
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
+
+// systemMessage appends a system notice to a tab and refreshes if it's active.
+func (u *UI) systemMessage(t *Tab, content string) {
+	t.State.addMessage(&ChatMessage{Role: "system", Content: content})
+	if cp, ok := t.content.(*chatPanel); ok {
+		cp.refresh()
+	}
+}
+
+// placeholderBody is a simple centered label used by not-yet-built panels.
+func placeholderBody(text string) fyne.CanvasObject {
+	l := widget.NewLabel(text)
+	l.Alignment = fyne.TextAlignCenter
+	return container.NewCenter(l)
+}

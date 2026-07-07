@@ -1,0 +1,120 @@
+package ui
+
+import (
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+
+	"tiramisu/internal/app"
+)
+
+// showSessionPicker renders the mandatory startup view: pick, create, or delete
+// a window session. Loading one swaps in the tab shell (enterSession).
+func (u *UI) showSessionPicker() {
+	summaries, _ := u.app.ListWindowSessions()
+
+	title := widget.NewLabelWithStyle("Tiramisu — choose a session", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+
+	var list *widget.List
+	list = widget.NewList(
+		func() int { return len(summaries) },
+		func() fyne.CanvasObject {
+			return container.NewBorder(nil, nil, nil,
+				widget.NewButtonWithIcon("", theme.DeleteIcon(), nil),
+				widget.NewLabel("session"))
+		},
+		func(i widget.ListItemID, o fyne.CanvasObject) {
+			row := o.(*fyne.Container)
+			s := summaries[i]
+			row.Objects[0].(*widget.Label).SetText(sessionLabel(s))
+			del := row.Objects[1].(*widget.Button)
+			del.OnTapped = func() {
+				dialog.NewConfirm("Delete session",
+					"Delete \""+s.Name+"\"? Its tabs and layout are removed (project files are untouched).",
+					func(ok bool) {
+						if ok {
+							_ = u.app.DeleteWindowSession(s.ID)
+							u.showSessionPicker()
+						}
+					}, u.win).Show()
+			}
+		},
+	)
+	list.OnSelected = func(i widget.ListItemID) {
+		u.loadSession(summaries[i].ID)
+	}
+
+	createBtn := widget.NewButtonWithIcon("New session", theme.ContentAddIcon(), func() {
+		entry := widget.NewEntry()
+		entry.SetPlaceHolder("Session name")
+		showFormDialog(u.win, "New session", entry, func(ok bool) {
+			if !ok {
+				return
+			}
+			name := entry.Text
+			if name == "" {
+				name = "Session"
+			}
+			ws, err := u.app.CreateWindowSession(name)
+			if err != nil {
+				dialog.ShowError(err, u.win)
+				return
+			}
+			u.enterSession(&ws)
+		})
+	})
+
+	body := container.NewBorder(
+		container.NewVBox(title, widget.NewSeparator()),
+		container.NewVBox(widget.NewSeparator(), createBtn),
+		nil, nil,
+		list,
+	)
+	u.win.SetContent(container.NewPadded(body))
+}
+
+func (u *UI) loadSession(id string) {
+	ws, err := u.app.LoadWindowSession(id)
+	if err != nil {
+		dialog.ShowError(err, u.win)
+		return
+	}
+	u.enterSession(&ws)
+}
+
+// showSessionSwitcher lets the user jump to a different session mid-run. In this
+// single-window model, switching persists the current session then reloads the
+// picker (loading another replaces the tab shell).
+func (u *UI) showSessionSwitcher() {
+	u.flushSave()
+	summaries, _ := u.app.ListWindowSessions()
+	if len(summaries) == 0 {
+		u.showSessionPicker()
+		return
+	}
+	names := make([]string, len(summaries))
+	for i, s := range summaries {
+		names[i] = sessionLabel(s)
+	}
+	sel := widget.NewList(
+		func() int { return len(names) },
+		func() fyne.CanvasObject { return widget.NewLabel("s") },
+		func(i widget.ListItemID, o fyne.CanvasObject) { o.(*widget.Label).SetText(names[i]) },
+	)
+	d := dialog.NewCustom("Switch session", "Cancel", container.NewGridWrap(fyne.NewSize(360, 320), sel), u.win)
+	sel.OnSelected = func(i widget.ListItemID) {
+		d.Hide()
+		u.loadSession(summaries[i].ID)
+	}
+	d.Show()
+}
+
+func sessionLabel(s app.WindowSessionSummary) string {
+	n := "tab"
+	if s.TabCount != 1 {
+		n = "tabs"
+	}
+	return s.Name + "  (" + itoa(s.TabCount) + " " + n + ")"
+}

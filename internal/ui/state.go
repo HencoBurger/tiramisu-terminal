@@ -1,0 +1,187 @@
+package ui
+
+import (
+	"fmt"
+	"sync"
+	"time"
+
+	"tiramisu/internal/app"
+)
+
+// ConvMode mirrors the frontend ConvMode ('build' | 'plan' | 'brainstorm').
+type ConvMode = string
+
+// TabType mirrors the frontend TabType ('chat' | 'terminal' | 'ide').
+type TabType = string
+
+// ToolUse is one tool invocation within an assistant message.
+type ToolUse struct {
+	ID     string
+	Name   string
+	Input  string
+	Output string // "" until the result arrives
+	HasOut bool
+}
+
+// ChatMessage is one rendered message. Port of the frontend ChatMessage.
+type ChatMessage struct {
+	ID          string
+	Role        string // "user" | "assistant" | "system"
+	Content     string
+	Tools       []ToolUse
+	Reasoning   string
+	Images      []string
+	Timestamp   int64
+	IsStreaming bool
+	Queued      bool
+}
+
+// SessionStatus mirrors the frontend union.
+type SessionStatus = string
+
+const (
+	StatusIdle    SessionStatus = "idle"
+	StatusThink   SessionStatus = "thinking"
+	StatusToolUse SessionStatus = "tool_use"
+	StatusDone    SessionStatus = "done"
+	StatusError   SessionStatus = "error"
+)
+
+// TabState is the in-memory state of one tab: the persisted TabConfig fields
+// plus transient runtime state (messages, status, meters). Port of the
+// frontend TabState. Guarded by mu because bus handlers mutate it off the UI
+// goroutine while the renderer reads it.
+type TabState struct {
+	mu sync.Mutex
+
+	ID          string
+	Name        string
+	WorkDir     string
+	SessionID   string // Claude CLI session id
+	Provider    string // "" | "claude" | "ollama" | "openrouter"
+	Model       string
+	WorkerModel string
+	ImageModel  string
+	Effort      string
+	Mode        ConvMode
+	Type        TabType
+	ProfileID   string
+	Sound       string
+
+	// IDE tabs.
+	OpenFiles  []string
+	ActiveFile string
+
+	// Terminal tabs (transient — never persisted).
+	InitialCommand string
+
+	// Transient runtime state.
+	Status        SessionStatus
+	Messages      []*ChatMessage
+	TotalCost     float64
+	ContextUsed   int
+	ContextBudget int
+	WorkerActive  string
+	StatsSent     int
+	StatsRecv     int
+	StatsRecvChar int
+	StatsEst      bool
+	RunStartedAt  int64
+	RunElapsedMs  int64
+}
+
+func nowMs() int64 { return time.Now().UnixMilli() }
+
+var msgSeq int
+
+func newMessageID() string {
+	msgSeq++
+	return fmt.Sprintf("msg-%d-%d", nowMs(), msgSeq)
+}
+
+// toConfig snapshots the persisted subset (byte-compatible with the Wails app's
+// TabConfig JSON, so ~/.tiramisu/sessions/*.json stays interchangeable).
+func (t *TabState) toConfig() app.TabConfig {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return app.TabConfig{
+		ID:            t.ID,
+		Name:          t.Name,
+		WorkDir:       t.WorkDir,
+		SessionID:     t.SessionID,
+		SoundOverride: t.Sound,
+		ProfileID:     t.ProfileID,
+		Model:         t.Model,
+		Provider:      t.Provider,
+		WorkerModel:   t.WorkerModel,
+		Type:          t.Type,
+		OpenFiles:     t.OpenFiles,
+		ActiveFile:    t.ActiveFile,
+	}
+}
+
+// tabFromConfig rebuilds transient-empty TabState from a persisted TabConfig.
+func tabFromConfig(c app.TabConfig) *TabState {
+	typ := c.Type
+	if typ == "" {
+		typ = "chat"
+	}
+	return &TabState{
+		ID:          c.ID,
+		Name:        c.Name,
+		WorkDir:     c.WorkDir,
+		SessionID:   c.SessionID,
+		Provider:    c.Provider,
+		Model:       c.Model,
+		WorkerModel: c.WorkerModel,
+		Mode:        "build",
+		Type:        typ,
+		ProfileID:   c.ProfileID,
+		Sound:       c.SoundOverride,
+		OpenFiles:   c.OpenFiles,
+		ActiveFile:  c.ActiveFile,
+		Status:      StatusIdle,
+	}
+}
+
+// addMessage appends a message and returns it (thread-safe).
+func (t *TabState) addMessage(m *ChatMessage) *ChatMessage {
+	if m.ID == "" {
+		m.ID = newMessageID()
+	}
+	if m.Timestamp == 0 {
+		m.Timestamp = nowMs()
+	}
+	t.mu.Lock()
+	t.Messages = append(t.Messages, m)
+	t.mu.Unlock()
+	return m
+}
+
+// updateLastAssistant mutates the most recent assistant message under the lock.
+func (t *TabState) updateLastAssistant(fn func(*ChatMessage)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i := len(t.Messages) - 1; i >= 0; i-- {
+		if t.Messages[i].Role == "assistant" {
+			fn(t.Messages[i])
+			return
+		}
+	}
+}
+
+// autoName sets the tab name from the first prompt if still default ("Tab N").
+func (t *TabState) autoName(prompt string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !isDefaultTabName(t.Name) {
+		return
+	}
+	trimmed := prompt
+	if len(trimmed) > 30 {
+		trimmed = trimmed[:30] + "…"
+	}
+	if trimmed != "" {
+		t.Name = trimmed
+	}
+}
