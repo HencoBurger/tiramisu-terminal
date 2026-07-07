@@ -92,6 +92,9 @@ func (a *App) spawnClaude(tabID, workDir, sessionID, prompt, profileID, model st
 		"-p",
 		"--output-format", "stream-json",
 		"--verbose",
+		// Without this the CLI emits only complete assistant messages, so the
+		// UI gets no text streaming and no live tool activity during a turn.
+		"--include-partial-messages",
 	}
 
 	// Conversation mode maps onto the CLI's permission modes. Plan uses Claude

@@ -115,14 +115,31 @@ func (c *chatPanel) onCommand(action string) {
 	switch action {
 	case "clear":
 		c.clearQueue()
-		c.tab.mu.Lock()
-		c.tab.Messages = nil
-		c.tab.mu.Unlock()
-		if c.tab.Provider != "" && c.tab.Provider != "claude" {
+		if c.tab.Provider == "" || c.tab.Provider == "claude" {
+			// Dropping the session ID is what actually clears context here:
+			// with it set, the next message would resume the old CLI session
+			// and the model would still hold the whole conversation.
+			_ = c.ui.app.SessionStop(c.tab.ID)
+			c.tab.mu.Lock()
+			c.tab.SessionID = ""
+			c.tab.mu.Unlock()
+		} else {
 			_ = c.ui.app.AgentStop(c.tab.ID)
 			_ = c.ui.app.DeleteAgentHistory(c.tab.ID)
 		}
+		c.tab.mu.Lock()
+		c.tab.Messages = nil
+		c.tab.ContextUsed = 0
+		c.tab.ContextBudget = 0
+		c.tab.StatsSent, c.tab.StatsRecv, c.tab.StatsRecvChar = 0, 0, 0
+		c.tab.StatsEst = false
+		c.tab.RunStartedAt, c.tab.RunElapsedMs = 0, 0
+		c.tab.TotalCost = 0
+		c.tab.WorkerActive = ""
+		c.tab.Workers = nil
+		c.tab.mu.Unlock()
 		c.tab.setStatus(StatusIdle)
+		c.ui.scheduleSave() // persist the dropped session id
 		c.ui.do(c.refreshFull)
 	case "stop":
 		c.clearQueue()
@@ -219,6 +236,7 @@ func (c *chatPanel) beginRunStats() {
 	c.tab.StatsRecv = 0
 	c.tab.StatsRecvChar = 0
 	c.tab.StatsEst = false
+	c.tab.Workers = nil // agents drawer shows the current run only
 	c.tab.mu.Unlock()
 }
 

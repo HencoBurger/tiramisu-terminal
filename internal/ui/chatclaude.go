@@ -112,6 +112,7 @@ func applyClaudeEvent(t *TabState, line string, fx chatEffects) bool {
 		}
 		t.finalizeToolOutputs()
 		t.markRunElapsed()
+		t.setWorker("")
 		t.setStatus(StatusDone)
 		fx.finished(StatusDone)
 		return true
@@ -131,6 +132,7 @@ func applyClaudeStream(t *TabState, ev *claudeInner) bool {
 	case "content_block_start":
 		if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" {
 			t.setStatus(StatusToolUse)
+			t.setWorker(ev.ContentBlock.Name + "…")
 			t.updateLastAssistant(func(m *ChatMessage) {
 				m.Tools = append(m.Tools, ToolUse{ID: ev.ContentBlock.ID, Name: ev.ContentBlock.Name})
 			})
@@ -207,12 +209,20 @@ func applyClaudeAssistant(t *TabState, msg *claudeMessage) {
 }
 
 // applyClaudeToolResults matches tool_result blocks back to their tool_use.
+// Once results land the model is composing again, so the status line drops
+// the tool name and returns to thinking.
 func applyClaudeToolResults(t *TabState, msg *claudeMessage) {
+	applied := false
 	for _, b := range msg.Content {
 		if b.Type != "tool_result" || b.ToolUseID == "" {
 			continue
 		}
 		t.setToolOutput(b.ToolUseID, orText(decodeClaudeContent(b.Content), "(no output)"))
+		applied = true
+	}
+	if applied {
+		t.setWorker("")
+		t.setStatus(StatusThink)
 	}
 }
 

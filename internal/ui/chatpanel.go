@@ -2,6 +2,7 @@ package ui
 
 import (
 	"strings"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -22,17 +23,38 @@ type chatPanel struct {
 	root      *fyne.Container
 	list      *fyne.Container // VBox of msgView roots
 	scroll    *container.Scroll
+	center    *fyne.Container // stack: scroll, or scroll+agents drawer split
 	views     []*msgView
 	meterLbl  *widget.Label
 	statusLbl *widget.Label
 	formArea  *fyne.Container
 	input     *chatInput
 
+	// agents drawer (see subagents.go)
+	agentsBtn     *widget.Button
+	drawerOpen    bool
+	drawerBox     fyne.CanvasObject
+	workerList    *widget.List
+	workerTitle   *widget.Label
+	workerBody    *widget.Label
+	drawerWorkers []WorkerInfo
+	selWorker     int
+
 	unsub []func()
 
 	// refresh throttle
 	dirty    bool
 	throttle *time.Timer
+
+	// busy-state animation: a ticker that runs while the tab has AI activity,
+	// cycling the status dots and easing the displayed token counts toward
+	// the real ones so they visibly count up.
+	animMu     sync.Mutex
+	animOn     bool
+	animClosed bool
+	animTick   int
+	dispSent   float64
+	dispRecv   float64
 
 	queue         []queuedMsg
 	pendingImages []string
@@ -53,9 +75,14 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 	c.meterLbl = widget.NewLabel("")
 	c.meterLbl.Alignment = fyne.TextAlignTrailing
 	c.statusLbl = widget.NewLabel("")
+	c.statusLbl.Hide() // shown by updateMeters only while there's a status
+	c.selWorker = -1
+	c.agentsBtn = widget.NewButton("agents", c.toggleAgentsDrawer)
+	c.agentsBtn.Importance = widget.LowImportance
+	c.agentsBtn.Hide()
 
 	header := container.NewBorder(nil, nil,
-		c.buildHeaderLeft(), c.meterLbl, widget.NewLabel(""))
+		c.buildHeaderLeft(), container.NewHBox(c.meterLbl, c.agentsBtn), widget.NewLabel(""))
 
 	c.input = newChatInput(u, chatInputCallbacks{
 		submit:     c.onSubmit,
@@ -65,7 +92,8 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 	})
 
 	bottom := container.NewVBox(c.statusLbl, c.formArea, c.input.object())
-	c.root = container.NewBorder(header, bottom, nil, nil, c.scroll)
+	c.center = container.NewStack(c.scroll)
+	c.root = container.NewBorder(header, bottom, nil, nil, c.center)
 
 	c.subscribe()
 	c.restoreHistory()
@@ -79,6 +107,9 @@ func (c *chatPanel) persistState()             {}
 func (c *chatPanel) focus()                    { c.input.focusEntry() }
 
 func (c *chatPanel) onClose() {
+	c.animMu.Lock()
+	c.animClosed = true
+	c.animMu.Unlock()
 	for _, u := range c.unsub {
 		u()
 	}
@@ -192,7 +223,15 @@ func (c *chatPanel) updateMeters() {
 	status := c.tab.Status
 	worker := c.tab.WorkerActive
 	cost := c.tab.TotalCost
+	activeW, totalW := 0, len(c.tab.Workers)
+	for _, w := range c.tab.Workers {
+		if w.Status == "running" {
+			activeW++
+		}
+	}
 	c.tab.mu.Unlock()
+
+	busy := status == StatusThink || status == StatusToolUse || worker != ""
 
 	parts := []string{}
 	if budget > 0 {
@@ -205,7 +244,7 @@ func (c *chatPanel) updateMeters() {
 		}
 		recvTotal := recv + recvChar/4
 		el := elapsed
-		if status == StatusThink || status == StatusToolUse {
+		if busy {
 			el = nowMs() - started
 		}
 		parts = append(parts, approx+"↑"+fmtTokens(sent)+" "+approx+"↓"+fmtTokens(recvTotal)+" "+fmtElapsed(el))
@@ -218,16 +257,94 @@ func (c *chatPanel) updateMeters() {
 	st := ""
 	switch status {
 	case StatusThink:
-		st = "thinking…"
+		st = "thinking"
 	case StatusToolUse:
-		st = "working…"
+		st = "working"
 	case StatusError:
 		st = "error"
 	}
 	if worker != "" {
 		st = worker
 	}
-	c.statusLbl.SetText(st)
+	if busy {
+		c.animMu.Lock()
+		st += strings.Repeat(".", 1+(c.animTick/3)%3)
+		ds, dr := int(c.dispSent), int(c.dispRecv)
+		c.animMu.Unlock()
+		if ds > 0 || dr > 0 {
+			st += "   ↑ " + fmtTokens(ds) + "  ↓ " + fmtTokens(dr)
+		}
+		c.ensureAnim()
+	}
+	// An empty label still reserves a row — hide it so the input sits snug
+	// against the message list when there's no status to show.
+	if st == "" {
+		c.statusLbl.Hide()
+	} else {
+		c.statusLbl.SetText(st)
+		c.statusLbl.Show()
+	}
+	c.updateAgentsButton(activeW, totalW)
+}
+
+// ensureAnim starts the busy animation ticker if it isn't already running.
+func (c *chatPanel) ensureAnim() {
+	c.animMu.Lock()
+	defer c.animMu.Unlock()
+	if c.animOn || c.animClosed {
+		return
+	}
+	c.animOn = true
+	go c.animLoop()
+}
+
+// animLoop drives the status dots, the counting-up token numbers, and the
+// live elapsed time while the tab is busy, then stops itself.
+func (c *chatPanel) animLoop() {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for range tick.C {
+		c.tab.mu.Lock()
+		status, worker := c.tab.Status, c.tab.WorkerActive
+		sent := float64(c.tab.StatsSent)
+		recv := float64(c.tab.StatsRecv + c.tab.StatsRecvChar/4)
+		c.tab.mu.Unlock()
+
+		busy := status == StatusThink || status == StatusToolUse || worker != ""
+		c.animMu.Lock()
+		if !busy || c.animClosed {
+			c.animOn = false
+			c.dispSent, c.dispRecv = sent, recv
+			closed := c.animClosed
+			c.animMu.Unlock()
+			if !closed {
+				c.ui.do(c.updateMeters)
+			}
+			return
+		}
+		c.animTick++
+		c.dispSent = easeCount(c.dispSent, sent)
+		c.dispRecv = easeCount(c.dispRecv, recv)
+		c.animMu.Unlock()
+		c.ui.do(c.updateMeters)
+	}
+}
+
+// easeCount moves a displayed count toward its target: 15% of the gap per
+// tick with a floor of 1, so numbers roll up quickly then settle. A lower
+// target (stats reset for a new run) snaps immediately.
+func easeCount(disp, target float64) float64 {
+	if target <= disp {
+		return target
+	}
+	step := (target - disp) * 0.15
+	if step < 1 {
+		step = 1
+	}
+	if disp+step > target {
+		return target
+	}
+	return disp + step
 }
 
 // --- chatEffects (parser side effects) ---

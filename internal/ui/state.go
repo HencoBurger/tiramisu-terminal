@@ -82,12 +82,41 @@ type TabState struct {
 	ContextUsed   int
 	ContextBudget int
 	WorkerActive  string
+	Workers       []*WorkerInfo
 	StatsSent     int
 	StatsRecv     int
 	StatsRecvChar int
 	StatsEst      bool
 	RunStartedAt  int64
 	RunElapsedMs  int64
+}
+
+// WorkerInfo tracks one delegate sub-agent for the agents drawer.
+type WorkerInfo struct {
+	ID       string
+	Model    string
+	Task     string
+	Activity string // latest tool call while running
+	Result   string // final answer (or error) once done
+	Status   string // "running" | "done" | "error"
+}
+
+// upsertWorker applies a worker_* event to the tab's worker list.
+func (t *TabState) upsertWorker(id string, update func(w *WorkerInfo)) {
+	if id == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, w := range t.Workers {
+		if w.ID == id {
+			update(w)
+			return
+		}
+	}
+	w := &WorkerInfo{ID: id}
+	update(w)
+	t.Workers = append(t.Workers, w)
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }

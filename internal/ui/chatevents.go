@@ -42,6 +42,7 @@ func applyAgentEvent(t *TabState, ev app.AgentEvent, fx chatEffects) bool {
 
 	case "tool_use_start":
 		t.setStatus(StatusToolUse)
+		t.setWorker(ev.ToolName + "…")
 		t.updateLastAssistant(func(m *ChatMessage) {
 			m.Tools = append(m.Tools, ToolUse{ID: ev.ToolID, Name: ev.ToolName})
 		})
@@ -90,6 +91,33 @@ func applyAgentEvent(t *TabState, ev app.AgentEvent, fx chatEffects) bool {
 		} else {
 			t.setWorker("")
 		}
+
+	case "worker_start":
+		t.upsertWorker(ev.WorkerID, func(w *WorkerInfo) {
+			w.Model = ev.Model
+			w.Task = ev.Text
+			w.Status = "running"
+		})
+
+	case "worker_activity":
+		t.upsertWorker(ev.WorkerID, func(w *WorkerInfo) {
+			if w.Status == "" {
+				w.Status = "running"
+			}
+			w.Activity = ev.Text
+		})
+
+	case "worker_done":
+		t.upsertWorker(ev.WorkerID, func(w *WorkerInfo) {
+			if ev.Error != "" {
+				w.Status = "error"
+				w.Result = ev.Error
+			} else {
+				w.Status = "done"
+				w.Result = ev.Text
+			}
+			w.Activity = ""
+		})
 
 	case "plan_progress":
 		t.setStatus(StatusToolUse)

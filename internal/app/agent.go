@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -97,6 +98,11 @@ type AgentEvent struct {
 	SentTokens int  `json:"sentTokens,omitempty"`
 	RecvTokens int  `json:"recvTokens,omitempty"`
 	Estimated  bool `json:"estimated,omitempty"`
+	// "worker_start" / "worker_activity" / "worker_done" events: per-sub-agent
+	// lifecycle for the UI's agents drawer. Text carries the task, activity
+	// line, or final result respectively.
+	WorkerID string `json:"workerId,omitempty"`
+	Model    string `json:"model,omitempty"`
 }
 
 type AgentSession struct {
@@ -133,6 +139,8 @@ type AgentSession struct {
 	// worker marks a delegate sub-agent; its tool calls surface as worker_tool
 	// events so the tab shows progress without full streaming.
 	worker bool
+	// workerID identifies this sub-agent in worker_* events (see AgentEvent).
+	workerID string
 	// Mode is the conversation mode: "build" (default — full tools), "plan"
 	// (read-only) or "brainstorm" (read-only plus update_doc for docs/). The
 	// restriction applies to the whole run, workers included.
@@ -936,6 +944,10 @@ func (a *App) executeTool(ctx context.Context, session *AgentSession, tools []To
 	// Surface delegate sub-agent activity in the tab without full streaming.
 	if session.worker {
 		a.emitActivity(session.TabID, fmt.Sprintf("worker (%s): %s %s", session.Model, tc.Function.Name, clip(tc.Function.Arguments, 160)))
+		a.safeEmit("agent:event", session.TabID, AgentEvent{
+			Type: "worker_activity", WorkerID: session.workerID,
+			Text: tc.Function.Name + " " + clip(tc.Function.Arguments, 200),
+		})
 	}
 
 	// read_file guards: never expose the app's own secrets store, and require
@@ -1192,13 +1204,18 @@ func (a *App) runSubAgent(ctx context.Context, session *AgentSession, task strin
 	if model == "" {
 		model = session.Model
 	}
+	wid := fmt.Sprintf("w-%d", atomic.AddInt64(&workerSeq, 1))
 	a.emitActivity(session.TabID, fmt.Sprintf("worker (%s) started: %s", model, clip(strings.ReplaceAll(task, "\n", " "), 120)))
+	a.safeEmit("agent:event", session.TabID, AgentEvent{
+		Type: "worker_start", WorkerID: wid, Model: model, Text: task,
+	})
 	sub := &AgentSession{
 		TabID:     session.TabID,
 		Provider:  session.Provider,
 		Model:     model,
 		WorkDir:   session.WorkDir,
 		worker:    true,
+		workerID:  wid,
 		statsRoot: session.rootSession(), // worker tokens count toward the tab's run stats
 		Mode:      session.Mode,          // mode cascades: plan/brainstorm workers can't edit either
 		history: []ChatTurn{
@@ -1211,18 +1228,29 @@ func (a *App) runSubAgent(ctx context.Context, session *AgentSession, task strin
 		subTools = readOnlyTools(subTools)
 	}
 	if err := a.agentLoop(ctx, sub, session.Provider, model, subTools, false); err != nil {
+		a.safeEmit("agent:event", session.TabID, AgentEvent{
+			Type: "worker_done", WorkerID: wid, Error: err.Error(),
+		})
 		return "", err
 	}
 	// The last assistant turn holds the worker's final answer.
 	sub.mu.Lock()
 	defer sub.mu.Unlock()
+	result := "(worker produced no output)"
 	for i := len(sub.history) - 1; i >= 0; i-- {
 		if sub.history[i].Role == "assistant" && sub.history[i].Content != "" {
-			return sub.history[i].Content, nil
+			result = sub.history[i].Content
+			break
 		}
 	}
-	return "(worker produced no output)", nil
+	a.safeEmit("agent:event", session.TabID, AgentEvent{
+		Type: "worker_done", WorkerID: wid, Text: result,
+	})
+	return result, nil
 }
+
+// workerSeq numbers delegate sub-agents across runs for worker_* event IDs.
+var workerSeq int64
 
 // checkPermission returns whether a tool call may proceed, blocking for an interactive
 // decision when the permission mode requires it.
