@@ -42,30 +42,34 @@ func newMsgView(m *ChatMessage, assistantLabel string) *msgView {
 
 func (v *msgView) object() fyne.CanvasObject { return v.root }
 
-// update re-renders the body from the current message state.
+// update re-renders the body from the current message state. All text widgets
+// are selectable (drag to select, Ctrl+C to copy). Fyne's markdown widget
+// (RichText) isn't selectable, so prose renders as selectable labels and fenced
+// code blocks render as boxed, selectable monospace.
 func (v *msgView) update() {
 	m := v.msg
 	v.body.RemoveAll()
 
 	if m.Reasoning != "" {
-		v.body.Add(newCollapsible("Reasoning", monospace(m.Reasoning), false))
+		v.body.Add(newCollapsible("Reasoning", codeBlock(m.Reasoning), false))
 	}
 
 	switch {
 	case m.Role == "system":
-		lbl := widget.NewLabel(m.Content)
-		lbl.Wrapping = fyne.TextWrapWord
+		lbl := selectableLabel(m.Content, false)
 		lbl.TextStyle = fyne.TextStyle{Italic: true}
 		v.body.Add(lbl)
 	case m.IsStreaming:
-		// Cheap plain-text while streaming (no markdown reparse per tick).
-		lbl := widget.NewLabel(m.Content)
-		lbl.Wrapping = fyne.TextWrapWord
-		v.body.Add(lbl)
+		// Cheap single selectable label while streaming (no per-tick block split).
+		v.body.Add(selectableLabel(m.Content, false))
 	case m.Content != "":
-		rich := widget.NewRichTextFromMarkdown(m.Content)
-		rich.Wrapping = fyne.TextWrapWord
-		v.body.Add(rich)
+		for _, blk := range splitMarkdownBlocks(m.Content) {
+			if blk.code {
+				v.body.Add(codeBlock(blk.text))
+			} else if strings.TrimSpace(blk.text) != "" {
+				v.body.Add(selectableLabel(blk.text, false))
+			}
+		}
 	}
 
 	for i := range m.Tools {
@@ -74,11 +78,55 @@ func (v *msgView) update() {
 	v.body.Refresh()
 }
 
+// selectableLabel is a copy-enabled text label; monospace variants disable word
+// wrap and go in a horizontal scroller via codeBlock.
+func selectableLabel(text string, mono bool) *widget.Label {
+	l := widget.NewLabel(text)
+	l.Selectable = true
+	l.Wrapping = fyne.TextWrapWord
+	if mono {
+		l.TextStyle = fyne.TextStyle{Monospace: true}
+		l.Wrapping = fyne.TextWrapOff
+	}
+	return l
+}
+
+// mdBlock is one chunk of a message split on fenced code boundaries.
+type mdBlock struct {
+	text string
+	code bool
+}
+
+// splitMarkdownBlocks alternates prose and ``` fenced-code sections so code can
+// be rendered distinctly while everything stays selectable.
+func splitMarkdownBlocks(s string) []mdBlock {
+	var blocks []mdBlock
+	var buf []string
+	inCode := false
+	flush := func(code bool) {
+		if len(buf) == 0 {
+			return
+		}
+		blocks = append(blocks, mdBlock{text: strings.Join(buf, "\n"), code: code})
+		buf = nil
+	}
+	for _, line := range strings.Split(s, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			flush(inCode)
+			inCode = !inCode
+			continue // drop the fence line (and its language tag) itself
+		}
+		buf = append(buf, line)
+	}
+	flush(inCode)
+	return blocks
+}
+
 // newToolBlock renders a collapsible tool-use with its input and output.
 func newToolBlock(t *ToolUse) fyne.CanvasObject {
 	inner := container.NewVBox()
 	if t.Input != "" {
-		inner.Add(monospace(t.Input))
+		inner.Add(codeBlock(t.Input))
 	}
 	if t.HasOut {
 		out := t.Output
@@ -86,7 +134,7 @@ func newToolBlock(t *ToolUse) fyne.CanvasObject {
 			out = out[:4000] + "\n…(truncated)"
 		}
 		inner.Add(widget.NewSeparator())
-		inner.Add(monospace(out))
+		inner.Add(codeBlock(out))
 	} else {
 		inner.Add(widget.NewLabelWithStyle("running…", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}))
 	}
@@ -100,10 +148,16 @@ func newCollapsible(title string, content fyne.CanvasObject, open bool) fyne.Can
 	return widget.NewAccordion(item)
 }
 
+// monospace is a selectable, non-wrapping monospace text block in a scroller.
 func monospace(text string) fyne.CanvasObject {
-	tg := widget.NewTextGridFromString(text)
-	tg.ShowLineNumbers = false
-	return container.NewHScroll(tg)
+	return container.NewHScroll(selectableLabel(text, true))
+}
+
+// codeBlock is monospace on a tinted rounded card — for code and tool I/O.
+func codeBlock(text string) fyne.CanvasObject {
+	bg := canvas.NewRectangle(color.NRGBA{R: 0, G: 0, B: 0, A: 0x33})
+	bg.CornerRadius = 4
+	return container.NewStack(bg, container.NewPadded(monospace(strings.TrimRight(text, "\n"))))
 }
 
 // roleName is the speaker label: "You" for the user, the model name for the
