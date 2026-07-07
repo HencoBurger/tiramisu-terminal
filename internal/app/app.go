@@ -80,6 +80,9 @@ type GlobalConfig struct {
 	// ShellProfiles are the named commands offered when opening a terminal
 	// tab (distinct from Profiles, which are Claude HOME environments).
 	ShellProfiles []ShellProfile `json:"shellProfiles,omitempty"`
+	// Negative flags so the zero value keeps both features enabled.
+	DisablePasteWarning bool `json:"disablePasteWarning,omitempty"`
+	DisableTermNotify   bool `json:"disableTermNotify,omitempty"`
 }
 
 // ShellProfile is a named terminal command, e.g. {"fish", "fish"} or

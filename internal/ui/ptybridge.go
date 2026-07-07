@@ -33,6 +33,15 @@ type ptyBridge struct {
 	// Set before start; used by the IDE (nvim) panel.
 	mouseCompat bool
 
+	// input is the widget→PTY keystroke adapter; panels may set its hooks
+	// (paste interception, Enter tracking) before start.
+	input *termInput
+
+	// outputHook observes raw PTY output before it reaches the widget (e.g.
+	// the OSC 133 command-finished scanner). Set before start; called on the
+	// bus goroutine.
+	outputHook func(data []byte)
+
 	mu      sync.Mutex
 	started bool
 	closed  bool
@@ -44,9 +53,23 @@ type ptyBridge struct {
 type termInput struct {
 	ui *UI
 	id string
+
+	// onIntercept may capture a write entirely (returns true) — the multiline
+	// paste guard. onEnter observes command submissions (any write carrying a
+	// line terminator) for the command-finished notifier. Both optional; set
+	// before the bridge starts. Called on the widget's event goroutine — they
+	// must not block.
+	onIntercept func(p []byte) bool
+	onEnter     func()
 }
 
 func (w *termInput) Write(p []byte) (int, error) {
+	if w.onIntercept != nil && w.onIntercept(p) {
+		return len(p), nil // captured (e.g. held for a paste confirmation)
+	}
+	if w.onEnter != nil && (bytes.IndexByte(p, '\r') >= 0 || bytes.IndexByte(p, '\n') >= 0) {
+		w.onEnter()
+	}
 	if err := w.ui.app.TerminalInput(w.id, base64.StdEncoding.EncodeToString(p)); err != nil {
 		return 0, err
 	}
@@ -57,6 +80,7 @@ func (w *termInput) Close() error { return nil }
 
 func newPTYBridge(u *UI, id string, captureRing bool) *ptyBridge {
 	b := &ptyBridge{ui: u, id: id, captureRing: captureRing}
+	b.input = &termInput{ui: u, id: id}
 	b.term = terminal.New()
 	b.pipeR, b.pipeW = io.Pipe()
 	b.cfgCh = make(chan terminal.Config, 16)
@@ -77,7 +101,7 @@ func (b *ptyBridge) start(onBoot func(cols, rows int)) {
 	b.mu.Unlock()
 
 	go func() {
-		_ = b.term.RunWithConnection(&termInput{ui: b.ui, id: b.id}, b.pipeR)
+		_ = b.term.RunWithConnection(b.input, b.pipeR)
 	}()
 
 	go func() {
@@ -114,6 +138,9 @@ func (b *ptyBridge) subscribeOutput() {
 		}
 		if b.captureRing {
 			b.capture(data)
+		}
+		if b.outputHook != nil {
+			b.outputHook(data)
 		}
 		if b.mouseCompat {
 			data = rewriteMouseModes(data)

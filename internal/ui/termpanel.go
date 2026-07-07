@@ -2,10 +2,15 @@ package ui
 
 import (
 	"encoding/base64"
+	"fmt"
 	"os"
+	"path/filepath"
+	"sync"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 
 	"tiramisu/internal/app"
 )
@@ -18,26 +23,47 @@ var scrollbackEnabled = true
 // maxRingBytes bounds the per-tab scrollback ring captured for replay.
 const maxRingBytes = 256 * 1024
 
-// terminalPanel is a shell tab: a PTY bridge plus best-effort scrollback.
+// notifyMinDuration is the minimum command runtime before a finished command
+// lights the tab dot / notifies — quick commands stay silent.
+const notifyMinDuration = 5 * time.Second
+
+// terminalPanel is a shell tab: a PTY bridge plus best-effort scrollback,
+// a multiline-paste guard, and command-finished notifications (via OSC 133
+// markers injected through PROMPT_COMMAND).
 type terminalPanel struct {
 	ui     *UI
 	tab    *TabState
 	bridge *ptyBridge
 	root   fyne.CanvasObject
+
+	mu         sync.Mutex
+	cmdStarted time.Time
+	scanTail   []byte
 }
 
 func newTerminalPanel(u *UI, st *TabState) *terminalPanel {
 	t := &terminalPanel{ui: u, tab: st}
 	t.bridge = newPTYBridge(u, st.ID, scrollbackEnabled)
+	t.bridge.input.onIntercept = t.interceptInput
+	t.bridge.input.onEnter = t.noteCommandStart
+	t.bridge.outputHook = t.scanOutput
 	t.root = container.NewStack(t.bridge.term)
 	return t
 }
 
 func (t *terminalPanel) Object() fyne.CanvasObject { return t.root }
-func (t *terminalPanel) onShow()                   { t.bridge.start(t.boot) }
 func (t *terminalPanel) onHide()                   {}
 func (t *terminalPanel) focus()                    { t.ui.win.Canvas().Focus(t.bridge.term) }
 func (t *terminalPanel) persistState()             {}
+
+func (t *terminalPanel) onShow() {
+	// Seeing the tab acknowledges a finished-command dot.
+	if s := t.tab.Status; s == StatusDone || s == StatusError {
+		t.tab.setStatus(StatusIdle)
+		t.ui.refreshTabBar()
+	}
+	t.bridge.start(t.boot)
+}
 
 // boot replays scrollback, starts the shell, and injects any one-shot command.
 func (t *terminalPanel) boot(cols, rows int) {
@@ -51,8 +77,14 @@ func (t *terminalPanel) boot(cols, rows int) {
 		}
 	}
 	argv := t.resolveArgv()
+	// bash picks up command-finished markers via PROMPT_COMMAND (a bashrc
+	// that overwrites PROMPT_COMMAND silently disables notifications).
+	var extraEnv []string
+	if filepath.Base(argv[0]) == "bash" {
+		extraEnv = append(extraEnv, `PROMPT_COMMAND=printf '\033]133;D;%s\007' "$?"`)
+	}
 	debugf("term %s boot cols=%d rows=%d argv=%v", id, cols, rows, argv)
-	if err := t.ui.app.TerminalStartCmd(id, cols, rows, t.tab.WorkDir, argv, nil); err != nil {
+	if err := t.ui.app.TerminalStartCmd(id, cols, rows, t.tab.WorkDir, argv, extraEnv); err != nil {
 		t.bridge.writePipe([]byte("\r\n\x1b[31mfailed to start shell: " + err.Error() + "\x1b[0m\r\n"))
 		return
 	}
@@ -96,4 +128,82 @@ func (t *terminalPanel) onClose() {
 	if scrollbackEnabled && len(ring) > 0 {
 		_ = t.ui.app.TerminalSaveScrollback(t.tab.ID, base64.StdEncoding.EncodeToString(ring))
 	}
+}
+
+// interceptInput is the multiline-paste guard (runs on the widget's event
+// goroutine — must not block). A multiline write is held and only delivered
+// after the user confirms.
+func (t *terminalPanel) interceptInput(p []byte) bool {
+	lines, multi := pasteInfo(p)
+	if !multi || t.ui.app.GetGlobalConfig().DisablePasteWarning {
+		return false
+	}
+	data := append([]byte{}, p...) // original bytes, bracketed wrappers intact
+	t.ui.do(func() {
+		dialog.NewConfirm("Paste",
+			fmt.Sprintf("Paste %d lines into the terminal?", lines),
+			func(ok bool) {
+				if !ok {
+					t.focus()
+					return
+				}
+				_ = t.ui.app.TerminalInput(t.tab.ID, base64.StdEncoding.EncodeToString(data))
+				t.noteCommandStart()
+				t.focus()
+			}, t.ui.win).Show()
+	})
+	return true
+}
+
+// noteCommandStart marks "a command may be running" — Enter pressed or a
+// multiline paste delivered. The OSC 133;D marker closes the interval.
+func (t *terminalPanel) noteCommandStart() {
+	t.mu.Lock()
+	t.cmdStarted = time.Now()
+	t.mu.Unlock()
+}
+
+// scanOutput watches raw PTY output for command-finished markers (bus
+// goroutine).
+func (t *terminalPanel) scanOutput(data []byte) {
+	t.mu.Lock()
+	exits, tail := scanOSC133D(t.scanTail, data)
+	t.scanTail = tail
+	started := t.cmdStarted
+	if len(exits) > 0 {
+		t.cmdStarted = time.Time{}
+	}
+	t.mu.Unlock()
+
+	if len(exits) == 0 || started.IsZero() || time.Since(started) < notifyMinDuration {
+		return
+	}
+	t.commandFinished(exits[len(exits)-1])
+}
+
+// commandFinished lights the tab dot and notifies — only when the tab isn't
+// the one on screen (the user already saw it finish otherwise).
+func (t *terminalPanel) commandFinished(exit int) {
+	if t.ui.app.GetGlobalConfig().DisableTermNotify {
+		return
+	}
+	if active := t.ui.activeTab(); active != nil && active.State == t.tab {
+		return
+	}
+	status := StatusDone
+	msg := t.tab.Name + ": command finished"
+	if exit != 0 {
+		status = StatusError
+		msg = fmt.Sprintf("%s: command failed (exit %d)", t.tab.Name, exit)
+	}
+	t.tab.setStatus(status)
+	t.ui.do(t.ui.refreshTabBar)
+	sound := t.tab.Sound
+	if sound == "" {
+		sound = t.ui.app.GetEffectiveConfig().DefaultSound
+	}
+	if sound != "" {
+		_ = t.ui.app.PlaySound(sound)
+	}
+	_ = t.ui.app.Notify("Tiramisu", msg)
 }

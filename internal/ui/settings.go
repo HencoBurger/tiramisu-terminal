@@ -55,6 +55,11 @@ func (u *UI) showSettings() {
 		keyEntry.SetPlaceHolder("OpenRouter API key (not set)")
 	})
 
+	pasteWarn := widget.NewCheck("Warn before multiline terminal pastes", nil)
+	pasteWarn.SetChecked(!cfg.DisablePasteWarning)
+	termNotify := widget.NewCheck("Notify when long terminal commands finish", nil)
+	termNotify.SetChecked(!cfg.DisableTermNotify)
+
 	general := labeledForm(
 		formRow{"Notification sound", soundSel},
 		formRow{"Permission mode", permSel},
@@ -62,6 +67,8 @@ func (u *UI) showSettings() {
 		formRow{"Custom instructions", customInstr},
 	)
 	general.Add(disableThinking)
+	general.Add(pasteWarn)
+	general.Add(termNotify)
 
 	limits := labeledForm(
 		formRow{"Context budget (tokens, 0=auto)", ctxBudget},
@@ -203,6 +210,8 @@ func (u *UI) showSettings() {
 		cfg.PermissionMode = permSel.Selected
 		cfg.OllamaBaseURL = ollama.Text
 		cfg.DisableThinking = disableThinking.Checked
+		cfg.DisablePasteWarning = !pasteWarn.Checked
+		cfg.DisableTermNotify = !termNotify.Checked
 		cfg.CustomInstructions = customInstr.Text
 		cfg.ContextBudgetTokens = atoiOr(ctxBudget.Text, 0)
 		cfg.MaxToolOutputChars = atoiOr(maxToolOut.Text, 0)
