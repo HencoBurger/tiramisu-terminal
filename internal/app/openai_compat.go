@@ -223,7 +223,19 @@ func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []
 // modalities API; non-streaming). sourceImages (data URLs) are sent alongside
 // the prompt for edit/variation requests. Returns the generated images as data
 // URLs plus any accompanying text.
+//
+// Chat-based image models (gemini-image) serve ["image","text"]; dedicated
+// generators (flux, recraft, …) serve only ["image"] and 404 on the combined
+// request — so that failure retries image-only.
 func (c *openAICompat) GenerateImage(ctx context.Context, model, prompt string, sourceImages []string) ([]string, string, error) {
+	urls, text, err := c.generateImageModalities(ctx, model, prompt, sourceImages, []string{"image", "text"})
+	if err != nil && strings.Contains(err.Error(), "output modalities") {
+		return c.generateImageModalities(ctx, model, prompt, sourceImages, []string{"image"})
+	}
+	return urls, text, err
+}
+
+func (c *openAICompat) generateImageModalities(ctx context.Context, model, prompt string, sourceImages, modalities []string) ([]string, string, error) {
 	var content interface{} = prompt
 	if len(sourceImages) > 0 {
 		parts := []interface{}{map[string]interface{}{"type": "text", "text": prompt}}
@@ -238,7 +250,7 @@ func (c *openAICompat) GenerateImage(ctx context.Context, model, prompt string, 
 	reqBody := oaChatRequest{
 		Model:      model,
 		Messages:   []interface{}{map[string]interface{}{"role": "user", "content": content}},
-		Modalities: []string{"image", "text"},
+		Modalities: modalities,
 	}
 	body, err := json.Marshal(reqBody)
 	if err != nil {
