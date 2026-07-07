@@ -1221,7 +1221,7 @@ func (a *App) videoGenTool(session *AgentSession) Tool {
 				"source_images": map[string]interface{}{
 					"type":        "array",
 					"items":       map[string]interface{}{"type": "string"},
-					"description": "Optional file paths (inside the working directory) of starting-frame images for image-to-video.",
+					"description": "Optional image file paths (inside the working directory): the first becomes the video's first frame, an optional second its last frame, any further ones style references.",
 				},
 			},
 			"required": []string{"prompt"},

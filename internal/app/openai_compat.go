@@ -313,8 +313,32 @@ func (c *openAICompat) generateImageModalities(ctx context.Context, model, promp
 func (c *openAICompat) GenerateVideo(ctx context.Context, model, prompt string, frameImages []string, onProgress func(status string, elapsed time.Duration)) ([]byte, error) {
 	base := strings.TrimSuffix(c.chatURL, "/chat/completions")
 	submit := map[string]interface{}{"model": model, "prompt": prompt}
+	// frame_images entries are objects, not bare URLs: the first image is the
+	// video's first frame, a second one its last frame. Any further images go
+	// in as style references (input_references).
 	if len(frameImages) > 0 {
-		submit["frame_images"] = frameImages
+		frame := func(url, frameType string) map[string]interface{} {
+			return map[string]interface{}{
+				"type":       "image_url",
+				"image_url":  map[string]interface{}{"url": url},
+				"frame_type": frameType,
+			}
+		}
+		frames := []interface{}{frame(frameImages[0], "first_frame")}
+		if len(frameImages) > 1 {
+			frames = append(frames, frame(frameImages[1], "last_frame"))
+		}
+		submit["frame_images"] = frames
+		if len(frameImages) > 2 {
+			var refs []interface{}
+			for _, u := range frameImages[2:] {
+				refs = append(refs, map[string]interface{}{
+					"type":      "image_url",
+					"image_url": map[string]interface{}{"url": u},
+				})
+			}
+			submit["input_references"] = refs
+		}
 	}
 	var job struct {
 		ID         string `json:"id"`
