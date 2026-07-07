@@ -98,6 +98,32 @@ CONVERSATION:
 // replacing them with one summary while keeping the system prompt and the latest user
 // exchange verbatim. Best-effort: on any failure it leaves history unchanged.
 func (a *App) maybeCompact(ctx context.Context, session *AgentSession) {
+	_ = a.compactHistory(ctx, session, false)
+}
+
+// CompactAgentHistory force-compacts a native tab's conversation — the /compact
+// command. The provider/model triple comes from the UI so a tab that isn't
+// tracked yet (fresh app restart) can compact its persisted history too.
+func (a *App) CompactAgentHistory(tabID, provider, model, workerModel string) error {
+	a.agentMu.RLock()
+	session, ok := a.agentSessions[tabID]
+	a.agentMu.RUnlock()
+	if !ok {
+		hist, _ := a.loadAgentHistory(tabID)
+		if len(hist) == 0 {
+			return fmt.Errorf("no conversation history to compact")
+		}
+		session = &AgentSession{TabID: tabID, Provider: provider, Model: model, WorkerModel: workerModel, history: hist}
+		a.agentMu.Lock()
+		a.agentSessions[tabID] = session
+		a.agentMu.Unlock()
+	}
+	return a.compactHistory(context.Background(), session, true)
+}
+
+// compactHistory is the shared summarize-and-replace. force skips the budget
+// trigger (manual /compact); the returned error is user-facing.
+func (a *App) compactHistory(ctx context.Context, session *AgentSession, force bool) error {
 	budget := a.contextBudget(session)
 
 	session.mu.Lock()
@@ -107,8 +133,11 @@ func (a *App) maybeCompact(ctx context.Context, session *AgentSession) {
 
 	// Trigger on the chars/4 estimate OR the provider-reported usage of the last
 	// turn — the latter catches tokenizer-dense content the estimate undercounts.
-	if (estTokens(history) <= budget && lastUsage <= budget) || len(history) < 3 {
-		return
+	if !force && estTokens(history) <= budget && lastUsage <= budget {
+		return nil
+	}
+	if len(history) < 3 {
+		return fmt.Errorf("not enough conversation to compact yet")
 	}
 
 	// Clean boundary: summarize everything between the system prompt and the last
@@ -121,7 +150,7 @@ func (a *App) maybeCompact(ctx context.Context, session *AgentSession) {
 		}
 	}
 	if lastUser <= 1 {
-		return // nothing older than the current turn to summarize (single big turn)
+		return fmt.Errorf("nothing older than the current exchange to summarize")
 	}
 
 	systemTurn := history[0]
@@ -130,21 +159,22 @@ func (a *App) maybeCompact(ctx context.Context, session *AgentSession) {
 
 	prov, err := a.providerFor(session.Provider)
 	if err != nil {
-		return
+		return err
 	}
 	model := session.WorkerModel
 	if model == "" {
 		model = session.Model
 	}
 
-	a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice", Text: "Context window filling up — summarizing earlier conversation…"})
+	a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice", Text: "Summarizing earlier conversation…"})
 	a.emitActivity(session.TabID, fmt.Sprintf("compacting conversation (%s)…", model))
 
 	rendered := clip(renderForSummary(toSummarize), min(budget*4, maxSummaryInputChars)) // keep the summary input bounded
 	msgs := []ChatTurn{{Role: "user", Content: compactSummaryPrompt + rendered}}
 	res, serr := prov.StreamChat(ctx, model, msgs, nil, "", StreamCallbacks{})
 	if serr != nil {
-		return
+		a.emitActivity(session.TabID, "")
+		return serr
 	}
 	a.recordUsage(session, msgs, res)
 	summary := res.Content
@@ -152,7 +182,8 @@ func (a *App) maybeCompact(ctx context.Context, session *AgentSession) {
 		summary = res.Reasoning
 	}
 	if strings.TrimSpace(summary) == "" {
-		return
+		a.emitActivity(session.TabID, "")
+		return fmt.Errorf("summarizer returned no text")
 	}
 
 	newHistory := []ChatTurn{
@@ -168,7 +199,9 @@ func (a *App) maybeCompact(ctx context.Context, session *AgentSession) {
 	a.persistAgentHistory(session)
 
 	a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice", Text: "Earlier conversation summarized to free up context."})
+	a.emitActivity(session.TabID, "")
 	a.emitUsage(session)
+	return nil
 }
 
 // maybePruneToolResults frees context mid-run by clearing the bodies of older

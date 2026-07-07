@@ -158,6 +158,10 @@ func (c *chatPanel) onCommand(action string) {
 	case "workdir":
 		c.pickWorkDirThen(nil)
 	case "sessions":
+		if c.tab.Provider != "" && c.tab.Provider != "claude" {
+			c.systemNote("/sessions browses Claude sessions — this tab runs " + c.tab.Provider + ".")
+			return
+		}
 		c.ui.showClaudeSessionBrowser(c.tab)
 	case "settings":
 		c.ui.showSettings()
@@ -176,7 +180,20 @@ func (c *chatPanel) onCommand(action string) {
 	case "help":
 		c.showHelp()
 	case "compact":
-		c.systemNote("Compaction happens automatically when the context fills; use /clear to reset.")
+		if c.tab.Provider == "" || c.tab.Provider == "claude" {
+			c.systemNote("Claude tabs compact automatically; the CLI doesn't expose /compact in stream mode. Use /clear to reset.")
+			return
+		}
+		if c.isBusy() {
+			c.systemNote("Can't compact while a run is in progress.")
+			return
+		}
+		// Progress and success notes arrive as agent "notice" events.
+		go func() {
+			if err := c.ui.app.CompactAgentHistory(c.tab.ID, c.tab.Provider, c.tab.Model, c.tab.WorkerModel); err != nil {
+				c.systemNote("Compact failed: " + err.Error())
+			}
+		}()
 	}
 }
 
