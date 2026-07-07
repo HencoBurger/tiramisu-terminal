@@ -344,10 +344,9 @@ type AgentModels struct {
 // AgentStart begins a fresh native-provider conversation in a tab.
 func (a *App) AgentStart(tabID, provider string, m AgentModels, workDir, prompt string, images []string, mode string) error {
 	a.stopAgentForTab(tabID)
-	history := []ChatTurn{
-		{Role: "user", Content: prompt, Images: images},
-	}
-	a.startAgentRun(tabID, provider, m, workDir, history, mode)
+	turn := ChatTurn{Role: "user", Content: prompt, Images: images}
+	annotateAttachments(workDir, &turn)
+	a.startAgentRun(tabID, provider, m, workDir, []ChatTurn{turn}, mode)
 	return nil
 }
 
@@ -357,19 +356,22 @@ func (a *App) AgentSend(tabID, provider string, m AgentModels, workDir, prompt s
 	a.agentMu.RLock()
 	session, ok := a.agentSessions[tabID]
 	a.agentMu.RUnlock()
+	turn := ChatTurn{Role: "user", Content: prompt, Images: images}
+	annotateAttachments(workDir, &turn)
 	if !ok {
 		// Restore persisted context across restarts so follow-ups keep their history.
 		if hist, _ := a.loadAgentHistory(tabID); len(hist) > 0 {
-			history := append(append([]ChatTurn{}, hist...), ChatTurn{Role: "user", Content: prompt, Images: images})
+			history := append(append([]ChatTurn{}, hist...), turn)
 			a.startAgentRun(tabID, provider, m, workDir, history, mode)
 			return nil
 		}
-		return a.AgentStart(tabID, provider, m, workDir, prompt, images, mode)
+		a.startAgentRun(tabID, provider, m, workDir, []ChatTurn{turn}, mode)
+		return nil
 	}
 
 	a.stopAgentForTab(tabID)
 	session.mu.Lock()
-	history := append(append([]ChatTurn{}, session.history...), ChatTurn{Role: "user", Content: prompt, Images: images})
+	history := append(append([]ChatTurn{}, session.history...), turn)
 	session.mu.Unlock()
 	a.startAgentRun(tabID, provider, m, workDir, history, mode)
 	return nil
@@ -1315,6 +1317,11 @@ func loadSourceImages(workDir string, args map[string]interface{}) ([]string, er
 // saveDataURLImage decodes a data:image/...;base64 URL into
 // <workDir>/generated-images/img-<n>.<ext> and returns the path.
 func saveDataURLImage(workDir, dataURL string) (string, error) {
+	return saveDataURLImageIn(workDir, "generated-images", "img", dataURL)
+}
+
+// saveDataURLImageIn decodes a data URL into <workDir>/<sub>/<prefix>-<n>.<ext>.
+func saveDataURLImageIn(workDir, sub, prefix, dataURL string) (string, error) {
 	rest, ok := strings.CutPrefix(dataURL, "data:")
 	if !ok {
 		return "", fmt.Errorf("not a data URL")
@@ -1334,16 +1341,44 @@ func saveDataURLImage(workDir, dataURL string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("decoding image: %w", err)
 	}
-	dir := filepath.Join(workDir, "generated-images")
+	dir := filepath.Join(workDir, sub)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("img-%d%s", atomic.AddInt64(&genImageSeq, 1), ext)
+	name := fmt.Sprintf("%s-%d%s", prefix, atomic.AddInt64(&genImageSeq, 1), ext)
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, raw, 0644); err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+// annotateAttachments saves a user turn's pasted images into
+// <workDir>/attachments and appends their paths to the turn content. Without
+// this, pasted images exist only as data URLs in history: file-path tools
+// (generate_image/generate_video source_images) can't reach them, and once a
+// vision model replaces the attachment with a description the original pixels
+// are unreachable. The note keeps the file usable in both cases.
+func annotateAttachments(workDir string, turn *ChatTurn) {
+	if len(turn.Images) == 0 || workDir == "" {
+		return
+	}
+	var paths []string
+	for _, img := range turn.Images {
+		p, err := saveDataURLImageIn(workDir, "attachments", "att", img)
+		if err != nil {
+			continue
+		}
+		if rel, rerr := filepath.Rel(workDir, p); rerr == nil {
+			p = rel
+		}
+		paths = append(paths, p)
+	}
+	if len(paths) > 0 {
+		turn.Content += "\n\n[The attached image(s) are saved in the working directory at: " +
+			strings.Join(paths, ", ") +
+			". To transform, redraw, or animate them, pass these paths as source_images to generate_image / generate_video — do not ask the user to save the file.]"
+	}
 }
 
 // genImageSeq numbers generated-image files uniquely within a run; combined

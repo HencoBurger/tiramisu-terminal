@@ -26,7 +26,7 @@ func newChatEntry(onSend, onPasteImage func()) *chatEntry {
 	e := &chatEntry{onSend: onSend, onPasteImage: onPasteImage}
 	e.MultiLine = true
 	e.Wrapping = fyne.TextWrapWord
-	e.SetPlaceHolder("Message… (Enter to send, Shift+Enter for newline, ↑/↓ for history, / for commands, Ctrl+V to paste an image)")
+	e.SetPlaceHolder("Message… (Enter to send, Shift+Enter for newline, Up/Down for history, / for commands, Ctrl+V to paste an image)")
 	e.ExtendBaseWidget(e)
 	return e
 }
