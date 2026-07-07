@@ -10,20 +10,31 @@ import (
 )
 
 // chatEntry is a multiline entry where Enter submits and Shift+Enter inserts a
-// newline (the chat convention).
+// newline (the chat convention). Ctrl+V additionally checks the clipboard for
+// an image and stages it, since Fyne's clipboard only carries text.
 type chatEntry struct {
 	widget.Entry
-	onSend func()
-	shift  bool
+	onSend       func()
+	onPasteImage func()
+	shift        bool
 }
 
-func newChatEntry(onSend func()) *chatEntry {
-	e := &chatEntry{onSend: onSend}
+func newChatEntry(onSend, onPasteImage func()) *chatEntry {
+	e := &chatEntry{onSend: onSend, onPasteImage: onPasteImage}
 	e.MultiLine = true
 	e.Wrapping = fyne.TextWrapWord
-	e.SetPlaceHolder("Message… (Enter to send, Shift+Enter for newline, / for commands)")
+	e.SetPlaceHolder("Message… (Enter to send, Shift+Enter for newline, / for commands, Ctrl+V to paste an image)")
 	e.ExtendBaseWidget(e)
 	return e
+}
+
+// TypedShortcut intercepts paste to also stage a clipboard image (if any),
+// then falls through to the normal text paste.
+func (e *chatEntry) TypedShortcut(s fyne.Shortcut) {
+	if _, ok := s.(*fyne.ShortcutPaste); ok && e.onPasteImage != nil {
+		e.onPasteImage()
+	}
+	e.Entry.TypedShortcut(s)
 }
 
 func (e *chatEntry) TypedKey(k *fyne.KeyEvent) {
@@ -52,29 +63,35 @@ func (e *chatEntry) KeyUp(k *fyne.KeyEvent) {
 	e.Entry.KeyUp(k)
 }
 
-// chatInput is the entry + send button + slash-command autocomplete popup.
-type chatInput struct {
-	ui       *UI
-	entry    *chatEntry
-	root     *fyne.Container
-	onSubmit func(text string)
-	onCmd    func(action string)
-	onAttach func()
-	popup    *widget.PopUpMenu
-	chip     *widget.Label
+// chatInputCallbacks wires the input widget to the panel's actions.
+type chatInputCallbacks struct {
+	submit     func(text string)
+	command    func(action string)
+	attach     func() // attach button (announces if no image found)
+	pasteImage func() // Ctrl+V (silent if no image found)
 }
 
-func newChatInput(u *UI, onSubmit func(text string), onCmd func(action string), onAttach func()) *chatInput {
-	ci := &chatInput{ui: u, onSubmit: onSubmit, onCmd: onCmd, onAttach: onAttach}
-	ci.entry = newChatEntry(ci.submit)
+// chatInput is the entry + send button + slash-command autocomplete popup.
+type chatInput struct {
+	ui    *UI
+	entry *chatEntry
+	root  *fyne.Container
+	cb    chatInputCallbacks
+	popup *widget.PopUpMenu
+	chip  *widget.Label
+}
+
+func newChatInput(u *UI, cb chatInputCallbacks) *chatInput {
+	ci := &chatInput{ui: u, cb: cb}
+	ci.entry = newChatEntry(ci.submit, cb.pasteImage)
 	ci.entry.OnChanged = ci.onChanged
 	ci.chip = widget.NewLabel("")
 
 	send := widget.NewButtonWithIcon("", theme.MailSendIcon(), ci.submit)
 	send.Importance = widget.HighImportance
 	attach := widget.NewButtonWithIcon("", theme.ContentAddIcon(), func() {
-		if ci.onAttach != nil {
-			ci.onAttach()
+		if ci.cb.attach != nil {
+			ci.cb.attach()
 		}
 	})
 	attach.Importance = widget.LowImportance
@@ -109,13 +126,13 @@ func (ci *chatInput) submit() {
 		}
 		for _, cmd := range slashCommands {
 			if cmd.Name == word {
-				ci.onCmd(cmd.Action)
+				ci.cb.command(cmd.Action)
 				return
 			}
 		}
 		// Unknown slash: fall through and send as a normal message.
 	}
-	ci.onSubmit(text)
+	ci.cb.submit(text)
 }
 
 // onChanged shows a command autocomplete popup while the text is a bare "/word".
@@ -135,7 +152,7 @@ func (ci *chatInput) onChanged(text string) {
 		items = append(items, fyne.NewMenuItem(cmd.Name+" — "+cmd.Description, func() {
 			ci.entry.SetText("")
 			ci.hidePopup()
-			ci.onCmd(cmd.Action)
+			ci.cb.command(cmd.Action)
 		}))
 	}
 	ci.hidePopup()

@@ -57,7 +57,12 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 	header := container.NewBorder(nil, nil,
 		c.buildHeaderLeft(), c.meterLbl, widget.NewLabel(""))
 
-	c.input = newChatInput(u, c.onSubmit, c.onCommand, c.attachClipboardImage)
+	c.input = newChatInput(u, chatInputCallbacks{
+		submit:     c.onSubmit,
+		command:    c.onCommand,
+		attach:     func() { c.attachClipboardImage(true) },
+		pasteImage: func() { c.attachClipboardImage(false) },
+	})
 
 	bottom := container.NewVBox(c.statusLbl, c.formArea, c.input.object())
 	c.root = container.NewBorder(header, bottom, nil, nil, c.scroll)
@@ -284,20 +289,30 @@ func (c *chatPanel) assistantLabel() string {
 }
 
 // attachClipboardImage pulls an image from the clipboard (via the pure-Go
-// xclip/wl-paste helper) and stages it for the next message. Claude CLI ignores
-// images; only native vision models consume them.
-func (c *chatPanel) attachClipboardImage() {
-	dataURL, err := c.ui.app.GetClipboardImage()
-	if err != nil || dataURL == "" {
-		c.systemNote("No image found on the clipboard.")
-		return
-	}
-	if c.tab.Provider == "" || c.tab.Provider == "claude" {
-		c.systemNote("Images are only supported by Ollama/OpenRouter vision models, not Claude CLI.")
-		return
-	}
-	c.pendingImages = append(c.pendingImages, dataURL)
-	c.input.setAttachmentCount(len(c.pendingImages))
+// xclip/wl-paste helper) and stages it for the next message. It runs the shell
+// probe off the UI goroutine so pasting never blocks. When announce is false
+// (the Ctrl+V path) it stays silent if there's no image, so ordinary text
+// pastes don't produce noise; the attach button passes true.
+func (c *chatPanel) attachClipboardImage(announce bool) {
+	go func() {
+		dataURL, err := c.ui.app.GetClipboardImage()
+		if err != nil || dataURL == "" {
+			if announce {
+				c.ui.do(func() { c.systemNote("No image found on the clipboard.") })
+			}
+			return
+		}
+		if c.tab.Provider == "" || c.tab.Provider == "claude" {
+			if announce {
+				c.ui.do(func() { c.systemNote("Images are only supported by Ollama/OpenRouter vision models, not Claude CLI.") })
+			}
+			return
+		}
+		c.ui.do(func() {
+			c.pendingImages = append(c.pendingImages, dataURL)
+			c.input.setAttachmentCount(len(c.pendingImages))
+		})
+	}()
 }
 
 func (c *chatPanel) systemNote(text string) {
