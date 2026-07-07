@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"encoding/base64"
 	"io"
 	"sync"
@@ -25,6 +26,12 @@ type ptyBridge struct {
 	cfgCh chan terminal.Config
 
 	captureRing bool
+
+	// mouseCompat rewrites mouse-tracking enables the widget doesn't know
+	// (1002 button-event tracking, what nvim requests) into plain V200
+	// tracking (1000, which it does), so clicks get reported to the app.
+	// Set before start; used by the IDE (nvim) panel.
+	mouseCompat bool
 
 	mu      sync.Mutex
 	started bool
@@ -108,8 +115,22 @@ func (b *ptyBridge) subscribeOutput() {
 		if b.captureRing {
 			b.capture(data)
 		}
+		if b.mouseCompat {
+			data = rewriteMouseModes(data)
+		}
 		_, _ = b.pipeW.Write(data)
 	})
+}
+
+// rewriteMouseModes downgrades DECSET/DECRST 1002 to 1000 (see mouseCompat).
+// Best-effort: a sequence split across output chunks is missed, but these
+// arrive once at startup in practice.
+func rewriteMouseModes(data []byte) []byte {
+	if !bytes.Contains(data, []byte("[?1002")) {
+		return data
+	}
+	data = bytes.ReplaceAll(data, []byte("\x1b[?1002h"), []byte("\x1b[?1000h"))
+	return bytes.ReplaceAll(data, []byte("\x1b[?1002l"), []byte("\x1b[?1000l"))
 }
 
 // writePipe injects bytes directly into the widget (e.g. scrollback replay).

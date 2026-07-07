@@ -66,14 +66,36 @@ func DialNvim(socket string, onBuf func(event, file string, modified bool)) (*Nv
 
 	c := &NvimClient{v: v}
 
-	// Bind Ctrl+S to save, and force guicursor off after the user's config has
-	// loaded — the terminal widget mis-parses nvim's cursor-shape sequence and
-	// leaks a stray "q", and cursor shaping has no visual effect in this GUI
-	// terminal anyway.
+	// IDE presentation defaults and VS Code-style keymaps, applied after the
+	// user's config so the editor tab behaves like an IDE pane even with a
+	// vanilla nvim. guicursor is forced off because the terminal widget
+	// mis-parses nvim's cursor-shape sequence and leaks a stray "q" (cursor
+	// shaping has no visual effect in this GUI terminal anyway). The clipboard
+	// maps use the "+" register, which needs a provider (xclip/wl-clipboard).
+	// The maps are documented in the editor toolbar's Shortcuts popup — keep
+	// the two in sync.
 	const setup2 = `
 pcall(function()
-  vim.keymap.set({'n','i','v'}, '<C-s>', '<cmd>write<cr>', {silent=true})
+  vim.o.number = true
+  vim.o.cursorline = true
+  vim.o.mouse = 'a'
+  vim.o.scrolloff = 3
   vim.o.guicursor = ''
+  local map = vim.keymap.set
+  map({'n','i','v'}, '<C-s>', '<cmd>write<cr>', {silent=true})
+  map({'n','i'}, '<C-z>', '<cmd>undo<cr>', {silent=true})
+  map({'n','i'}, '<C-y>', '<cmd>redo<cr>', {silent=true})
+  map('n', '<C-f>', '/')
+  map('i', '<C-f>', '<Esc>/')
+  map('n', '<C-g>', ':')
+  map('i', '<C-g>', '<Esc>:')
+  map({'n','i'}, '<C-a>', '<Esc>ggVG')
+  map('v', '<C-c>', '"+y', {silent=true})
+  map('v', '<C-x>', '"+d', {silent=true})
+  map('n', '<C-v>', '"+p', {silent=true})
+  map('i', '<C-v>', '<C-r><C-o>+', {silent=true})
+  map('n', '<C-_>', 'gcc', {remap=true, silent=true})
+  map('v', '<C-_>', 'gc', {remap=true, silent=true})
 end)
 return true`
 	var kok bool
@@ -174,6 +196,21 @@ func (c *NvimClient) RestoreBuffers(openFiles []string, active string) error {
 		return c.OpenFile(active, 0)
 	}
 	return nil
+}
+
+// Input feeds keys (nvim key notation, e.g. "<ScrollWheelUp>") into nvim.
+func (c *NvimClient) Input(keys string) {
+	_ = c.call(func(v *nvim.Nvim) error { _, err := v.Input(keys); return err })
+}
+
+// GotoLine jumps the current window to a 1-based line and centers the view.
+func (c *NvimClient) GotoLine(line int) error {
+	if line < 1 {
+		line = 1
+	}
+	return c.call(func(v *nvim.Nvim) error {
+		return v.Command(fmt.Sprintf("normal! %dGzz", line))
+	})
 }
 
 // Checktime asks nvim to reload externally-changed buffers (autoread), never

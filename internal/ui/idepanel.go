@@ -4,10 +4,13 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -22,11 +25,21 @@ type idePanel struct {
 	tab *TabState
 
 	tree     *widget.Tree
-	editor   *fyne.Container // border: toolbar + terminal (terminal swapped on restart)
+	editor   *fyne.Container // border: toolbar + editorArea
 	split    *container.Split
 	root     *fyne.Container // stack: split + optional crash overlay
 	overlay  fyne.CanvasObject
 	nvimGone bool
+
+	// Markdown view state: editorArea holds the terminal, a source/preview
+	// split, or the preview alone depending on viewMode (see mdpreview.go).
+	editorArea    *fyne.Container
+	previewRich   *widget.RichText
+	previewScroll *container.Scroll
+	codeBtn       *widget.Button
+	splitBtn      *widget.Button
+	fullBtn       *widget.Button
+	modeBox       *fyne.Container // view switcher; visible only for .md buffers
 
 	bridge     *ptyBridge
 	socket     string
@@ -40,6 +53,7 @@ type idePanel struct {
 	dirtySet  map[string]bool
 	bufOpen   map[string]bool
 	activeBuf string
+	viewMode  int // viewCode | viewSplit | viewFull
 }
 
 func newIDEPanel(u *UI, st *TabState) *idePanel {
@@ -56,7 +70,9 @@ func newIDEPanel(u *UI, st *TabState) *idePanel {
 	}
 	p.tree = u.newFileTree(root, p.openInEditor)
 	p.bridge = newPTYBridge(u, st.ID, false)
-	p.editor = container.NewBorder(p.buildToolbar(), nil, nil, nil, p.bridge.term)
+	p.bridge.mouseCompat = true
+	p.editorArea = container.NewStack(p.wrappedTerm())
+	p.editor = container.NewBorder(p.buildToolbar(), nil, nil, nil, p.editorArea)
 	p.split = container.NewHSplit(container.NewScroll(p.tree), p.editor)
 	p.split.SetOffset(0.22)
 	p.root = container.NewStack(p.split)
@@ -125,6 +141,7 @@ func (p *idePanel) boot(cols, rows int) {
 			if c := p.currentClient(); c != nil {
 				c.Checktime()
 			}
+			p.refreshPreview() // saves from nvim land here via the file watcher
 		})
 		_ = p.ui.app.WatchEditorFiles(p.tab.ID, p.tab.OpenFiles)
 	}()
@@ -180,6 +197,10 @@ func (p *idePanel) onBufEvent(event, file string, modified bool) {
 	p.tab.ActiveFile = active
 	_ = p.ui.app.WatchEditorFiles(p.tab.ID, files)
 	p.ui.scheduleSave()
+	if event == "BufEnter" {
+		p.syncModeUI()
+		p.refreshPreview()
+	}
 }
 
 func (p *idePanel) persistState() {
@@ -283,20 +304,126 @@ func (p *idePanel) restart() {
 			p.overlay = nil
 		}
 		p.bridge = newPTYBridge(p.ui, p.tab.ID, false)
-		p.editor.Objects[0] = p.bridge.term // border center is the first object
-		p.editor.Refresh()
+		p.bridge.mouseCompat = true
+		p.applyViewMode() // rebuild the editor area around the new terminal
 		p.bridge.start(p.boot)
 		p.focus()
 	})
 }
 
-// buildToolbar is the editor's action strip: Run menu + markdown preview toggle.
+// buildToolbar is the editor's action strip: Run menu, go-to-line, the
+// shortcuts popup, and the markdown view switcher (Code / Split / Preview;
+// the active mode is highlighted).
 func (p *idePanel) buildToolbar() *fyne.Container {
 	runBtn := widget.NewButtonWithIcon("Run", theme.MediaPlayIcon(), p.showRunMenu)
 	runBtn.Importance = widget.LowImportance
-	previewBtn := widget.NewButtonWithIcon("Preview .md", theme.DocumentIcon(), p.toggleMarkdownPreview)
-	previewBtn.Importance = widget.LowImportance
-	return container.NewHBox(runBtn, previewBtn)
+	gotoBtn := widget.NewButtonWithIcon("Go to line", theme.SearchIcon(), p.promptGotoLine)
+	gotoBtn.Importance = widget.LowImportance
+	helpBtn := widget.NewButtonWithIcon("", theme.HelpIcon(), p.showShortcutsPopup)
+	helpBtn.Importance = widget.LowImportance
+	p.codeBtn = widget.NewButtonWithIcon("Code", theme.DocumentCreateIcon(), func() { p.setViewMode(viewCode) })
+	p.splitBtn = widget.NewButtonWithIcon("Split", theme.GridIcon(), func() { p.setViewMode(viewSplit) })
+	p.fullBtn = widget.NewButtonWithIcon("Preview", theme.VisibilityIcon(), func() { p.setViewMode(viewFull) })
+	p.styleModeButtons()
+	p.modeBox = container.NewHBox(p.codeBtn, p.splitBtn, p.fullBtn)
+	p.modeBox.Hide() // shown by syncModeUI once an .md buffer is active
+	return container.NewHBox(runBtn, gotoBtn, helpBtn, p.modeBox)
+}
+
+// promptGotoLine asks for a line number and jumps the editor there.
+func (p *idePanel) promptGotoLine() {
+	entry := widget.NewEntry()
+	entry.SetPlaceHolder("Line number")
+	showFormDialog(p.ui.win, "Go to line", entry, func(ok bool) {
+		if !ok {
+			return
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(entry.Text))
+		if err != nil || n < 1 {
+			return
+		}
+		if c := p.currentClient(); c != nil {
+			_ = c.GotoLine(n)
+		}
+		p.focus()
+	})
+	p.ui.win.Canvas().Focus(entry)
+}
+
+// editorShortcutsMD documents the VS Code-style keymaps installed by DialNvim
+// plus the app-level bindings — keep in sync with the lua setup in nvim.go.
+const editorShortcutsMD = `## Editing
+
+- **Ctrl+S** — save
+- **Ctrl+Z / Ctrl+Y** — undo / redo
+- **Ctrl+A** — select all
+- **Ctrl+C / Ctrl+X** — copy / cut selection
+- **Ctrl+V** — paste
+- **Ctrl+/** — toggle comment
+
+## Navigation
+
+- **Ctrl+F** — find (type pattern, Enter; then n / N for next / previous)
+- **Ctrl+G** — go to line (type the number, Enter)
+- **Mouse** — click to place the cursor, wheel to scroll
+
+## App
+
+- **Ctrl+T** — new tab, **Ctrl+Shift+W** — close tab
+- **Ctrl+Tab / Ctrl+Shift+Tab** — next / previous tab
+- **Ctrl+1…9** — jump to tab
+- **Ctrl+Shift+S** — switch session
+
+All of nvim's own keys still work underneath.`
+
+// showShortcutsPopup shows the editor shortcut cheat sheet.
+func (p *idePanel) showShortcutsPopup() {
+	md := widget.NewRichTextFromMarkdown(editorShortcutsMD)
+	md.Wrapping = fyne.TextWrapWord
+	d := dialog.NewCustom("Editor shortcuts", "Close", container.NewScroll(md), p.ui.win)
+	d.Resize(fyne.NewSize(440, 480))
+	d.Show()
+}
+
+// wrappedTerm wraps the terminal in a scroll proxy so the mouse wheel works:
+// the upstream widget doesn't implement fyne.Scrollable, so wheel events fall
+// through to the proxy, which feeds them to nvim as wheel keys over RPC.
+func (p *idePanel) wrappedTerm() fyne.CanvasObject {
+	return newTermScrollProxy(p.bridge.term, func(up bool) {
+		c := p.currentClient()
+		if c == nil {
+			return
+		}
+		if up {
+			c.Input("<ScrollWheelUp>")
+		} else {
+			c.Input("<ScrollWheelDown>")
+		}
+	})
+}
+
+// termScrollProxy renders its content unchanged but catches scroll events the
+// content ignores.
+type termScrollProxy struct {
+	widget.BaseWidget
+	content  fyne.CanvasObject
+	onScroll func(up bool)
+}
+
+func newTermScrollProxy(content fyne.CanvasObject, onScroll func(up bool)) *termScrollProxy {
+	t := &termScrollProxy{content: content, onScroll: onScroll}
+	t.ExtendBaseWidget(t)
+	return t
+}
+
+func (t *termScrollProxy) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(t.content)
+}
+
+func (t *termScrollProxy) Scrolled(ev *fyne.ScrollEvent) {
+	if t.onScroll != nil && ev.Scrolled.DY != 0 {
+		t.onScroll(ev.Scrolled.DY > 0)
+	}
 }
 
 func nvimMissingView() fyne.CanvasObject {
