@@ -40,20 +40,99 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
   sudo apt install gcc libgl1-mesa-dev xorg-dev libxxf86vm-dev neovim
   ```
 
-## Getting Started
+## Building & Running
+
+Tiramisu is a standard Go module — no separate frontend build, no `wails`/`npm`
+step. Make sure the [prerequisites](#prerequisites) above are installed (on
+Linux the C toolchain and OpenGL/X11 headers are required because Fyne uses
+cgo), then:
 
 ```bash
-# Build
-go build -o tiramisu .
+# Clone
+git clone <repo-url> tiramisu && cd tiramisu
 
-# Run
+# Quick run (compiles and launches in one step — good for trying it out)
+go run .
+
+# Build a binary, then run it
+go build -o tiramisu .
 ./tiramisu
 
-# Test (parser + nvim/Ollama integration tests skip when those aren't available)
-go test ./...
+# Install to your Go bin dir ($(go env GOPATH)/bin, usually ~/go/bin on PATH)
+go install .
+tiramisu
 ```
 
-On first launch, pick or create a **window session**, then add chat / terminal / editor tabs.
+The build produces a single self-contained executable — copy it anywhere and run
+it directly. A release build with debug symbols stripped:
+
+```bash
+go build -ldflags="-s -w" -o tiramisu .
+```
+
+On first launch, pick or create a **window session**, then add chat / terminal /
+editor tabs with the `+` button in the tab bar (or `Ctrl+T`).
+
+### Running the tests
+
+```bash
+# All tests. The nvim RPC and Ollama chat integration tests skip automatically
+# when nvim isn't on PATH or Ollama isn't reachable on :11434.
+go test ./...
+
+# Just the fast unit tests (event parsers, config round-trip), with the race detector
+go test -race -short ./internal/...
+```
+
+### Development shortcut
+
+To skip the session picker while hacking on a single tab type, set
+`TIRAMISU_DEV_TAB` (`chat`, `terminal`, or `ide`) — it opens a scratch session
+with one tab of that type. `TIRAMISU_DEV_WORKDIR` sets its working directory and
+`TIRAMISU_DEBUG=1` enables verbose PTY/nvim bring-up logging:
+
+```bash
+TIRAMISU_DEV_TAB=ide TIRAMISU_DEV_WORKDIR="$PWD" TIRAMISU_DEBUG=1 go run .
+```
+
+## Desktop integration (Ubuntu / GNOME icon & launcher)
+
+The app icon (`build/appicon.png`) is embedded in the binary, so the running app
+already shows a proper icon in the **window title bar and the dock**. For a
+permanent entry in the applications menu (and to pin it / group dock windows
+correctly), install a `.desktop` file. The easiest way is Fyne's packaging tool,
+which generates and installs one for you:
+
+```bash
+go install fyne.io/tools/cmd/fyne@latest   # one-time: install the fyne CLI
+
+# From the repo root — installs the binary, icon, and a .desktop entry for the
+# current user (adds it to the GNOME/Ubuntu applications menu):
+fyne install --name Tiramisu --icon build/appicon.png
+```
+
+Prefer to do it by hand? Drop a file at
+`~/.local/share/applications/tiramisu.desktop`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Tiramisu
+Comment=AI coding session manager
+Exec=/full/path/to/tiramisu
+Icon=/full/path/to/build/appicon.png
+Terminal=false
+Categories=Development;
+```
+
+Then refresh the menu with `update-desktop-database ~/.local/share/applications`
+(or just log out and back in). The app can now be launched from the Activities
+overview, pinned to the dock, and will use the correct icon everywhere.
+
+> **Wayland note:** GNOME on Wayland matches a running window to its `.desktop`
+> entry by app id. Tiramisu's Fyne app id is `com.tiramisu.app`; if you want the
+> dock to associate the window with your launcher, name the file
+> `com.tiramisu.app.desktop` and set `StartupWMClass=com.tiramisu.app` in it.
 
 ## Keyboard Shortcuts
 
