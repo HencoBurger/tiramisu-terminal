@@ -66,15 +66,18 @@ func DialNvim(socket string, onBuf func(event, file string, modified bool)) (*Nv
 
 	c := &NvimClient{v: v}
 
-	// Bind Ctrl+S to save in normal/insert/visual modes. The terminal passes
-	// Ctrl+S through to nvim (raw mode), but nvim has no default mapping for it.
-	const keymaps = `
+	// Bind Ctrl+S to save, and force guicursor off after the user's config has
+	// loaded — the terminal widget mis-parses nvim's cursor-shape sequence and
+	// leaks a stray "q", and cursor shaping has no visual effect in this GUI
+	// terminal anyway.
+	const setup2 = `
 pcall(function()
   vim.keymap.set({'n','i','v'}, '<C-s>', '<cmd>write<cr>', {silent=true})
+  vim.o.guicursor = ''
 end)
 return true`
 	var kok bool
-	_ = v.ExecLua(keymaps, &kok)
+	_ = v.ExecLua(setup2, &kok)
 
 	if onBuf != nil {
 		if err := v.RegisterHandler("tiramisu_buf", func(event, file string, modified bool) {

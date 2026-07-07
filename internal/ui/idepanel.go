@@ -98,7 +98,11 @@ func (p *idePanel) boot(cols, rows int) {
 		}
 	})
 
-	argv := []string{"nvim", "--listen", socket}
+	// --cmd 'set guicursor=' (runs before config) stops nvim from emitting the
+	// DECSCUSR cursor-shape sequence (CSI Ps SP q), which the terminal widget
+	// mis-parses — leaking a stray "q" on every mode change. The GUI terminal
+	// draws its own cursor, so nvim's cursor shaping has no visual effect here.
+	argv := []string{"nvim", "--cmd", "set guicursor=", "--listen", socket}
 	if err := p.ui.app.TerminalStartCmd(p.tab.ID, cols, rows, p.tab.WorkDir, argv, nil); err != nil {
 		p.bridge.writePipe([]byte("\r\n\x1b[31mfailed to start nvim: " + err.Error() + "\x1b[0m\r\n"))
 		return
