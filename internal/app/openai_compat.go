@@ -220,12 +220,24 @@ func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []
 }
 
 // GenerateImage requests image output from an image-capable model (OpenRouter's
-// modalities API; non-streaming). Returns the generated images as data URLs plus
-// any accompanying text.
-func (c *openAICompat) GenerateImage(ctx context.Context, model, prompt string) ([]string, string, error) {
+// modalities API; non-streaming). sourceImages (data URLs) are sent alongside
+// the prompt for edit/variation requests. Returns the generated images as data
+// URLs plus any accompanying text.
+func (c *openAICompat) GenerateImage(ctx context.Context, model, prompt string, sourceImages []string) ([]string, string, error) {
+	var content interface{} = prompt
+	if len(sourceImages) > 0 {
+		parts := []interface{}{map[string]interface{}{"type": "text", "text": prompt}}
+		for _, img := range sourceImages {
+			parts = append(parts, map[string]interface{}{
+				"type":      "image_url",
+				"image_url": map[string]interface{}{"url": img},
+			})
+		}
+		content = parts
+	}
 	reqBody := oaChatRequest{
 		Model:      model,
-		Messages:   []interface{}{map[string]interface{}{"role": "user", "content": prompt}},
+		Messages:   []interface{}{map[string]interface{}{"role": "user", "content": content}},
 		Modalities: []string{"image", "text"},
 	}
 	body, err := json.Marshal(reqBody)

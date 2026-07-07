@@ -1113,13 +1113,18 @@ type askUserArgs struct {
 func (a *App) imageGenTool(session *AgentSession) Tool {
 	return Tool{
 		Name:        "generate_image",
-		Description: "Generate an image from a text prompt using the configured image model. The image is saved into the working directory and shown to the user automatically. Use for any request to create, draw, or render a picture.",
+		Description: "Generate or modify an image using the configured image model. The result is saved into the working directory and shown to the user automatically. To MODIFY an existing image (edit, restyle, add/remove elements), pass its file path in source_images — e.g. the path a previous generate_image call reported — together with a prompt describing the change.",
 		Parameters: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
 				"prompt": map[string]interface{}{
 					"type":        "string",
-					"description": "Detailed description of the image to generate.",
+					"description": "Detailed description of the image to generate, or of the modification to apply to source_images.",
+				},
+				"source_images": map[string]interface{}{
+					"type":        "array",
+					"items":       map[string]interface{}{"type": "string"},
+					"description": "Optional file paths (inside the working directory) of images to modify or use as reference.",
 				},
 			},
 			"required": []string{"prompt"},
@@ -1129,19 +1134,27 @@ func (a *App) imageGenTool(session *AgentSession) Tool {
 			if strings.TrimSpace(prompt) == "" {
 				return "", fmt.Errorf("prompt is required")
 			}
+			sources, err := loadSourceImages(workDir, args)
+			if err != nil {
+				return "", err
+			}
 			prov, err := a.providerFor(session.Provider)
 			if err != nil {
 				return "", err
 			}
 			gen, ok := prov.(interface {
-				GenerateImage(ctx context.Context, model, prompt string) ([]string, string, error)
+				GenerateImage(ctx context.Context, model, prompt string, sourceImages []string) ([]string, string, error)
 			})
 			if !ok {
 				return "", fmt.Errorf("provider %s cannot generate images", session.Provider)
 			}
-			a.emitActivity(session.TabID, fmt.Sprintf("generating image (%s)…", session.ImageModel))
+			verb := "generating"
+			if len(sources) > 0 {
+				verb = "modifying"
+			}
+			a.emitActivity(session.TabID, fmt.Sprintf("%s image (%s)…", verb, session.ImageModel))
 			defer a.emitActivity(session.TabID, "")
-			urls, text, err := gen.GenerateImage(ctx, session.ImageModel, prompt)
+			urls, text, err := gen.GenerateImage(ctx, session.ImageModel, prompt, sources)
 			if err != nil {
 				return "", err
 			}
@@ -1165,6 +1178,49 @@ func (a *App) imageGenTool(session *AgentSession) Tool {
 			return res, nil
 		},
 	}
+}
+
+// loadSourceImages reads the tool's source_images arg into data URLs. Paths
+// must resolve inside the working directory (same containment rule that keeps
+// the tool prompt-free: no arbitrary reads shipped to a remote provider).
+func loadSourceImages(workDir string, args map[string]interface{}) ([]string, error) {
+	raw, _ := args["source_images"].([]interface{})
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	absWork, err := filepath.Abs(workDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, v := range raw {
+		p, _ := v.(string)
+		if p == "" {
+			continue
+		}
+		abs, err := filepath.Abs(resolvePath(workDir, p))
+		if err != nil {
+			return nil, err
+		}
+		if abs != absWork && !strings.HasPrefix(abs, absWork+string(filepath.Separator)) {
+			return nil, fmt.Errorf("source image %q is outside the working directory", p)
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil {
+			return nil, fmt.Errorf("reading source image: %w", err)
+		}
+		mime := "image/png"
+		switch strings.ToLower(filepath.Ext(abs)) {
+		case ".jpg", ".jpeg":
+			mime = "image/jpeg"
+		case ".webp":
+			mime = "image/webp"
+		case ".gif":
+			mime = "image/gif"
+		}
+		out = append(out, "data:"+mime+";base64,"+base64.StdEncoding.EncodeToString(data))
+	}
+	return out, nil
 }
 
 // saveDataURLImage decodes a data:image/...;base64 URL into
