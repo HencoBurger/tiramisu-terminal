@@ -173,10 +173,20 @@ func (e *modelEntry) filter(q string) {
 		return
 	}
 	var match []string
+	exact := false
 	for _, o := range e.all {
 		if strings.Contains(strings.ToLower(o), q) {
 			match = append(match, o)
 		}
+		if strings.ToLower(o) == q {
+			exact = true
+		}
+	}
+	// The text being a chosen model (exact match) isn't a search — show the
+	// full list so the dropdown can switch to anything, not just neighbors.
+	if exact {
+		e.SetOptions(e.all)
+		return
 	}
 	e.SetOptions(match)
 }
