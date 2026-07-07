@@ -54,19 +54,20 @@ const (
 type TabState struct {
 	mu sync.Mutex
 
-	ID          string
-	Name        string
-	WorkDir     string
-	SessionID   string // Claude CLI session id
-	Provider    string // "" | "claude" | "ollama" | "openrouter"
-	Model       string
-	WorkerModel string
-	ImageModel  string
-	Effort      string
-	Mode        ConvMode
-	Type        TabType
-	ProfileID   string
-	Sound       string
+	ID           string
+	Name         string
+	WorkDir      string
+	SessionID    string // Claude CLI session id
+	Provider     string // "" | "claude" | "ollama" | "openrouter"
+	Model        string
+	WorkerModel  string
+	ImageModel   string
+	Effort       string
+	ShellProfile string // terminal tabs: named ShellProfile to launch
+	Mode         ConvMode
+	Type         TabType
+	ProfileID    string
+	Sound        string
 
 	// IDE tabs.
 	OpenFiles  []string
@@ -145,6 +146,7 @@ func (t *TabState) toConfig() app.TabConfig {
 		WorkerModel:   t.WorkerModel,
 		ImageModel:    t.ImageModel,
 		Effort:        t.Effort,
+		ShellProfile:  t.ShellProfile,
 		Type:          t.Type,
 		OpenFiles:     t.OpenFiles,
 		ActiveFile:    t.ActiveFile,
@@ -158,22 +160,23 @@ func tabFromConfig(c app.TabConfig) *TabState {
 		typ = "chat"
 	}
 	return &TabState{
-		ID:          c.ID,
-		Name:        c.Name,
-		WorkDir:     c.WorkDir,
-		SessionID:   c.SessionID,
-		Provider:    c.Provider,
-		Model:       c.Model,
-		WorkerModel: c.WorkerModel,
-		ImageModel:  c.ImageModel,
-		Effort:      c.Effort,
-		Mode:        "build",
-		Type:        typ,
-		ProfileID:   c.ProfileID,
-		Sound:       c.SoundOverride,
-		OpenFiles:   c.OpenFiles,
-		ActiveFile:  c.ActiveFile,
-		Status:      StatusIdle,
+		ID:           c.ID,
+		Name:         c.Name,
+		WorkDir:      c.WorkDir,
+		SessionID:    c.SessionID,
+		Provider:     c.Provider,
+		Model:        c.Model,
+		WorkerModel:  c.WorkerModel,
+		ImageModel:   c.ImageModel,
+		Effort:       c.Effort,
+		ShellProfile: c.ShellProfile,
+		Mode:         "build",
+		Type:         typ,
+		ProfileID:    c.ProfileID,
+		Sound:        c.SoundOverride,
+		OpenFiles:    c.OpenFiles,
+		ActiveFile:   c.ActiveFile,
+		Status:       StatusIdle,
 	}
 }
 

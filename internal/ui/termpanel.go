@@ -2,9 +2,12 @@ package ui
 
 import (
 	"encoding/base64"
+	"os"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+
+	"tiramisu/internal/app"
 )
 
 // scrollbackEnabled is the kill-switch for best-effort scrollback replay.
@@ -47,8 +50,9 @@ func (t *terminalPanel) boot(cols, rows int) {
 			}
 		}
 	}
-	debugf("term %s boot cols=%d rows=%d", id, cols, rows)
-	if err := t.ui.app.TerminalStart(id, cols, rows, t.tab.WorkDir); err != nil {
+	argv := t.resolveArgv()
+	debugf("term %s boot cols=%d rows=%d argv=%v", id, cols, rows, argv)
+	if err := t.ui.app.TerminalStartCmd(id, cols, rows, t.tab.WorkDir, argv, nil); err != nil {
 		t.bridge.writePipe([]byte("\r\n\x1b[31mfailed to start shell: " + err.Error() + "\x1b[0m\r\n"))
 		return
 	}
@@ -56,6 +60,34 @@ func (t *terminalPanel) boot(cols, rows int) {
 		t.tab.InitialCommand = ""
 		_ = t.ui.app.TerminalInput(id, base64.StdEncoding.EncodeToString([]byte(cmd+"\n")))
 	}
+}
+
+// resolveArgv maps the tab's shell profile to a command, falling back to the
+// default shell when unset, deleted, or unparseable (with a dim banner so the
+// fallback isn't silent).
+func (t *terminalPanel) resolveArgv() []string {
+	fallback := []string{orDefault(os.Getenv("SHELL"), "/bin/bash")}
+	name := t.tab.ShellProfile
+	if name == "" {
+		return fallback
+	}
+	var found *app.ShellProfile
+	for _, p := range t.ui.app.GetGlobalConfig().ShellProfiles {
+		if p.Name == name {
+			found = &p
+			break
+		}
+	}
+	if found == nil {
+		t.bridge.writePipe([]byte("\x1b[2mshell profile \"" + name + "\" no longer exists — using default shell\x1b[0m\r\n"))
+		return fallback
+	}
+	argv, err := app.SplitCommand(found.Command)
+	if err != nil {
+		t.bridge.writePipe([]byte("\x1b[2mshell profile \"" + name + "\": " + err.Error() + " — using default shell\x1b[0m\r\n"))
+		return fallback
+	}
+	return argv
 }
 
 func (t *terminalPanel) onClose() {

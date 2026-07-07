@@ -8,6 +8,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"tiramisu/internal/app"
@@ -69,6 +70,50 @@ func (u *UI) showSettings() {
 	)
 	secrets := container.NewVBox(keyEntry, keyClear)
 
+	// Shell profiles: a dynamic name+command list editor.
+	type profRow struct{ name, cmd *widget.Entry }
+	var profRows []*profRow
+	profBox := container.NewVBox()
+	var rebuildProf func()
+	rebuildProf = func() {
+		profBox.RemoveAll()
+		for _, r := range profRows {
+			row := r
+			del := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+				for i, x := range profRows {
+					if x == row {
+						profRows = append(profRows[:i], profRows[i+1:]...)
+						break
+					}
+				}
+				rebuildProf()
+			})
+			profBox.Add(container.NewBorder(nil, nil, nil, del,
+				container.NewGridWithColumns(2, row.name, row.cmd)))
+		}
+		profBox.Refresh()
+	}
+	addProfRow := func(name, cmd string) {
+		n := widget.NewEntry()
+		n.SetPlaceHolder("Name")
+		n.SetText(name)
+		c := widget.NewEntry()
+		c.SetPlaceHolder(`Command (e.g. bash -lc 'tmux attach')`)
+		c.SetText(cmd)
+		profRows = append(profRows, &profRow{n, c})
+		rebuildProf()
+	}
+	for _, p := range cfg.ShellProfiles {
+		addProfRow(p.Name, p.Command)
+	}
+	profHint := widget.NewLabel("Shell profiles appear under New Terminal in the + menu. Commands are exec'd directly (quotes ok, no pipes/expansion).")
+	profHint.Wrapping = fyne.TextWrapWord
+	terminalTab := container.NewBorder(
+		profHint,
+		widget.NewButtonWithIcon("Add profile", theme.ContentAddIcon(), func() { addProfRow("", "") }),
+		nil, nil,
+		container.NewVScroll(profBox))
+
 	// Hotkeys: one entry per action, prefilled with the effective binding.
 	bindings := effectiveKeybindings(cfg.Keybindings)
 	keyEntries := map[string]*widget.Entry{}
@@ -87,6 +132,7 @@ func (u *UI) showSettings() {
 	tabs := container.NewAppTabs(
 		container.NewTabItem("General", general),
 		container.NewTabItem("Limits", limits),
+		container.NewTabItem("Terminal", terminalTab),
 		container.NewTabItem("Hotkeys", hotkeys),
 		container.NewTabItem("Providers", secrets),
 	)
@@ -98,6 +144,33 @@ func (u *UI) showSettings() {
 		if !ok {
 			return
 		}
+		// Validate shell profiles: both fields required, unique names,
+		// parseable commands. Fully blank rows are dropped silently.
+		var profs []app.ShellProfile
+		profNames := map[string]bool{}
+		for _, r := range profRows {
+			name := strings.TrimSpace(r.name.Text)
+			cmd := strings.TrimSpace(r.cmd.Text)
+			if name == "" && cmd == "" {
+				continue
+			}
+			if name == "" || cmd == "" {
+				dialog.ShowError(fmt.Errorf("shell profile needs both a name and a command"), u.win)
+				return
+			}
+			if profNames[name] {
+				dialog.ShowError(fmt.Errorf("duplicate shell profile %q", name), u.win)
+				return
+			}
+			if _, err := app.SplitCommand(cmd); err != nil {
+				dialog.ShowError(fmt.Errorf("shell profile %q: %v", name, err), u.win)
+				return
+			}
+			profNames[name] = true
+			profs = append(profs, app.ShellProfile{Name: name, Command: cmd})
+		}
+		cfg.ShellProfiles = profs
+
 		// Validate every hotkey (default applies when blank), reject clashes.
 		newBinds := map[string]string{}
 		seen := map[string]string{}

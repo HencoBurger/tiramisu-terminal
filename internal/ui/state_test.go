@@ -23,6 +23,7 @@ func TestTabConfigRoundTrip(t *testing.T) {
 		WorkerModel:   "haiku",
 		ImageModel:    "sdxl",
 		Effort:        "high",
+		ShellProfile:  "fish",
 		Type:          "ide",
 		OpenFiles:     []string{"a.go", "b.go"},
 		ActiveFile:    "b.go",

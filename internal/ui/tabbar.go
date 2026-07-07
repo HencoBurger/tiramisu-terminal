@@ -65,9 +65,23 @@ func (tb *tabBar) rebuild() {
 
 func (tb *tabBar) showAddMenu() {
 	u := tb.ui
+	term := fyne.NewMenuItem("New Terminal", func() { u.addTab("terminal", "", "") })
+	// Shell profiles get a submenu: Default plus one entry per profile.
+	if profiles := u.app.GetGlobalConfig().ShellProfiles; len(profiles) > 0 {
+		sub := []*fyne.MenuItem{
+			fyne.NewMenuItem("Default shell", func() { u.addTab("terminal", "", "") }),
+		}
+		for _, p := range profiles {
+			name := p.Name
+			sub = append(sub, fyne.NewMenuItem(name, func() {
+				u.addTerminalTabWithProfile("", name, name)
+			}))
+		}
+		term.ChildMenu = fyne.NewMenu("", sub...)
+	}
 	items := []*fyne.MenuItem{
 		fyne.NewMenuItem("New Chat", func() { u.addTab("chat", "", "") }),
-		fyne.NewMenuItem("New Terminal", func() { u.addTab("terminal", "", "") }),
+		term,
 		fyne.NewMenuItem("New Editor", func() { u.addTab("ide", "", "") }),
 	}
 	pop := widget.NewPopUpMenu(fyne.NewMenu("", items...), u.win.Canvas())

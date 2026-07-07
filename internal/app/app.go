@@ -33,6 +33,7 @@ type TabConfig struct {
 	WorkerModel   string `json:"workerModel,omitempty"`
 	ImageModel    string `json:"imageModel,omitempty"`
 	Effort        string `json:"effort,omitempty"`
+	ShellProfile  string `json:"shellProfile,omitempty"`
 	Type          string `json:"type"`
 	// IDE tabs: the open file paths and which one was active, for restore.
 	OpenFiles  []string `json:"openFiles,omitempty"`
@@ -76,6 +77,17 @@ type GlobalConfig struct {
 	// Keybindings overrides app-level shortcuts per action name (e.g.
 	// "close-tab": "ctrl+shift+w"); absent actions use the built-in default.
 	Keybindings map[string]string `json:"keybindings,omitempty"`
+	// ShellProfiles are the named commands offered when opening a terminal
+	// tab (distinct from Profiles, which are Claude HOME environments).
+	ShellProfiles []ShellProfile `json:"shellProfiles,omitempty"`
+}
+
+// ShellProfile is a named terminal command, e.g. {"fish", "fish"} or
+// {"py", "python3"}. Command is split shell-words style (quotes honored,
+// no operators/expansion — it is exec'd, not run through a shell).
+type ShellProfile struct {
+	Name    string `json:"name"`
+	Command string `json:"command"`
 }
 
 // WindowSession holds per-window state.

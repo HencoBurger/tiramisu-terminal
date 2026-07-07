@@ -197,6 +197,14 @@ func (u *UI) addTerminalTabWithCommand(workDir, name, cmd string) *Tab {
 	return u.mountTab(st, true)
 }
 
+// addTerminalTabWithProfile opens a terminal tab running a named shell
+// profile. Same ordering constraint as InitialCommand: set before mounting.
+func (u *UI) addTerminalTabWithProfile(workDir, name, profile string) *Tab {
+	st := u.newTabState("terminal", workDir, name)
+	st.ShellProfile = profile
+	return u.mountTab(st, true)
+}
+
 // restoreTab rebuilds a tab from persisted config without activating it.
 func (u *UI) restoreTab(c app.TabConfig) *Tab {
 	st := tabFromConfig(c)
