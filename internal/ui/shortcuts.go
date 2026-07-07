@@ -71,10 +71,23 @@ func (u *UI) reinstallShortcuts() {
 	u.installShortcuts()
 }
 
-// splitActivePane / closeActivePane act on the focused terminal tab's panes.
-// Stubs until split panes land; bound to keys already so rebinding works.
-func (u *UI) splitActivePane(horizontal bool) {}
-func (u *UI) closeActivePane()                {}
+// splitActivePane / closeActivePane act on the active tab's terminal panes;
+// no-ops on chat/IDE tabs.
+func (u *UI) splitActivePane(horizontal bool) {
+	if t := u.activeTab(); t != nil {
+		if tp, ok := t.content.(*terminalPanel); ok {
+			tp.split(horizontal)
+		}
+	}
+}
+
+func (u *UI) closeActivePane() {
+	if t := u.activeTab(); t != nil {
+		if tp, ok := t.content.(*terminalPanel); ok {
+			tp.closePane(tp.activePane())
+		}
+	}
+}
 
 // closeActive closes the currently active tab.
 func (u *UI) closeActive() {

@@ -11,6 +11,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"github.com/fyne-io/terminal"
 
 	"tiramisu/internal/app"
 )
@@ -20,63 +21,106 @@ import (
 // off wholesale.
 var scrollbackEnabled = true
 
-// maxRingBytes bounds the per-tab scrollback ring captured for replay.
+// maxRingBytes bounds the per-pane scrollback ring captured for replay.
 const maxRingBytes = 256 * 1024
 
 // notifyMinDuration is the minimum command runtime before a finished command
 // lights the tab dot / notifies — quick commands stay silent.
 const notifyMinDuration = 5 * time.Second
 
-// terminalPanel is a shell tab: a PTY bridge plus best-effort scrollback,
-// a multiline-paste guard, and command-finished notifications (via OSC 133
-// markers injected through PROMPT_COMMAND).
+// terminalPanel is a shell tab: one or more split panes (each its own PTY),
+// a scrollback viewer overlay, a multiline-paste guard, and command-finished
+// notifications (via OSC 133 markers injected through PROMPT_COMMAND).
 type terminalPanel struct {
 	ui      *UI
 	tab     *TabState
-	bridge  *ptyBridge
-	root    fyne.CanvasObject
+	root    *fyne.Container // stack: pane tree + scrollback overlay
+	body    *fyne.Container // holds the rendered pane tree
 	overlay *fyne.Container // scrollback viewer layer (hidden while live)
+
+	mu        sync.Mutex
+	panes     []*termPane
+	tree      *paneNode
+	paneSeq   int
+	lastInput *termPane
+	unsubExit func()
+}
+
+// termPane is one shell inside a terminal tab, with per-pane paste-guard and
+// command-notification state. The primary pane keeps the tab's ID (and with
+// it scrollback persistence and InitialCommand); splits get "<tabID>/p<n>".
+type termPane struct {
+	panel  *terminalPanel
+	id     string
+	bridge *ptyBridge
 
 	mu         sync.Mutex
 	cmdStarted time.Time
 	scanTail   []byte
 }
 
+// paneNode is the split layout tree: a leaf (pane != nil) or a split node.
+type paneNode struct {
+	pane       *termPane
+	horizontal bool // true: side-by-side (HSplit); false: stacked (VSplit)
+	a, b       *paneNode
+}
+
 func newTerminalPanel(u *UI, st *TabState) *terminalPanel {
 	t := &terminalPanel{ui: u, tab: st}
-	t.bridge = newPTYBridge(u, st.ID, scrollbackEnabled)
-	t.bridge.input.onIntercept = t.interceptInput
-	t.bridge.input.onEnter = t.noteCommandStart
-	t.bridge.outputHook = t.scanOutput
+	primary := t.newPane(st.ID)
+	t.panes = []*termPane{primary}
+	t.tree = &paneNode{pane: primary}
 	t.overlay = container.NewStack()
 	t.overlay.Hide()
-	// The widget drops wheel events; the proxy catches them so wheel-up can
-	// open the scrollback viewer.
-	t.root = container.NewStack(newTermScrollProxy(t.bridge.term, t.onWheel), t.overlay)
+	t.body = container.NewStack(t.renderNode(t.tree))
+	t.root = container.NewStack(t.body, t.overlay)
+
+	// A pane's process exiting (shell `exit`, crash) collapses that split.
+	t.unsubExit = u.app.Bus.Subscribe("terminal:exit", func(args []any) {
+		if len(args) != 1 {
+			return
+		}
+		sid, _ := args[0].(string)
+		u.do(func() { t.paneExited(sid) })
+	})
 	return t
 }
 
-// onWheel opens the scrollback viewer on wheel-up over the live terminal.
-func (t *terminalPanel) onWheel(up bool) {
-	if !up || t.overlay.Visible() {
-		return
-	}
-	t.overlay.Objects = []fyne.CanvasObject{
-		newScrollbackView(t.ui, t.bridge.snapshotRing(), t.closeScrollback),
-	}
-	t.overlay.Show()
-	t.overlay.Refresh()
+func (t *terminalPanel) newPane(id string) *termPane {
+	p := &termPane{panel: t, id: id}
+	p.bridge = newPTYBridge(t.ui, id, scrollbackEnabled)
+	p.bridge.input.onIntercept = p.intercept
+	p.bridge.input.onEnter = p.noteCommandStart
+	p.bridge.outputHook = p.scanOutput
+	return p
 }
 
-func (t *terminalPanel) closeScrollback() {
-	t.overlay.Hide()
-	t.overlay.Objects = nil
-	t.focus()
+// renderNode builds the widget tree for a layout node. Leaves are wrapped in
+// a scroll proxy (the widget drops wheel events) so wheel-up opens scrollback.
+func (t *terminalPanel) renderNode(n *paneNode) fyne.CanvasObject {
+	if n.pane != nil {
+		p := n.pane
+		return newTermScrollProxy(p.bridge.term, p.onWheel)
+	}
+	var sp *container.Split
+	if n.horizontal {
+		sp = container.NewHSplit(t.renderNode(n.a), t.renderNode(n.b))
+	} else {
+		sp = container.NewVSplit(t.renderNode(n.a), t.renderNode(n.b))
+	}
+	sp.SetOffset(0.5)
+	return sp
+}
+
+// rerender swaps the body to the current layout tree. UI goroutine only.
+func (t *terminalPanel) rerender() {
+	t.body.Objects = []fyne.CanvasObject{t.renderNode(t.tree)}
+	t.body.Refresh()
 }
 
 func (t *terminalPanel) Object() fyne.CanvasObject { return t.root }
 func (t *terminalPanel) onHide()                   {}
-func (t *terminalPanel) focus()                    { t.ui.win.Canvas().Focus(t.bridge.term) }
 func (t *terminalPanel) persistState()             {}
 
 func (t *terminalPanel) onShow() {
@@ -85,94 +129,281 @@ func (t *terminalPanel) onShow() {
 		t.tab.setStatus(StatusIdle)
 		t.ui.refreshTabBar()
 	}
-	t.bridge.start(t.boot)
+	t.mu.Lock()
+	panes := append([]*termPane{}, t.panes...)
+	t.mu.Unlock()
+	for _, p := range panes {
+		p.bridge.start(p.boot)
+	}
 }
 
-// boot replays scrollback, starts the shell, and injects any one-shot command.
-func (t *terminalPanel) boot(cols, rows int) {
-	id := t.tab.ID
-	if scrollbackEnabled {
-		if b64, err := t.ui.app.TerminalLoadScrollback(id); err == nil && b64 != "" {
-			if data, err := base64.StdEncoding.DecodeString(b64); err == nil && len(data) > 0 {
-				t.bridge.writePipe(data)
-				t.bridge.writePipe([]byte("\r\n\x1b[2m— restored —\x1b[0m\r\n"))
+func (t *terminalPanel) focus() {
+	if p := t.activePane(); p != nil {
+		t.ui.win.Canvas().Focus(p.bridge.term)
+	}
+}
+
+// activePane resolves which pane user actions target: the focused terminal,
+// else the last pane that received input, else the first.
+func (t *terminalPanel) activePane() *termPane {
+	foc, _ := t.ui.win.Canvas().Focused().(*terminal.Terminal)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if foc != nil {
+		for _, p := range t.panes {
+			if p.bridge.term == foc {
+				return p
 			}
 		}
 	}
-	argv := t.resolveArgv()
+	if t.lastInput != nil {
+		return t.lastInput
+	}
+	if len(t.panes) > 0 {
+		return t.panes[0]
+	}
+	return nil
+}
+
+func (t *terminalPanel) setLastInput(p *termPane) {
+	t.mu.Lock()
+	t.lastInput = p
+	t.mu.Unlock()
+}
+
+// split divides the active pane in two, booting a fresh shell in the new half.
+func (t *terminalPanel) split(horizontal bool) {
+	active := t.activePane()
+	if active == nil {
+		return
+	}
+	leaf := findLeaf(t.tree, active)
+	if leaf == nil {
+		return
+	}
+	t.mu.Lock()
+	t.paneSeq++
+	id := fmt.Sprintf("%s/p%d", t.tab.ID, t.paneSeq)
+	t.mu.Unlock()
+	np := t.newPane(id)
+	t.mu.Lock()
+	t.panes = append(t.panes, np)
+	t.mu.Unlock()
+
+	leaf.a = &paneNode{pane: leaf.pane}
+	leaf.b = &paneNode{pane: np}
+	leaf.pane = nil
+	leaf.horizontal = horizontal
+	t.rerender()
+	np.bridge.start(np.boot)
+	t.ui.win.Canvas().Focus(np.bridge.term)
+}
+
+// closePane closes one pane and collapses its split; the last pane falls
+// through to closing the whole tab (with its usual confirm).
+func (t *terminalPanel) closePane(target *termPane) {
+	if target == nil {
+		return
+	}
+	t.mu.Lock()
+	n := len(t.panes)
+	t.mu.Unlock()
+	if n <= 1 {
+		t.ui.closeActive()
+		return
+	}
+	t.removePane(target)
+	target.bridge.close()
+	t.rerender()
+	t.focus()
+}
+
+// paneExited handles a pane's process dying. UI goroutine (via u.do).
+func (t *terminalPanel) paneExited(sid string) {
+	t.mu.Lock()
+	var target *termPane
+	for _, p := range t.panes {
+		if p.id == sid {
+			target = p
+			break
+		}
+	}
+	n := len(t.panes)
+	t.mu.Unlock()
+	// Unknown id (another tab, or already closed) — or the only pane, where
+	// the dead shell stays visible as before.
+	if target == nil || n <= 1 {
+		return
+	}
+	t.removePane(target)
+	target.bridge.close()
+	t.rerender()
+	t.focus()
+}
+
+func (t *terminalPanel) removePane(target *termPane) {
+	t.mu.Lock()
+	for i, p := range t.panes {
+		if p == target {
+			t.panes = append(t.panes[:i], t.panes[i+1:]...)
+			break
+		}
+	}
+	if t.lastInput == target {
+		t.lastInput = nil
+	}
+	t.mu.Unlock()
+	collapseLeaf(t.tree, target)
+}
+
+// findLeaf returns the layout node holding pane target.
+func findLeaf(n *paneNode, target *termPane) *paneNode {
+	if n == nil {
+		return nil
+	}
+	if n.pane == target {
+		return n
+	}
+	if r := findLeaf(n.a, target); r != nil {
+		return r
+	}
+	return findLeaf(n.b, target)
+}
+
+// collapseLeaf removes target's leaf by replacing its parent split with the
+// sibling subtree. Returns true once collapsed.
+func collapseLeaf(n *paneNode, target *termPane) bool {
+	if n == nil || n.pane != nil {
+		return false
+	}
+	for _, pair := range []struct{ child, sib *paneNode }{{n.a, n.b}, {n.b, n.a}} {
+		if pair.child != nil && pair.child.pane == target {
+			*n = *pair.sib
+			return true
+		}
+	}
+	return collapseLeaf(n.a, target) || collapseLeaf(n.b, target)
+}
+
+func (t *terminalPanel) closeScrollback() {
+	t.overlay.Hide()
+	t.overlay.Objects = nil
+	t.focus()
+}
+
+func (t *terminalPanel) onClose() {
+	if t.unsubExit != nil {
+		t.unsubExit()
+	}
+	t.mu.Lock()
+	panes := append([]*termPane{}, t.panes...)
+	t.mu.Unlock()
+	var ring []byte
+	for _, p := range panes {
+		if p.id == t.tab.ID {
+			ring = p.bridge.snapshotRing() // only the primary pane persists
+		}
+		p.bridge.close()
+	}
+	if scrollbackEnabled && len(ring) > 0 {
+		_ = t.ui.app.TerminalSaveScrollback(t.tab.ID, base64.StdEncoding.EncodeToString(ring))
+	}
+}
+
+// --- per-pane behavior ---
+
+// boot replays scrollback (primary only), starts the shell, and injects the
+// tab's one-shot command (primary only).
+func (p *termPane) boot(cols, rows int) {
+	t := p.panel
+	primary := p.id == t.tab.ID
+	if primary && scrollbackEnabled {
+		if b64, err := t.ui.app.TerminalLoadScrollback(p.id); err == nil && b64 != "" {
+			if data, err := base64.StdEncoding.DecodeString(b64); err == nil && len(data) > 0 {
+				p.bridge.writePipe(data)
+				p.bridge.writePipe([]byte("\r\n\x1b[2m— restored —\x1b[0m\r\n"))
+			}
+		}
+	}
+	argv := p.resolveArgv()
 	// bash picks up command-finished markers via PROMPT_COMMAND (a bashrc
 	// that overwrites PROMPT_COMMAND silently disables notifications).
 	var extraEnv []string
 	if filepath.Base(argv[0]) == "bash" {
 		extraEnv = append(extraEnv, `PROMPT_COMMAND=printf '\033]133;D;%s\007' "$?"`)
 	}
-	debugf("term %s boot cols=%d rows=%d argv=%v", id, cols, rows, argv)
-	if err := t.ui.app.TerminalStartCmd(id, cols, rows, t.tab.WorkDir, argv, extraEnv); err != nil {
-		t.bridge.writePipe([]byte("\r\n\x1b[31mfailed to start shell: " + err.Error() + "\x1b[0m\r\n"))
+	debugf("term %s boot cols=%d rows=%d argv=%v", p.id, cols, rows, argv)
+	if err := t.ui.app.TerminalStartCmd(p.id, cols, rows, t.tab.WorkDir, argv, extraEnv); err != nil {
+		p.bridge.writePipe([]byte("\r\n\x1b[31mfailed to start shell: " + err.Error() + "\x1b[0m\r\n"))
 		return
 	}
-	if cmd := t.tab.InitialCommand; cmd != "" {
+	if cmd := t.tab.InitialCommand; primary && cmd != "" {
 		t.tab.InitialCommand = ""
-		_ = t.ui.app.TerminalInput(id, base64.StdEncoding.EncodeToString([]byte(cmd+"\n")))
+		_ = t.ui.app.TerminalInput(p.id, base64.StdEncoding.EncodeToString([]byte(cmd+"\n")))
 	}
 }
 
 // resolveArgv maps the tab's shell profile to a command, falling back to the
 // default shell when unset, deleted, or unparseable (with a dim banner so the
 // fallback isn't silent).
-func (t *terminalPanel) resolveArgv() []string {
+func (p *termPane) resolveArgv() []string {
 	fallback := []string{orDefault(os.Getenv("SHELL"), "/bin/bash")}
-	name := t.tab.ShellProfile
+	name := p.panel.tab.ShellProfile
 	if name == "" {
 		return fallback
 	}
 	var found *app.ShellProfile
-	for _, p := range t.ui.app.GetGlobalConfig().ShellProfiles {
-		if p.Name == name {
-			found = &p
+	for _, sp := range p.panel.ui.app.GetGlobalConfig().ShellProfiles {
+		if sp.Name == name {
+			found = &sp
 			break
 		}
 	}
 	if found == nil {
-		t.bridge.writePipe([]byte("\x1b[2mshell profile \"" + name + "\" no longer exists — using default shell\x1b[0m\r\n"))
+		p.bridge.writePipe([]byte("\x1b[2mshell profile \"" + name + "\" no longer exists — using default shell\x1b[0m\r\n"))
 		return fallback
 	}
 	argv, err := app.SplitCommand(found.Command)
 	if err != nil {
-		t.bridge.writePipe([]byte("\x1b[2mshell profile \"" + name + "\": " + err.Error() + " — using default shell\x1b[0m\r\n"))
+		p.bridge.writePipe([]byte("\x1b[2mshell profile \"" + name + "\": " + err.Error() + " — using default shell\x1b[0m\r\n"))
 		return fallback
 	}
 	return argv
 }
 
-func (t *terminalPanel) onClose() {
-	ring := t.bridge.snapshotRing()
-	t.bridge.close()
-	if scrollbackEnabled && len(ring) > 0 {
-		_ = t.ui.app.TerminalSaveScrollback(t.tab.ID, base64.StdEncoding.EncodeToString(ring))
+// onWheel opens the scrollback viewer for this pane's ring on wheel-up.
+func (p *termPane) onWheel(up bool) {
+	t := p.panel
+	if !up || t.overlay.Visible() {
+		return
 	}
+	t.overlay.Objects = []fyne.CanvasObject{
+		newScrollbackView(t.ui, p.bridge.snapshotRing(), t.closeScrollback),
+	}
+	t.overlay.Show()
+	t.overlay.Refresh()
 }
 
-// interceptInput is the multiline-paste guard (runs on the widget's event
+// intercept is the multiline-paste guard (runs on the widget's event
 // goroutine — must not block). A multiline write is held and only delivered
-// after the user confirms.
-func (t *terminalPanel) interceptInput(p []byte) bool {
-	lines, multi := pasteInfo(p)
+// after the user confirms. It also tracks which pane last received input.
+func (p *termPane) intercept(b []byte) bool {
+	t := p.panel
+	t.setLastInput(p)
+	lines, multi := pasteInfo(b)
 	if !multi || t.ui.app.GetGlobalConfig().DisablePasteWarning {
 		return false
 	}
-	data := append([]byte{}, p...) // original bytes, bracketed wrappers intact
+	data := append([]byte{}, b...) // original bytes, bracketed wrappers intact
 	t.ui.do(func() {
 		dialog.NewConfirm("Paste",
 			fmt.Sprintf("Paste %d lines into the terminal?", lines),
 			func(ok bool) {
-				if !ok {
-					t.focus()
-					return
+				if ok {
+					_ = t.ui.app.TerminalInput(p.id, base64.StdEncoding.EncodeToString(data))
+					p.noteCommandStart()
 				}
-				_ = t.ui.app.TerminalInput(t.tab.ID, base64.StdEncoding.EncodeToString(data))
-				t.noteCommandStart()
-				t.focus()
+				t.ui.win.Canvas().Focus(p.bridge.term)
 			}, t.ui.win).Show()
 	})
 	return true
@@ -180,33 +411,34 @@ func (t *terminalPanel) interceptInput(p []byte) bool {
 
 // noteCommandStart marks "a command may be running" — Enter pressed or a
 // multiline paste delivered. The OSC 133;D marker closes the interval.
-func (t *terminalPanel) noteCommandStart() {
-	t.mu.Lock()
-	t.cmdStarted = time.Now()
-	t.mu.Unlock()
+func (p *termPane) noteCommandStart() {
+	p.mu.Lock()
+	p.cmdStarted = time.Now()
+	p.mu.Unlock()
 }
 
 // scanOutput watches raw PTY output for command-finished markers (bus
 // goroutine).
-func (t *terminalPanel) scanOutput(data []byte) {
-	t.mu.Lock()
-	exits, tail := scanOSC133D(t.scanTail, data)
-	t.scanTail = tail
-	started := t.cmdStarted
+func (p *termPane) scanOutput(data []byte) {
+	p.mu.Lock()
+	exits, tail := scanOSC133D(p.scanTail, data)
+	p.scanTail = tail
+	started := p.cmdStarted
 	if len(exits) > 0 {
-		t.cmdStarted = time.Time{}
+		p.cmdStarted = time.Time{}
 	}
-	t.mu.Unlock()
+	p.mu.Unlock()
 
 	if len(exits) == 0 || started.IsZero() || time.Since(started) < notifyMinDuration {
 		return
 	}
-	t.commandFinished(exits[len(exits)-1])
+	p.commandFinished(exits[len(exits)-1])
 }
 
 // commandFinished lights the tab dot and notifies — only when the tab isn't
 // the one on screen (the user already saw it finish otherwise).
-func (t *terminalPanel) commandFinished(exit int) {
+func (p *termPane) commandFinished(exit int) {
+	t := p.panel
 	if t.ui.app.GetGlobalConfig().DisableTermNotify {
 		return
 	}

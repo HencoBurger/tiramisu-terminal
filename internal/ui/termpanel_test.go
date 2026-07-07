@@ -19,12 +19,15 @@ func TestScrollbackRoundTrip(t *testing.T) {
 
 	st := &TabState{ID: "tab-scrollback-test", Type: "terminal"}
 	p := &terminalPanel{ui: u, tab: st}
-	p.bridge = &ptyBridge{ui: u, id: st.ID, captureRing: true}
-	p.bridge.pipeR, p.bridge.pipeW = io.Pipe()
-	go io.Copy(io.Discard, p.bridge.pipeR) // drain so writes never block
+	pane := &termPane{panel: p, id: st.ID}
+	pane.bridge = &ptyBridge{ui: u, id: st.ID, captureRing: true}
+	pane.bridge.pipeR, pane.bridge.pipeW = io.Pipe()
+	go io.Copy(io.Discard, pane.bridge.pipeR) // drain so writes never block
+	p.panes = []*termPane{pane}
+	p.tree = &paneNode{pane: pane}
 
-	p.bridge.capture([]byte("line one\r\n"))
-	p.bridge.capture([]byte("line two\r\n"))
+	pane.bridge.capture([]byte("line one\r\n"))
+	pane.bridge.capture([]byte("line two\r\n"))
 	p.onClose()
 
 	b64, err := a.TerminalLoadScrollback(st.ID)
@@ -34,6 +37,49 @@ func TestScrollbackRoundTrip(t *testing.T) {
 	data, _ := base64.StdEncoding.DecodeString(b64)
 	if got := string(data); !strings.Contains(got, "line one") || !strings.Contains(got, "line two") {
 		t.Fatalf("scrollback missing content: %q", got)
+	}
+}
+
+// TestPaneTreeSplitCollapse exercises the split-pane layout tree: nested
+// splits, then collapsing leaves back down to a single pane.
+func TestPaneTreeSplitCollapse(t *testing.T) {
+	p1, p2, p3 := &termPane{id: "1"}, &termPane{id: "2"}, &termPane{id: "3"}
+	split := func(root *paneNode, at, with *termPane, horizontal bool) {
+		leaf := findLeaf(root, at)
+		if leaf == nil {
+			t.Fatalf("pane %s not found", at.id)
+		}
+		leaf.a = &paneNode{pane: leaf.pane}
+		leaf.b = &paneNode{pane: with}
+		leaf.pane = nil
+		leaf.horizontal = horizontal
+	}
+
+	root := &paneNode{pane: p1}
+	split(root, p1, p2, true)
+	split(root, p2, p3, false)
+
+	for _, p := range []*termPane{p1, p2, p3} {
+		if findLeaf(root, p) == nil {
+			t.Fatalf("pane %s missing after splits", p.id)
+		}
+	}
+
+	if !collapseLeaf(root, p2) {
+		t.Fatal("collapse p2 failed")
+	}
+	if findLeaf(root, p2) != nil {
+		t.Fatal("p2 still present after collapse")
+	}
+	if findLeaf(root, p1) == nil || findLeaf(root, p3) == nil {
+		t.Fatal("siblings lost in collapse")
+	}
+
+	if !collapseLeaf(root, p3) {
+		t.Fatal("collapse p3 failed")
+	}
+	if root.pane != p1 {
+		t.Fatalf("root should be p1 leaf, got %+v", root)
 	}
 }
 
