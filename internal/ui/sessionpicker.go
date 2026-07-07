@@ -35,7 +35,7 @@ func (u *UI) showSessionPicker() {
 			row.Objects[0].(*widget.Label).SetText(sessionLabel(s))
 			btns := row.Objects[1].(*fyne.Container)
 			ren := btns.Objects[0].(*widget.Button)
-			ren.OnTapped = func() { u.promptRenameSession(s.ID, s.Name) }
+			ren.OnTapped = func() { u.promptRenameSession(s.ID, s.Name, u.showSessionPicker) }
 			del := btns.Objects[1].(*widget.Button)
 			del.OnTapped = func() {
 				dialog.NewConfirm("Delete session",
@@ -87,8 +87,9 @@ func (u *UI) showSessionPicker() {
 	u.win.SetContent(container.NewCenter(card))
 }
 
-// promptRenameSession renames a saved window session and refreshes the picker.
-func (u *UI) promptRenameSession(id, current string) {
+// promptRenameSession renames a saved window session, updating the live
+// window title when it's the loaded one, then runs onDone (list refresh).
+func (u *UI) promptRenameSession(id, current string, onDone func()) {
 	entry := widget.NewEntry()
 	entry.SetText(current)
 	showFormDialog(u.win, "Rename session", entry, func(ok bool) {
@@ -99,7 +100,13 @@ func (u *UI) promptRenameSession(id, current string) {
 			dialog.ShowError(err, u.win)
 			return
 		}
-		u.showSessionPicker()
+		if u.session != nil && u.session.ID == id {
+			u.session.Name = entry.Text
+			u.win.SetTitle(entry.Text)
+		}
+		if onDone != nil {
+			onDone()
+		}
 	})
 }
 
@@ -122,16 +129,25 @@ func (u *UI) showSessionSwitcher() {
 		u.showSessionPicker()
 		return
 	}
-	names := make([]string, len(summaries))
-	for i, s := range summaries {
-		names[i] = sessionLabel(s)
-	}
+	var d dialog.Dialog
 	sel := widget.NewList(
-		func() int { return len(names) },
-		func() fyne.CanvasObject { return widget.NewLabel("s") },
-		func(i widget.ListItemID, o fyne.CanvasObject) { o.(*widget.Label).SetText(names[i]) },
+		func() int { return len(summaries) },
+		func() fyne.CanvasObject {
+			return container.NewBorder(nil, nil, nil,
+				widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), nil),
+				widget.NewLabel("s"))
+		},
+		func(i widget.ListItemID, o fyne.CanvasObject) {
+			row := o.(*fyne.Container)
+			s := summaries[i]
+			row.Objects[0].(*widget.Label).SetText(sessionLabel(s))
+			row.Objects[1].(*widget.Button).OnTapped = func() {
+				d.Hide()
+				u.promptRenameSession(s.ID, s.Name, u.showSessionSwitcher)
+			}
+		},
 	)
-	d := dialog.NewCustom("Switch session", "Cancel", container.NewGridWrap(fyne.NewSize(360, 320), sel), u.win)
+	d = dialog.NewCustom("Switch session", "Cancel", container.NewGridWrap(fyne.NewSize(360, 320), sel), u.win)
 	sel.OnSelected = func(i widget.ListItemID) {
 		d.Hide()
 		u.loadSession(summaries[i].ID)
