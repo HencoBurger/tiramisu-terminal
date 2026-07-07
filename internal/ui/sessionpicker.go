@@ -2,8 +2,10 @@ package ui
 
 import (
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -15,7 +17,7 @@ import (
 func (u *UI) showSessionPicker() {
 	summaries, _ := u.app.ListWindowSessions()
 
-	title := widget.NewLabelWithStyle("Tiramisu — choose a session", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	title := widget.NewLabelWithStyle("Choose a session", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	var list *widget.List
 	list = widget.NewList(
@@ -66,13 +68,18 @@ func (u *UI) showSessionPicker() {
 		})
 	})
 
-	body := container.NewBorder(
-		container.NewVBox(title, widget.NewSeparator()),
-		container.NewVBox(widget.NewSeparator(), createBtn),
+	// Present the picker as a compact centered card, styled like the
+	// switch-session dialog rather than a full-window list.
+	content := container.NewBorder(
+		container.New(layout.NewCustomPaddedLayout(0, 8, 0, 0), title),
+		container.New(layout.NewCustomPaddedLayout(8, 0, 0, 0), container.NewCenter(createBtn)),
 		nil, nil,
-		list,
+		container.NewGridWrap(fyne.NewSize(420, 340), list),
 	)
-	u.win.SetContent(container.NewPadded(body))
+	bg := canvas.NewRectangle(theme.Color(theme.ColorNameOverlayBackground))
+	bg.CornerRadius = 8
+	card := container.NewStack(bg, container.New(layout.NewCustomPaddedLayout(12, 12, 16, 16), content))
+	u.win.SetContent(container.NewCenter(card))
 }
 
 func (u *UI) loadSession(id string) {
