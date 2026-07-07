@@ -436,7 +436,7 @@ func (a *App) saveWindowSessionFile(ws *WindowSession) error {
 	return os.WriteFile(filepath.Join(dir, ws.ID+".json"), data, 0644)
 }
 
-// --- Exported methods (auto-bound by Wails) ---
+// --- Exported methods (the domain API the UI layer calls) ---
 
 func (a *App) GetGlobalConfig() GlobalConfig {
 	return a.globalConfig
