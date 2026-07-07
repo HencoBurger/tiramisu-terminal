@@ -51,9 +51,21 @@ func (u *UI) newFileTree(root string, onOpen func(path string)) *widget.Tree {
 	}
 	tree = widget.NewTree(childUIDs, isBranch, create, update)
 	tree.OnSelected = func(id widget.TreeNodeID) {
-		if id != "" && !u.isDir(id) {
-			onOpen(id)
+		if id == "" {
+			return
 		}
+		// Clicking anywhere on a folder row toggles it open/closed (not just the
+		// disclosure area); clicking a file opens it.
+		if u.isDir(id) {
+			if tree.IsBranchOpen(id) {
+				tree.CloseBranch(id)
+			} else {
+				tree.OpenBranch(id)
+			}
+			tree.Unselect(id) // don't leave the folder highlighted
+			return
+		}
+		onOpen(id)
 	}
 	return tree
 }
