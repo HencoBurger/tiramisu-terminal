@@ -7,6 +7,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -28,7 +29,14 @@ func newMsgView(m *ChatMessage, assistantLabel string) *msgView {
 
 	header := widget.NewLabelWithStyle(roleName(m, assistantLabel), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	header.Importance = roleImportance(m.Role)
-	inner := container.NewPadded(container.NewVBox(header, v.body))
+	// Formatted markdown (RichText) is not selectable, so every card carries a
+	// copy-message button instead.
+	copyBtn := widget.NewButtonWithIcon("", theme.ContentCopyIcon(), func() {
+		fyne.CurrentApp().Clipboard().SetContent(v.msg.Content)
+	})
+	copyBtn.Importance = widget.LowImportance
+	headerRow := container.NewBorder(nil, nil, header, copyBtn)
+	inner := container.NewPadded(container.NewVBox(headerRow, v.body))
 
 	accent := canvas.NewRectangle(roleAccent(m.Role))
 	bg := canvas.NewRectangle(roleTint(m.Role))
@@ -42,10 +50,11 @@ func newMsgView(m *ChatMessage, assistantLabel string) *msgView {
 
 func (v *msgView) object() fyne.CanvasObject { return v.root }
 
-// update re-renders the body from the current message state. All text widgets
-// are selectable (drag to select, Ctrl+C to copy). Fyne's markdown widget
-// (RichText) isn't selectable, so prose renders as selectable labels and fenced
-// code blocks render as boxed, selectable monospace.
+// update re-renders the body from the current message state. Assistant prose
+// renders as formatted markdown once the message finishes (plain label while
+// streaming — no per-tick block split); fenced code stays in boxed, selectable
+// monospace, and user text stays a selectable label so pasted content is never
+// re-formatted. RichText isn't selectable — the header copy button covers that.
 func (v *msgView) update() {
 	m := v.msg
 	v.body.RemoveAll()
@@ -60,13 +69,18 @@ func (v *msgView) update() {
 		lbl.TextStyle = fyne.TextStyle{Italic: true}
 		v.body.Add(lbl)
 	case m.IsStreaming:
-		// Cheap single selectable label while streaming (no per-tick block split).
 		v.body.Add(selectableLabel(m.Content, false))
 	case m.Content != "":
 		for _, blk := range splitMarkdownBlocks(m.Content) {
-			if blk.code {
+			switch {
+			case blk.code:
 				v.body.Add(codeBlock(blk.text))
-			} else if strings.TrimSpace(blk.text) != "" {
+			case strings.TrimSpace(blk.text) == "":
+			case m.Role == "assistant" && blk.table:
+				v.body.Add(mdTable(blk.text))
+			case m.Role == "assistant":
+				v.body.Add(mdRichText(blk.text))
+			default:
 				v.body.Add(selectableLabel(blk.text, false))
 			}
 		}
@@ -76,6 +90,13 @@ func (v *msgView) update() {
 		v.body.Add(newToolBlock(&m.Tools[i]))
 	}
 	v.body.Refresh()
+}
+
+// mdRichText renders finished assistant prose as formatted markdown.
+func mdRichText(md string) fyne.CanvasObject {
+	rt := widget.NewRichTextFromMarkdown(md)
+	rt.Wrapping = fyne.TextWrapWord
+	return rt
 }
 
 // selectableLabel is a copy-enabled text label; monospace variants disable word
@@ -93,12 +114,14 @@ func selectableLabel(text string, mono bool) *widget.Label {
 
 // mdBlock is one chunk of a message split on fenced code boundaries.
 type mdBlock struct {
-	text string
-	code bool
+	text  string
+	code  bool
+	table bool
 }
 
-// splitMarkdownBlocks alternates prose and ``` fenced-code sections so code can
-// be rendered distinctly while everything stays selectable.
+// splitMarkdownBlocks alternates prose, ``` fenced-code, and pipe-table
+// sections. Tables must be split out because Fyne's markdown widget doesn't
+// support them — it merges the rows into one paragraph.
 func splitMarkdownBlocks(s string) []mdBlock {
 	var blocks []mdBlock
 	var buf []string
@@ -107,7 +130,12 @@ func splitMarkdownBlocks(s string) []mdBlock {
 		if len(buf) == 0 {
 			return
 		}
-		blocks = append(blocks, mdBlock{text: strings.Join(buf, "\n"), code: code})
+		text := strings.Join(buf, "\n")
+		if code {
+			blocks = append(blocks, mdBlock{text: text, code: true})
+		} else {
+			blocks = append(blocks, splitTables(text)...)
+		}
 		buf = nil
 	}
 	for _, line := range strings.Split(s, "\n") {
@@ -120,6 +148,97 @@ func splitMarkdownBlocks(s string) []mdBlock {
 	}
 	flush(inCode)
 	return blocks
+}
+
+// splitTables splits a prose chunk into alternating prose and table blocks. A
+// table is a run of 2+ consecutive lines starting with "|"; a lone pipe line
+// stays prose.
+func splitTables(s string) []mdBlock {
+	var out []mdBlock
+	var run []string
+	inTable := false
+	flush := func(table bool) {
+		if len(run) == 0 {
+			return
+		}
+		out = append(out, mdBlock{text: strings.Join(run, "\n"), table: table && len(run) >= 2})
+		run = nil
+	}
+	for _, ln := range strings.Split(s, "\n") {
+		isRow := strings.HasPrefix(strings.TrimSpace(ln), "|")
+		if isRow != inTable {
+			flush(inTable)
+			inTable = isRow
+		}
+		run = append(run, ln)
+	}
+	flush(inTable)
+	return out
+}
+
+// mdTable renders a markdown pipe table as a grid card: bold header row, then
+// body cells with inline markdown styling and word wrap.
+func mdTable(text string) fyne.CanvasObject {
+	var rows [][]string
+	cols := 0
+	for _, ln := range strings.Split(text, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || isTableSeparator(ln) {
+			continue
+		}
+		cells := splitTableRow(ln)
+		if len(cells) > cols {
+			cols = len(cells)
+		}
+		rows = append(rows, cells)
+	}
+	if len(rows) == 0 || cols == 0 {
+		return selectableLabel(text, false)
+	}
+
+	grid := container.NewGridWithColumns(cols)
+	for ri, r := range rows {
+		for ci := 0; ci < cols; ci++ {
+			cell := ""
+			if ci < len(r) {
+				cell = r[ci]
+			}
+			if ri == 0 {
+				h := widget.NewLabelWithStyle(stripInlineMarkers(cell), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+				h.Wrapping = fyne.TextWrapWord
+				grid.Add(h)
+			} else {
+				rt := widget.NewRichTextFromMarkdown(cell)
+				rt.Wrapping = fyne.TextWrapWord
+				grid.Add(rt)
+			}
+		}
+	}
+
+	bg := canvas.NewRectangle(color.NRGBA{R: 0, G: 0, B: 0, A: 0x22})
+	bg.CornerRadius = 4
+	return container.NewStack(bg, container.NewPadded(grid))
+}
+
+// isTableSeparator matches the |---|:---:| alignment row.
+func isTableSeparator(ln string) bool {
+	return strings.Contains(ln, "-") && strings.Trim(ln, "|-: \t") == ""
+}
+
+// splitTableRow splits "| a | b |" into trimmed cells.
+func splitTableRow(ln string) []string {
+	ln = strings.Trim(ln, "|")
+	parts := strings.Split(ln, "|")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
+}
+
+// stripInlineMarkers drops bold/code markers for plain-label rendering.
+func stripInlineMarkers(s string) string {
+	s = strings.ReplaceAll(s, "**", "")
+	return strings.ReplaceAll(s, "`", "")
 }
 
 // newToolBlock renders a collapsible tool-use with its input and output.
