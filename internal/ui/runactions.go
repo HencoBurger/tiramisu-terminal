@@ -11,28 +11,66 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-// showRunMenu lists package.json scripts for the tab's workDir and runs the
-// chosen one in a new terminal tab (replacing the Monaco gutter glyphs).
+// showRunMenu lists package.json scripts for the nearest package.json to the
+// currently-open file (falling back to the tab root) and runs the chosen one in
+// a new terminal tab — the replacement for the Monaco gutter glyphs.
 func (p *idePanel) showRunMenu() {
-	scripts, pm := detectPackageScripts(p.tab.WorkDir)
+	dir := p.runDir()
+	scripts, pm := detectPackageScripts(dir)
 	if len(scripts) == 0 {
-		dialog.ShowInformation("Run", "No package.json scripts found in\n"+p.tab.WorkDir, p.ui.win)
+		dialog.ShowInformation("Run",
+			"No package.json scripts found.\nOpen a file inside a package, or check "+dir+".", p.ui.win)
 		return
 	}
 	items := make([]*fyne.MenuItem, 0, len(scripts))
 	for _, s := range scripts {
 		name := s
 		items = append(items, fyne.NewMenuItem(pm+" run "+name, func() {
-			p.runScript(pm, name)
+			p.runScript(dir, pm, name)
 		}))
 	}
 	pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(p.editor)
 	widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", items...), p.ui.win.Canvas(), pos)
 }
 
-// runScript opens a terminal tab that runs "<pm> run <name>" in the workDir.
-func (p *idePanel) runScript(pm, name string) {
-	tab := p.ui.addTab("terminal", p.tab.WorkDir, "▶ "+name)
+// runDir picks where to look for package.json: the nearest one at or above the
+// active buffer's directory, else the tab's working directory.
+func (p *idePanel) runDir() string {
+	p.mu.Lock()
+	active := p.activeBuf
+	p.mu.Unlock()
+	if active != "" {
+		if dir := nearestPackageJSON(filepath.Dir(active), p.tab.WorkDir); dir != "" {
+			return dir
+		}
+	}
+	return p.tab.WorkDir
+}
+
+// nearestPackageJSON walks up from start looking for a package.json, stopping
+// once it passes the tab root or the filesystem root.
+func nearestPackageJSON(start, root string) string {
+	dir := start
+	for i := 0; i < 20 && dir != ""; i++ {
+		if fileExists(filepath.Join(dir, "package.json")) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir { // reached filesystem root
+			break
+		}
+		// Don't climb above the tab root.
+		if root != "" && dir == root {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+// runScript opens a terminal tab that runs "<pm> run <name>" in dir.
+func (p *idePanel) runScript(dir, pm, name string) {
+	tab := p.ui.addTab("terminal", dir, "▶ "+name)
 	tab.State.InitialCommand = pm + " run " + name
 }
 
