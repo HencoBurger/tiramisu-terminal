@@ -90,9 +90,10 @@ func (u *UI) Start() {
 		ws, err := u.app.CreateWindowSession("dev")
 		if err == nil {
 			u.enterSession(&ws)
-			tab := u.addTab(typ, os.Getenv("TIRAMISU_DEV_WORKDIR"), "")
-			if cmd := os.Getenv("TIRAMISU_DEV_CMD"); cmd != "" {
-				tab.State.InitialCommand = cmd
+			if cmd := os.Getenv("TIRAMISU_DEV_CMD"); cmd != "" && typ == "terminal" {
+				u.addTerminalTabWithCommand(os.Getenv("TIRAMISU_DEV_WORKDIR"), "", cmd)
+			} else {
+				u.addTab(typ, os.Getenv("TIRAMISU_DEV_WORKDIR"), "")
 			}
 			u.win.ShowAndRun()
 			return
@@ -166,6 +167,16 @@ func (u *UI) newTabState(typ TabType, workDir, name string) *TabState {
 // addTab creates, mounts, and activates a new tab of the given type.
 func (u *UI) addTab(typ TabType, workDir, name string) *Tab {
 	st := u.newTabState(typ, workDir, name)
+	return u.mountTab(st, true)
+}
+
+// addTerminalTabWithCommand opens a terminal tab that runs cmd on start. The
+// command MUST be set before mounting: mountTab activates the tab, which boots
+// the PTY asynchronously and reads InitialCommand — setting it afterwards races
+// that boot and is often missed.
+func (u *UI) addTerminalTabWithCommand(workDir, name, cmd string) *Tab {
+	st := u.newTabState("terminal", workDir, name)
+	st.InitialCommand = cmd
 	return u.mountTab(st, true)
 }
 

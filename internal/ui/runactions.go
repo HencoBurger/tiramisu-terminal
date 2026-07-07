@@ -70,8 +70,7 @@ func nearestPackageJSON(start, root string) string {
 
 // runScript opens a terminal tab that runs "<pm> run <name>" in dir.
 func (p *idePanel) runScript(dir, pm, name string) {
-	tab := p.ui.addTab("terminal", dir, "▶ "+name)
-	tab.State.InitialCommand = pm + " run " + name
+	p.ui.addTerminalTabWithCommand(dir, "▶ "+name, pm+" run "+name)
 }
 
 // detectPackageScripts returns the script names from package.json (in file
