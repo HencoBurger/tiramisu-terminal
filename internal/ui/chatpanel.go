@@ -427,9 +427,20 @@ func (c *chatPanel) attachClipboardImage(announce bool) {
 		}
 		c.ui.do(func() {
 			c.pendingImages = append(c.pendingImages, dataURL)
-			c.input.setAttachmentCount(len(c.pendingImages))
+			c.refreshAttachments()
 		})
 	}()
+}
+
+// refreshAttachments re-renders the staged-image strip; the ✕ on each
+// thumbnail removes that image. UI goroutine only.
+func (c *chatPanel) refreshAttachments() {
+	c.input.setAttachments(c.pendingImages, func(i int) {
+		if i < len(c.pendingImages) {
+			c.pendingImages = append(c.pendingImages[:i], c.pendingImages[i+1:]...)
+		}
+		c.refreshAttachments()
+	})
 }
 
 func (c *chatPanel) systemNote(text string) {

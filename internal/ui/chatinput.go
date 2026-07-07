@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -115,7 +116,7 @@ type chatInput struct {
 	root  *fyne.Container
 	cb    chatInputCallbacks
 	popup *widget.PopUpMenu
-	chip  *widget.Label
+	chip  *fyne.Container // staged-attachment thumbnail strip
 
 	// Prompt history for ↑/↓ recall. histIdx == len(history) means "live":
 	// the user is editing draft, not a recalled prompt.
@@ -130,7 +131,7 @@ func newChatInput(u *UI, cb chatInputCallbacks) *chatInput {
 	ci.entry = newChatEntry(ci.submit, cb.pasteImage)
 	ci.entry.OnChanged = ci.onChanged
 	ci.entry.onHistory = ci.navigateHistory
-	ci.chip = widget.NewLabel("")
+	ci.chip = container.NewHBox()
 
 	send := widget.NewButtonWithIcon("", theme.MailSendIcon(), ci.submit)
 	send.Importance = widget.HighImportance
@@ -187,13 +188,27 @@ func (ci *chatInput) navigateHistory(up bool) (string, bool) {
 	return ci.history[ci.histIdx], true
 }
 
-// setAttachmentCount updates the attached-image chip.
-func (ci *chatInput) setAttachmentCount(n int) {
-	if n == 0 {
-		ci.chip.SetText("")
-	} else {
-		ci.chip.SetText("📎 " + itoa(n) + " image(s) attached")
+// setAttachments renders the staged images as thumbnails, each with a remove
+// button. Empty list clears the strip.
+func (ci *chatInput) setAttachments(images []string, onRemove func(int)) {
+	ci.chip.RemoveAll()
+	for i, ref := range images {
+		idx := i
+		item := container.NewHBox()
+		if img := imageFromRef(ref); img != nil {
+			if im, ok := img.(*canvas.Image); ok {
+				im.SetMinSize(fyne.NewSize(56, 40))
+			}
+			item.Add(img)
+		} else {
+			item.Add(widget.NewLabel("📎 image " + itoa(idx+1)))
+		}
+		x := widget.NewButtonWithIcon("", theme.CancelIcon(), func() { onRemove(idx) })
+		x.Importance = widget.LowImportance
+		item.Add(x)
+		ci.chip.Add(item)
 	}
+	ci.chip.Refresh()
 }
 
 func (ci *chatInput) object() fyne.CanvasObject { return ci.root }

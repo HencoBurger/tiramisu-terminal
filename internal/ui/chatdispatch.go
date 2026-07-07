@@ -25,7 +25,7 @@ func (c *chatPanel) onSubmit(text string) {
 	busy := c.isBusy()
 	images := c.pendingImages
 	c.pendingImages = nil
-	c.input.setAttachmentCount(0)
+	c.refreshAttachments()
 	msg := c.tab.addMessage(&ChatMessage{Role: "user", Content: text, Images: images, Queued: busy})
 
 	// Auto-name on the first user message.
