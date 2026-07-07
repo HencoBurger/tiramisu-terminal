@@ -24,14 +24,19 @@ func (u *UI) showSessionPicker() {
 		func() int { return len(summaries) },
 		func() fyne.CanvasObject {
 			return container.NewBorder(nil, nil, nil,
-				widget.NewButtonWithIcon("", theme.DeleteIcon(), nil),
+				container.NewHBox(
+					widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), nil),
+					widget.NewButtonWithIcon("", theme.DeleteIcon(), nil)),
 				widget.NewLabel("session"))
 		},
 		func(i widget.ListItemID, o fyne.CanvasObject) {
 			row := o.(*fyne.Container)
 			s := summaries[i]
 			row.Objects[0].(*widget.Label).SetText(sessionLabel(s))
-			del := row.Objects[1].(*widget.Button)
+			btns := row.Objects[1].(*fyne.Container)
+			ren := btns.Objects[0].(*widget.Button)
+			ren.OnTapped = func() { u.promptRenameSession(s.ID, s.Name) }
+			del := btns.Objects[1].(*widget.Button)
 			del.OnTapped = func() {
 				dialog.NewConfirm("Delete session",
 					"Delete \""+s.Name+"\"? Its tabs and layout are removed (project files are untouched).",
@@ -80,6 +85,22 @@ func (u *UI) showSessionPicker() {
 	bg.CornerRadius = 8
 	card := container.NewStack(bg, container.New(layout.NewCustomPaddedLayout(12, 12, 16, 16), content))
 	u.win.SetContent(container.NewCenter(card))
+}
+
+// promptRenameSession renames a saved window session and refreshes the picker.
+func (u *UI) promptRenameSession(id, current string) {
+	entry := widget.NewEntry()
+	entry.SetText(current)
+	showFormDialog(u.win, "Rename session", entry, func(ok bool) {
+		if !ok || entry.Text == "" || entry.Text == current {
+			return
+		}
+		if err := u.app.RenameWindowSession(id, entry.Text); err != nil {
+			dialog.ShowError(err, u.win)
+			return
+		}
+		u.showSessionPicker()
+	})
 }
 
 func (u *UI) loadSession(id string) {

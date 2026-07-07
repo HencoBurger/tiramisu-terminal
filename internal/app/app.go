@@ -531,6 +531,25 @@ func (a *App) SaveWindowSession(session WindowSession) error {
 	return a.saveWindowSessionFile(&session)
 }
 
+// RenameWindowSession updates a saved session's name in place, without the
+// load side effects (current-session pointer, last-opened bump, title event).
+func (a *App) RenameWindowSession(id, name string) error {
+	dir, err := a.sessionsDir()
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, id+".json"))
+	if err != nil {
+		return err
+	}
+	var ws WindowSession
+	if err := json.Unmarshal(data, &ws); err != nil {
+		return err
+	}
+	ws.Name = name
+	return a.saveWindowSessionFile(&ws)
+}
+
 func (a *App) DeleteWindowSession(id string) error {
 	dir, err := a.sessionsDir()
 	if err != nil {
