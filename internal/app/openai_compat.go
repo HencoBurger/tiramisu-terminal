@@ -603,8 +603,9 @@ func (c *openAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 			Name          string `json:"name"`
 			ContextLength int    `json:"context_length"`
 			Architecture  struct {
-				Modality        string   `json:"modality"`
-				InputModalities []string `json:"input_modalities"`
+				Modality         string   `json:"modality"`
+				InputModalities  []string `json:"input_modalities"`
+				OutputModalities []string `json:"output_modalities"`
 			} `json:"architecture"`
 			SupportedParameters []string `json:"supported_parameters"`
 		} `json:"data"`
@@ -627,13 +628,26 @@ func (c *openAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		if !img && strings.Contains(strings.Split(m.Architecture.Modality, "->")[0], "image") {
 			img = true
 		}
+		imgOut, vidOut := false, false
+		for _, mod := range m.Architecture.OutputModalities {
+			switch mod {
+			case "image":
+				imgOut = true
+			case "video":
+				vidOut = true
+			}
+		}
 		reasoning := false
 		for _, p := range m.SupportedParameters {
 			if p == "reasoning" {
 				reasoning = true
 			}
 		}
-		models = append(models, ModelInfo{ID: m.ID, Name: name, ContextLength: m.ContextLength, SupportsImages: img, SupportsReasoning: reasoning})
+		models = append(models, ModelInfo{
+			ID: m.ID, Name: name, ContextLength: m.ContextLength,
+			SupportsImages: img, SupportsReasoning: reasoning,
+			OutputsImages: imgOut, OutputsVideo: vidOut,
+		})
 	}
 	return models, nil
 }

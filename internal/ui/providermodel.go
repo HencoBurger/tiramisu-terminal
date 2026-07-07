@@ -38,28 +38,23 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 
 	// Main, worker, and image models are all picked from the same provider
 	// model list (the worker/image models run on the same provider).
-	modelEntry := widget.NewSelectEntry(nil)
-	modelEntry.SetText(tab.Model)
-	workerEntry := widget.NewSelectEntry(nil)
-	workerEntry.SetText(tab.WorkerModel)
-	imageEntry := widget.NewSelectEntry(nil)
-	imageEntry.SetText(tab.ImageModel)
-	videoEntry := widget.NewSelectEntry(nil)
-	videoEntry.SetText(tab.VideoModel)
+	modelEntry := newModelEntry(tab.Model)
+	workerEntry := newModelEntry(tab.WorkerModel)
+	imageEntry := newModelEntry(tab.ImageModel)
+	videoEntry := newModelEntry(tab.VideoModel)
 
-	// The worker/image/video lists include a blank first entry so they can be
-	// cleared back to "same as main / none". Video models (e.g. google/veo-3.1)
-	// may not appear in the chat-model list — the entry accepts free text.
-	setOptions := func(opts []string) {
-		modelEntry.SetOptions(opts)
-		workerEntry.SetOptions(append([]string{""}, opts...))
-		imageEntry.SetOptions(append([]string{""}, opts...))
-		videoEntry.SetOptions(append([]string{""}, opts...))
-	}
-
+	// Each list is capability-scoped: main/worker get chat models, the image
+	// and video lists only models that can *generate* those (per OpenRouter's
+	// output_modalities; Ollama reports none, so its lists are unfiltered).
+	// The helper lists include a blank first entry so they can be cleared back
+	// to "same as main / none". All entries accept free text and filter their
+	// dropdown as you type.
 	loadModels := func(provider string) {
 		if provider == "claude" {
-			setOptions([]string{"", "haiku", "opus", "sonnet"})
+			modelEntry.setAll([]string{"", "haiku", "opus", "sonnet"})
+			workerEntry.setAll(nil)
+			imageEntry.setAll(nil)
+			videoEntry.setAll(nil)
 			return
 		}
 		go func() {
@@ -67,14 +62,30 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 			if err != nil {
 				return
 			}
-			opts := make([]string, 0, len(models))
-			for _, m := range models {
-				opts = append(opts, m.ID)
-			}
-			sort.Slice(opts, func(i, j int) bool {
-				return strings.ToLower(opts[i]) < strings.ToLower(opts[j])
+			sort.Slice(models, func(i, j int) bool {
+				return strings.ToLower(models[i].ID) < strings.ToLower(models[j].ID)
 			})
-			u.do(func() { setOptions(opts) })
+			var chat, image, video []string
+			anyCaps := false
+			for _, m := range models {
+				chat = append(chat, m.ID)
+				if m.OutputsImages {
+					image = append(image, m.ID)
+				}
+				if m.OutputsVideo {
+					video = append(video, m.ID)
+				}
+				anyCaps = anyCaps || m.OutputsImages || m.OutputsVideo
+			}
+			if !anyCaps {
+				image, video = chat, chat // no capability data (Ollama): don't over-filter
+			}
+			u.do(func() {
+				modelEntry.setAll(chat)
+				workerEntry.setAll(append([]string{""}, chat...))
+				imageEntry.setAll(append([]string{""}, image...))
+				videoEntry.setAll(append([]string{""}, video...))
+			})
 		}()
 	}
 	loadModels(provSel.Selected)
@@ -104,6 +115,41 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 		u.scheduleSave()
 		onDone()
 	}, u.win)
-	d.Resize(fyne.NewSize(480, 360))
+	d.Resize(fyne.NewSize(480, 380))
 	d.Show()
+}
+
+// modelEntry is a SelectEntry whose dropdown filters to what's typed
+// (case-insensitive substring) — search for models by any ID fragment.
+type modelEntry struct {
+	widget.SelectEntry
+	all []string
+}
+
+func newModelEntry(initial string) *modelEntry {
+	e := &modelEntry{}
+	e.ExtendBaseWidget(e)
+	e.SetText(initial)
+	e.OnChanged = func(q string) { e.filter(q) }
+	return e
+}
+
+func (e *modelEntry) setAll(opts []string) {
+	e.all = opts
+	e.filter(e.Text)
+}
+
+func (e *modelEntry) filter(q string) {
+	q = strings.ToLower(strings.TrimSpace(q))
+	if q == "" {
+		e.SetOptions(e.all)
+		return
+	}
+	var match []string
+	for _, o := range e.all {
+		if strings.Contains(strings.ToLower(o), q) {
+			match = append(match, o)
+		}
+	}
+	e.SetOptions(match)
 }

@@ -21,6 +21,10 @@ type ModelInfo struct {
 	// SupportsReasoning reports whether the model accepts the reasoning/effort
 	// parameter (OpenRouter's supported_parameters; unknown for Ollama).
 	SupportsReasoning bool `json:"supportsReasoning,omitempty"`
+	// OutputsImages / OutputsVideo report generation capability from the
+	// provider's output_modalities (OpenRouter only; unknown for Ollama).
+	OutputsImages bool `json:"outputsImages,omitempty"`
+	OutputsVideo  bool `json:"outputsVideo,omitempty"`
 }
 
 // StreamCallbacks receive streaming deltas as a provider response arrives.
