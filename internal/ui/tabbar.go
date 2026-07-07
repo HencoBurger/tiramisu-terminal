@@ -13,9 +13,10 @@ import (
 // menus and reordering, so we build our own from tappable items plus a "+"
 // menu and a session button.
 type tabBar struct {
-	ui   *UI
-	row  *fyne.Container // the scrollable item row
-	root fyne.CanvasObject
+	ui     *UI
+	row    *fyne.Container // the scrollable item row
+	root   fyne.CanvasObject
+	addBtn *widget.Button // the "+" button (menu anchor)
 }
 
 func newTabBar(u *UI) *tabBar {
@@ -26,6 +27,7 @@ func newTabBar(u *UI) *tabBar {
 		tb.showAddMenu()
 	})
 	add.Importance = widget.LowImportance
+	tb.addBtn = add
 
 	sessionBtn := widget.NewButtonWithIcon("", theme.ListIcon(), func() {
 		u.showSessionSwitcher()
@@ -68,7 +70,15 @@ func (tb *tabBar) showAddMenu() {
 		fyne.NewMenuItem("New Terminal", func() { u.addTab("terminal", "", "") }),
 		fyne.NewMenuItem("New Editor", func() { u.addTab("ide", "", "") }),
 	}
-	popUpBelow(u.win, tb.root, items...)
+	pop := widget.NewPopUpMenu(fyne.NewMenu("", items...), u.win.Canvas())
+	// Right-align the menu under the "+" button so it drops down from the
+	// button (its right edge), not from the far-left of the tab bar.
+	btnPos := fyne.CurrentApp().Driver().AbsolutePositionForObject(tb.addBtn)
+	x := btnPos.X + tb.addBtn.Size().Width - pop.MinSize().Width
+	if x < 0 {
+		x = 0
+	}
+	pop.ShowAtPosition(fyne.NewPos(x, btnPos.Y+tb.addBtn.Size().Height))
 }
 
 // tabItem is a single clickable tab with type glyph, name, status dot and a
@@ -159,13 +169,6 @@ func (r *tabItemRenderer) Refresh() {
 }
 func (r *tabItemRenderer) Objects() []fyne.CanvasObject { return r.objects }
 func (r *tabItemRenderer) Destroy()                     {}
-
-// popUpBelow shows a menu just under the given anchor object.
-func popUpBelow(win fyne.Window, anchor fyne.CanvasObject, items ...*fyne.MenuItem) {
-	pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(anchor)
-	pos.Y += anchor.Size().Height
-	widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", items...), win.Canvas(), pos)
-}
 
 // promptRename shows an inline entry dialog to rename a tab.
 func (u *UI) promptRename(idx int) {
