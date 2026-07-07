@@ -53,6 +53,9 @@ type UI struct {
 
 	saveTimer *time.Timer
 
+	// dirCache memoizes path→isDir for the IDE file tree.
+	dirCache map[string]bool
+
 	// unsub collects bus unsubscribe funcs, released on shutdown.
 	unsub []func()
 }
@@ -245,6 +248,11 @@ func (u *UI) refreshTabBar() {
 
 // --- tab operations (called from tab bar / shortcuts) ---
 
+// closeConfirmer lets a tab veto/defer its own close (e.g. unsaved editor buffers).
+type closeConfirmer interface {
+	confirmClose(proceed func())
+}
+
 func (u *UI) closeTab(idx int) {
 	u.mu.Lock()
 	if idx < 0 || idx >= len(u.tabs) {
@@ -252,6 +260,29 @@ func (u *UI) closeTab(idx int) {
 		return
 	}
 	tab := u.tabs[idx]
+	u.mu.Unlock()
+	if cc, ok := tab.content.(closeConfirmer); ok {
+		cc.confirmClose(func() { u.doCloseTab(tab) })
+		return
+	}
+	u.doCloseTab(tab)
+}
+
+// doCloseTab removes a tab by identity (its index may have shifted since a
+// confirm dialog opened).
+func (u *UI) doCloseTab(tab *Tab) {
+	u.mu.Lock()
+	idx := -1
+	for i, t := range u.tabs {
+		if t == tab {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		u.mu.Unlock()
+		return
+	}
 	u.tabs = append(u.tabs[:idx], u.tabs[idx+1:]...)
 	if u.active >= len(u.tabs) {
 		u.active = len(u.tabs) - 1

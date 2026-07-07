@@ -26,6 +26,20 @@ type PTYSession struct {
 
 // TerminalStart creates a new PTY session running the user's shell.
 func (a *App) TerminalStart(sessionID string, cols, rows int, workDir string) error {
+	shell := os.Getenv("SHELL")
+	if shell == "" {
+		shell = "/bin/bash"
+	}
+	return a.TerminalStartCmd(sessionID, cols, rows, workDir, []string{shell}, nil)
+}
+
+// TerminalStartCmd is TerminalStart generalized over the command: it runs argv
+// (argv[0] + args) in the PTY instead of the login shell, with extraEnv appended
+// to the environment. The editor tabs use this to host `nvim --listen <sock>`.
+func (a *App) TerminalStartCmd(sessionID string, cols, rows int, workDir string, argv, extraEnv []string) error {
+	if len(argv) == 0 {
+		return fmt.Errorf("TerminalStartCmd: empty argv")
+	}
 	a.termMu.Lock()
 	defer a.termMu.Unlock()
 
@@ -43,20 +57,16 @@ func (a *App) TerminalStart(sessionID string, cols, rows int, workDir string) er
 		return fmt.Errorf("failed to resize pty: %w", err)
 	}
 
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/bash"
-	}
-
-	cmd := p.Command(shell)
+	cmd := p.Command(argv[0], argv[1:]...)
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	cmd.Env = append(cmd.Env, extraEnv...)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
 
 	if err := cmd.Start(); err != nil {
 		p.Close()
-		return fmt.Errorf("failed to start shell: %w", err)
+		return fmt.Errorf("failed to start %s: %w", argv[0], err)
 	}
 
 	session := &PTYSession{
@@ -217,9 +227,12 @@ func (a *App) TerminalDeleteScrollback(tabID string) error {
 	return nil
 }
 
-// readTerminalOutput reads PTY output and emits events to the frontend.
+// readTerminalOutput reads PTY output and emits events to the frontend. When
+// the PTY closes (the shell or nvim exited), it emits "terminal:exit" so the UI
+// can react (e.g. an editor tab showing a crash/restart banner).
 func (a *App) readTerminalOutput(session *PTYSession) {
 	defer close(session.done)
+	defer a.safeEmit("terminal:exit", session.id)
 
 	buf := make([]byte, 4096)
 	for {

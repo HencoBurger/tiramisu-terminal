@@ -1,0 +1,155 @@
+package ui
+
+import (
+	"encoding/base64"
+	"io"
+	"sync"
+
+	"github.com/fyne-io/terminal"
+)
+
+// ptyBridge connects a fyne-io/terminal widget to the internal/app PTY layer:
+// PTY output arrives as "terminal:output" bus events (base64 → pipe → widget),
+// keystrokes go back through App.TerminalInput, and widget resizes through
+// App.TerminalResize. Both the terminal and IDE (nvim) panels build on it.
+//
+// The config listener is attached in the constructor, before the widget is
+// mounted, because the widget drops its first onConfigure notification (a
+// non-blocking send) if no listener is attached when the initial layout runs.
+type ptyBridge struct {
+	ui    *UI
+	id    string
+	term  *terminal.Terminal
+	pipeR *io.PipeReader
+	pipeW *io.PipeWriter
+	cfgCh chan terminal.Config
+
+	captureRing bool
+
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	unsub   func()
+	ring    []byte
+}
+
+// termInput adapts widget keystrokes to App.TerminalInput (base64 over the bus API).
+type termInput struct {
+	ui *UI
+	id string
+}
+
+func (w *termInput) Write(p []byte) (int, error) {
+	if err := w.ui.app.TerminalInput(w.id, base64.StdEncoding.EncodeToString(p)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *termInput) Close() error { return nil }
+
+func newPTYBridge(u *UI, id string, captureRing bool) *ptyBridge {
+	b := &ptyBridge{ui: u, id: id, captureRing: captureRing}
+	b.term = terminal.New()
+	b.pipeR, b.pipeW = io.Pipe()
+	b.cfgCh = make(chan terminal.Config, 16)
+	b.term.AddListener(b.cfgCh)
+	return b
+}
+
+// start begins the widget↔pipe loop and, on the first non-zero layout size,
+// subscribes to output and invokes onBoot(cols, rows) exactly once. onBoot does
+// the process-specific launch (TerminalStart vs TerminalStartCmd + nvim dial).
+func (b *ptyBridge) start(onBoot func(cols, rows int)) {
+	b.mu.Lock()
+	if b.started || b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.started = true
+	b.mu.Unlock()
+
+	go func() {
+		_ = b.term.RunWithConnection(&termInput{ui: b.ui, id: b.id}, b.pipeR)
+	}()
+
+	go func() {
+		booted := false
+		for cfg := range b.cfgCh {
+			if cfg.Columns == 0 || cfg.Rows == 0 {
+				continue
+			}
+			if !booted {
+				booted = true
+				b.subscribeOutput()
+				onBoot(int(cfg.Columns), int(cfg.Rows))
+			} else {
+				_ = b.ui.app.TerminalResize(b.id, int(cfg.Columns), int(cfg.Rows))
+			}
+		}
+	}()
+}
+
+// subscribeOutput routes PTY output for this session into the widget's pipe,
+// teeing into the scrollback ring when enabled.
+func (b *ptyBridge) subscribeOutput() {
+	b.unsub = b.ui.app.Bus.Subscribe("terminal:output", func(args []any) {
+		if len(args) != 2 {
+			return
+		}
+		if sid, _ := args[0].(string); sid != b.id {
+			return
+		}
+		b64, _ := args[1].(string)
+		data, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return
+		}
+		if b.captureRing {
+			b.capture(data)
+		}
+		_, _ = b.pipeW.Write(data)
+	})
+}
+
+// writePipe injects bytes directly into the widget (e.g. scrollback replay).
+func (b *ptyBridge) writePipe(p []byte) { _, _ = b.pipeW.Write(p) }
+
+func (b *ptyBridge) capture(data []byte) {
+	b.mu.Lock()
+	b.ring = append(b.ring, data...)
+	if len(b.ring) > maxRingBytes {
+		b.ring = b.ring[len(b.ring)-maxRingBytes:]
+	}
+	b.mu.Unlock()
+}
+
+func (b *ptyBridge) snapshotRing() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte{}, b.ring...)
+}
+
+// close tears down the bridge: unsubscribe, stop the PTY, close the pipe. It
+// does not persist the ring — the caller decides what to do with it.
+func (b *ptyBridge) close() (started bool) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return false
+	}
+	b.closed = true
+	started = b.started
+	unsub := b.unsub
+	b.mu.Unlock()
+
+	if unsub != nil {
+		unsub()
+	}
+	if started {
+		_ = b.ui.app.TerminalStop(b.id)
+	}
+	_ = b.pipeW.Close()
+	_ = b.pipeR.Close()
+	return started
+}

@@ -1,0 +1,73 @@
+package ui
+
+import (
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/widget"
+)
+
+// newFileTree builds a lazy directory tree rooted at root. Selecting a file
+// calls onOpen(path). Directory contents load on demand via App.ListDirectory,
+// which already hides dotfiles and sorts dirs-first.
+func (u *UI) newFileTree(root string, onOpen func(path string)) *widget.Tree {
+	isBranch := func(id widget.TreeNodeID) bool {
+		if id == "" {
+			return true
+		}
+		return u.isDir(id)
+	}
+	childUIDs := func(id widget.TreeNodeID) []widget.TreeNodeID {
+		dir := id
+		if dir == "" {
+			dir = root
+		}
+		entries, err := u.app.ListDirectory(dir)
+		if err != nil {
+			return nil
+		}
+		ids := make([]widget.TreeNodeID, 0, len(entries))
+		for _, e := range entries {
+			ids = append(ids, e.Path)
+			u.cacheDir(e.Path, e.IsDir)
+		}
+		return ids
+	}
+	create := func(branch bool) fyne.CanvasObject {
+		return widget.NewLabel("placeholder-name")
+	}
+	update := func(id widget.TreeNodeID, branch bool, o fyne.CanvasObject) {
+		o.(*widget.Label).SetText(baseName(id))
+	}
+	tree := widget.NewTree(childUIDs, isBranch, create, update)
+	tree.OnSelected = func(id widget.TreeNodeID) {
+		if id != "" && !u.isDir(id) {
+			onOpen(id)
+		}
+	}
+	return tree
+}
+
+// dirCache memoizes whether a path is a directory (populated while listing).
+func (u *UI) cacheDir(path string, isDir bool) {
+	u.mu.Lock()
+	if u.dirCache == nil {
+		u.dirCache = map[string]bool{}
+	}
+	u.dirCache[path] = isDir
+	u.mu.Unlock()
+}
+
+func (u *UI) isDir(path string) bool {
+	u.mu.Lock()
+	v := u.dirCache[path]
+	u.mu.Unlock()
+	return v
+}
+
+func baseName(p string) string {
+	for i := len(p) - 1; i >= 0; i-- {
+		if p[i] == '/' {
+			return p[i+1:]
+		}
+	}
+	return p
+}

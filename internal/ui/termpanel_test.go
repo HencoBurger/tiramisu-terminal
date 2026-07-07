@@ -11,7 +11,7 @@ import (
 
 // TestScrollbackRoundTrip exercises the new best-effort scrollback path: the
 // capture ring accumulates PTY output, onClose persists it to the same .ansi
-// file the Wails app used, and a fresh panel can load it back.
+// file the Wails app used, and it can be loaded back.
 func TestScrollbackRoundTrip(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	a := app.NewApp()
@@ -19,11 +19,12 @@ func TestScrollbackRoundTrip(t *testing.T) {
 
 	st := &TabState{ID: "tab-scrollback-test", Type: "terminal"}
 	p := &terminalPanel{ui: u, tab: st}
-	p.pipeR, p.pipeW = io.Pipe()
-	go io.Copy(io.Discard, p.pipeR) // drain so writes never block
+	p.bridge = &ptyBridge{ui: u, id: st.ID, captureRing: true}
+	p.bridge.pipeR, p.bridge.pipeW = io.Pipe()
+	go io.Copy(io.Discard, p.bridge.pipeR) // drain so writes never block
 
-	p.capture([]byte("line one\r\n"))
-	p.capture([]byte("line two\r\n"))
+	p.bridge.capture([]byte("line one\r\n"))
+	p.bridge.capture([]byte("line two\r\n"))
 	p.onClose()
 
 	b64, err := a.TerminalLoadScrollback(st.ID)
@@ -38,13 +39,13 @@ func TestScrollbackRoundTrip(t *testing.T) {
 
 // TestScrollbackRingTrim verifies the ring keeps only the newest maxRingBytes.
 func TestScrollbackRingTrim(t *testing.T) {
-	p := &terminalPanel{}
-	p.capture([]byte(strings.Repeat("A", maxRingBytes)))
-	p.capture([]byte(strings.Repeat("B", 1000)))
-	if len(p.ring) != maxRingBytes {
-		t.Fatalf("ring len = %d, want %d", len(p.ring), maxRingBytes)
+	b := &ptyBridge{captureRing: true}
+	b.capture([]byte(strings.Repeat("A", maxRingBytes)))
+	b.capture([]byte(strings.Repeat("B", 1000)))
+	if len(b.ring) != maxRingBytes {
+		t.Fatalf("ring len = %d, want %d", len(b.ring), maxRingBytes)
 	}
-	if got := string(p.ring[len(p.ring)-1000:]); got != strings.Repeat("B", 1000) {
+	if got := string(b.ring[len(b.ring)-1000:]); got != strings.Repeat("B", 1000) {
 		t.Fatalf("ring did not keep newest bytes")
 	}
 }
