@@ -138,3 +138,21 @@ func (a *App) ListProviderModels(provider string) ([]ModelInfo, error) {
 	defer cancel()
 	return prov.ListModels(ctx)
 }
+
+// ListProviderGenModels returns a provider's models that can generate the
+// given output modality ("image" | "video"). Providers without a filtered
+// catalog fall back to the plain model list.
+func (a *App) ListProviderGenModels(provider, modality string) ([]ModelInfo, error) {
+	prov, err := a.providerFor(provider)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if g, ok := prov.(interface {
+		ListGenModels(ctx context.Context, modality string) ([]ModelInfo, error)
+	}); ok {
+		return g.ListGenModels(ctx, modality)
+	}
+	return prov.ListModels(ctx)
+}

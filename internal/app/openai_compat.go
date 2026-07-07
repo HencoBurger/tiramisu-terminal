@@ -560,7 +560,37 @@ func (c *openAICompat) streamOnce(ctx context.Context, body []byte, cb StreamCal
 }
 
 func (c *openAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.listURL, nil)
+	return c.listModelsURL(ctx, c.listURL)
+}
+
+// ListGenModels lists models that can GENERATE the given output modality
+// ("image" | "video"). The main OpenRouter catalog only covers chat-API
+// models — dedicated generators (flux, veo, sora, …) are only returned when
+// filtering by output modality — so this queries the filtered catalog.
+// Ollama has no such catalog: returns the plain list.
+func (c *openAICompat) ListGenModels(ctx context.Context, modality string) ([]ModelInfo, error) {
+	if c.listKind == "ollama" {
+		return c.listModelsURL(ctx, c.listURL)
+	}
+	models, err := c.listModelsURL(ctx, c.listURL+"?output_modalities="+modality)
+	if err != nil {
+		return nil, err
+	}
+	// The filtered catalog may omit architecture fields; mark capability
+	// explicitly since the query itself guarantees it.
+	for i := range models {
+		switch modality {
+		case "image":
+			models[i].OutputsImages = true
+		case "video":
+			models[i].OutputsVideo = true
+		}
+	}
+	return models, nil
+}
+
+func (c *openAICompat) listModelsURL(ctx context.Context, url string) ([]ModelInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}

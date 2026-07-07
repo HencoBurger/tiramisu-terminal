@@ -65,27 +65,27 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 			if err != nil {
 				return
 			}
-			sort.Slice(models, func(i, j int) bool {
-				return strings.ToLower(models[i].ID) < strings.ToLower(models[j].ID)
-			})
-			var chat, vision, image, video []string
-			anyCaps := false
+			var chat, vision []string
+			visionKnown := false
 			for _, m := range models {
 				chat = append(chat, m.ID)
 				if m.SupportsImages {
 					vision = append(vision, m.ID)
+					visionKnown = true
 				}
-				if m.OutputsImages {
-					image = append(image, m.ID)
-				}
-				if m.OutputsVideo {
-					video = append(video, m.ID)
-				}
-				anyCaps = anyCaps || m.SupportsImages || m.OutputsImages || m.OutputsVideo
 			}
-			if !anyCaps {
-				vision, image, video = chat, chat, chat // no capability data (Ollama): don't over-filter
+			if !visionKnown {
+				vision = chat // no capability data (Ollama): don't over-filter
 			}
+			// Generators live in separate capability catalogs (the plain
+			// catalog only covers chat-API models — flux/veo/sora would be
+			// missing). Errors degrade to the chat list rather than empty.
+			image := genModelIDs(u, provider, "image", chat)
+			video := genModelIDs(u, provider, "video", chat)
+			sortFold(chat)
+			sortFold(vision)
+			sortFold(image)
+			sortFold(video)
 			u.do(func() {
 				modelEntry.setAll(chat)
 				workerEntry.setAll(append([]string{""}, chat...))
@@ -126,6 +126,24 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 	}, u.win)
 	d.Resize(fyne.NewSize(480, 380))
 	d.Show()
+}
+
+// genModelIDs fetches the IDs of models that can generate modality, falling
+// back to the chat list on error (an empty list would read as "none exist").
+func genModelIDs(u *UI, provider, modality string, fallback []string) []string {
+	models, err := u.app.ListProviderGenModels(provider, modality)
+	if err != nil || len(models) == 0 {
+		return fallback
+	}
+	ids := make([]string, 0, len(models))
+	for _, m := range models {
+		ids = append(ids, m.ID)
+	}
+	return ids
+}
+
+func sortFold(s []string) {
+	sort.Slice(s, func(i, j int) bool { return strings.ToLower(s[i]) < strings.ToLower(s[j]) })
 }
 
 // modelEntry is a SelectEntry whose dropdown filters to what's typed
