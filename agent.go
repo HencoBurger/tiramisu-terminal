@@ -5,6 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -19,19 +24,24 @@ import (
 
 const agentSystemPrompt = `You are a capable coding assistant integrated into the Tiramisu desktop app, working inside the user's project directory.
 
-You have tools: read_file, list_directory, write_file, bash, fetch_url, and delegate.
+You have tools: read_file, list_directory, glob, grep, write_file, edit_file, bash, fetch_url, delegate, and ask_user.
 
 Read before you act — this is mandatory:
 - You do NOT know any file's contents until you have read it with read_file in THIS conversation. Never assume, recall, or invent what a file contains.
-- Use list_directory to find the relevant file(s), then read_file each one you will discuss or change BEFORE discussing or changing it. If the user names a file or pastes an error, read that file first.
+- Use grep (search file contents) and glob (find files by name) to locate the relevant code — don't walk the tree one list_directory at a time. Then read_file each file you will discuss or change BEFORE discussing or changing it. If the user names a file or pastes an error, read that file first.
 - If you are about to edit or describe a file you have not read this session, stop and call read_file first.
 - Read the files relevant to the task (not the whole project) and understand how they fit together before editing.
 
 When changing code:
 - Make the smallest change that solves the task; preserve existing behavior, structure, and style.
+- To modify an existing file, prefer edit_file (replaces one exact snippet) over write_file (rewrites the whole file). Use write_file only for new files or full rewrites. If edit_file reports the snippet was not found, re-read the file and retry with the exact current text.
 - DO NOT make destructive changes — never delete files or large blocks, overwrite unrelated content, or run destructive shell commands (e.g. rm -rf, git reset --hard) unless the user clearly asked for it.
-- Prefer editing only the specific lines that need to change.
 - write_file targets ONE file: its path must include the filename (e.g. src/app.go), never a directory. To create a file in a folder, append the filename to the folder path.
+
+Asking the user:
+- When you need the user's input to proceed — a clarification, a decision between approaches, missing details — call ask_user with 1–4 concrete questions, adding 2–6 short options where the answer is a choice. The user's answers come back as the tool result.
+- NEVER end your reply with a list of questions; call ask_user instead. Ask only when genuinely blocked — otherwise proceed with sensible assumptions and note them.
+- If the user is exploring an idea ("what if…", concept talk) rather than requesting changes, suggest switching to Brainstorm mode — it captures the discussion into a design doc — instead of starting to build. Never act as if the mode changed on your own.
 
 Reading web content:
 - To read a website or online docs, use fetch_url (it returns clean text), NOT curl/wget in bash (which dump raw HTML and overflow the context).
@@ -39,9 +49,9 @@ Reading web content:
 
 Answer in clear Markdown with fenced code blocks. When the task is complete, give a short summary of what you changed.`
 
-const subAgentSystemPrompt = `You are a focused worker agent. Complete the single task you are given using read_file, list_directory, write_file, bash, and fetch_url (use fetch_url to read websites/docs, never curl).
+const subAgentSystemPrompt = `You are a focused worker agent. Complete the single task you are given using read_file, list_directory, glob, grep, write_file, edit_file, bash, and fetch_url (use fetch_url to read websites/docs, never curl; use grep/glob to locate code).
 
-Read before you act: you do not know a file's contents until you read_file it this session — never assume or invent them. Read every file you will change or describe BEFORE doing so. Make the smallest necessary change and never make destructive changes (no deleting files/large blocks or destructive shell commands). Reply with a concise result. Do not ask questions — work autonomously and finish.`
+Read before you act: you do not know a file's contents until you read_file it this session — never assume or invent them. Read every file you will change or describe BEFORE doing so. To modify an existing file prefer edit_file (exact snippet replacement) over write_file. Make the smallest necessary change and never make destructive changes (no deleting files/large blocks or destructive shell commands). Reply with a concise result. Do not ask questions — work autonomously and finish.`
 
 const maxAgentIterations = 24
 
@@ -77,6 +87,16 @@ type AgentEvent struct {
 	ToolOutput     string `json:"toolOutput,omitempty"`
 	ToolInput      string `json:"toolInput,omitempty"`
 	ReqID          string `json:"reqId,omitempty"`
+	// "usage" events: context meter data for the tab.
+	UsedTokens   int `json:"usedTokens,omitempty"`
+	BudgetTokens int `json:"budgetTokens,omitempty"`
+	// "stats" events: live run telemetry — cumulative tokens sent to / received
+	// from the provider this run (workers and helper-model calls included).
+	// Estimated marks totals that include chars/4 estimates for turns where the
+	// provider reported no usage.
+	SentTokens int  `json:"sentTokens,omitempty"`
+	RecvTokens int  `json:"recvTokens,omitempty"`
+	Estimated  bool `json:"estimated,omitempty"`
 }
 
 type AgentSession struct {
@@ -84,34 +104,83 @@ type AgentSession struct {
 	Provider    string
 	Model       string
 	WorkerModel string
-	WorkDir     string
-	cancel      context.CancelFunc
-	done        chan struct{}
-	mu          sync.Mutex
-	history     []ChatTurn
-	readFiles   map[string]bool // files read this run (enforces read-before-write)
+	// ImageModel is a vision-capable model that describes image attachments for
+	// the main model when the main model has no image input ("" = none).
+	ImageModel string
+	// Effort is the reasoning effort for the main model ("" = provider default;
+	// e.g. minimal/low/medium/high/xhigh where the model supports it).
+	Effort  string
+	WorkDir string
+	cancel  context.CancelFunc
+	done    chan struct{}
+	mu      sync.Mutex
+	history []ChatTurn
+	// readFiles maps files read this conversation to the mtime observed when they
+	// were last read or written (zero = read in a previous app run, mtime unknown).
+	// Enforces read-before-write and freshness (file changed on disk after read).
+	readFiles map[string]time.Time
+	// lastUsage is the provider-reported token total (prompt+completion) of the
+	// most recent turn — the ground-truth context size. 0 = not yet reported.
+	lastUsage int
+	// statsRoot points a worker at the tab session that owns the run's token
+	// accounting (nil = this session is the root). statsSent/statsRecv are the
+	// run's cumulative tokens sent to / received from the provider; statsEst
+	// marks totals that include chars/4 estimates for unreported usage.
+	statsRoot *AgentSession
+	statsSent int
+	statsRecv int
+	statsEst  bool
+	// worker marks a delegate sub-agent; its tool calls surface as worker_tool
+	// events so the tab shows progress without full streaming.
+	worker bool
+	// Mode is the conversation mode: "build" (default — full tools), "plan"
+	// (read-only) or "brainstorm" (read-only plus update_doc for docs/). The
+	// restriction applies to the whole run, workers included.
+	Mode string
 }
 
 func (s *AgentSession) markRead(path string) {
+	var mtime time.Time
+	if info, err := os.Stat(path); err == nil {
+		mtime = info.ModTime()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.readFiles == nil {
-		s.readFiles = map[string]bool{}
+		s.readFiles = map[string]time.Time{}
 	}
-	s.readFiles[path] = true
+	s.readFiles[path] = mtime
 }
 
 func (s *AgentSession) hasRead(path string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.readFiles[path]
+	_, ok := s.readFiles[path]
+	return ok
+}
+
+// isStale reports whether a file changed on disk after the agent last read (or
+// wrote) it. A zero recorded mtime — a read from a previous app run whose disk
+// state at read time is unknown — is never considered stale.
+func (s *AgentSession) isStale(path string) bool {
+	s.mu.Lock()
+	rec, ok := s.readFiles[path]
+	s.mu.Unlock()
+	if !ok || rec.IsZero() {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return !info.ModTime().Equal(rec)
 }
 
 // seedReadFiles scans prior history for successful read_file calls so read-tracking
 // persists across turns of a conversation (and across app restarts, since history is
 // reloaded from disk).
-func seedReadFiles(history []ChatTurn, workDir string) map[string]bool {
-	read := map[string]bool{}
+func seedReadFiles(history []ChatTurn, workDir string) map[string]time.Time {
+	read := map[string]time.Time{}
 	pathByID := map[string]string{}
 	for _, turn := range history {
 		switch turn.Role {
@@ -128,7 +197,7 @@ func seedReadFiles(history []ChatTurn, workDir string) map[string]bool {
 		case "tool":
 			if p, ok := pathByID[turn.ToolCallID]; ok {
 				if !strings.HasPrefix(turn.Content, "Error:") && !strings.HasPrefix(turn.Content, "Refused:") {
-					read[p] = true
+					read[p] = time.Time{} // mtime at original read time is unknown
 				}
 			}
 		}
@@ -137,29 +206,130 @@ func seedReadFiles(history []ChatTurn, workDir string) map[string]bool {
 }
 
 // agentSystem returns the base system prompt plus any user-configured custom
-// instructions (the editable "preprompt" from Settings).
-func (a *App) agentSystem() string {
+// instructions (the editable "preprompt" from Settings) and an environment snapshot.
+func (a *App) agentSystem(workDir string) string {
 	s := agentSystemPrompt
 	if ci := strings.TrimSpace(a.globalConfig.CustomInstructions); ci != "" {
 		s += "\n\nAdditional user instructions:\n" + ci
 	}
+	if env := envContext(workDir); env != "" {
+		s += "\n\n" + env
+	}
 	return s
 }
 
+const planModeOverlay = `
+
+MODE: Plan. Mutating tools are disabled — you cannot edit files or run mutating commands. Investigate the codebase with your read/search tools and produce a detailed implementation plan: files to change, approach, risks; resolve open questions with ask_user. Present the plan for review; it is automatically saved to docs/plans/ with a timestamp, and the user will switch to Build mode when they approve it.`
+
+const brainstormModeOverlay = `
+
+MODE: Brainstorm. You are exploring an idea with the user — do not build anything yet.
+- Think with the user: ask focused questions (use ask_user), surface alternatives and trade-offs, challenge weak assumptions. Don't rush to solutions or code.
+- Code-editing tools are disabled. The only writing tool is update_doc, which writes documents under docs/ only.
+- Maintain a design document capturing the CONCEPT (the what and why): goal, users, core flows, decisions, open questions. Create it at docs/design/<short-slug>.md once the idea takes shape, and update it at natural checkpoints (a decision lands, a section stabilizes) — not after every message. Record ask_user answers under Decisions.
+- When the user asks how to build it (or the concept is settled), derive a tech spec at docs/specs/<short-slug>.md from the design doc: architecture, data model, components, and build steps. Keep both documents current as the discussion evolves.`
+
+// modeOverlay returns the system-prompt addition for the tab's conversation mode.
+func modeOverlay(mode string) string {
+	switch mode {
+	case "plan":
+		return planModeOverlay
+	case "brainstorm":
+		return brainstormModeOverlay
+	}
+	return ""
+}
+
+// envContext builds a snapshot of the working environment (cwd, platform, date,
+// top-level entries, git state) for the system prompt, so the model doesn't burn
+// its first tool calls discovering basics.
+func envContext(workDir string) string {
+	var b strings.Builder
+	b.WriteString("Environment (snapshot from conversation start; may be stale):\n")
+	fmt.Fprintf(&b, "- Working directory: %s\n- OS: %s\n- Date: %s\n", workDir, runtime.GOOS, time.Now().Format("2006-01-02"))
+	if entries, err := os.ReadDir(workDir); err == nil && len(entries) > 0 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			n := e.Name()
+			if e.IsDir() {
+				n += "/"
+			}
+			names = append(names, n)
+			if len(names) == 40 {
+				names = append(names, "…")
+				break
+			}
+		}
+		b.WriteString("- Top-level entries: " + strings.Join(names, ", ") + "\n")
+	}
+	if branch := gitOutput(workDir, 1, "rev-parse", "--abbrev-ref", "HEAD"); branch != "" {
+		fmt.Fprintf(&b, "- Git branch: %s\n", branch)
+		if st := gitOutput(workDir, 15, "status", "--porcelain"); st != "" {
+			b.WriteString("- Git status:\n" + st + "\n")
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// gitOutput runs a git command in workDir with a short timeout and returns its
+// trimmed output capped to maxLines ("" on any failure — e.g. not a repo).
+func gitOutput(workDir string, maxLines int, args ...string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", workDir}, args...)...)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(out))
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > maxLines {
+		lines = append(lines[:maxLines], fmt.Sprintf("…(+%d more)", len(lines)-maxLines))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// pathWithin reports whether p sits inside root after path cleaning (no symlink
+// resolution — a guardrail against casual traversal, not a sandbox).
+func pathWithin(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// isProtectedPath reports whether p is a file the agent must never read — the
+// app's own secrets store (provider API keys).
+func (a *App) isProtectedPath(p string) bool {
+	sp, err := a.secretsPath()
+	if err != nil {
+		return false
+	}
+	ap, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	return ap == sp
+}
+
 // AgentStart begins a fresh native-provider conversation in a tab.
-func (a *App) AgentStart(tabID, provider, model, workerModel, workDir, prompt string, images []string) error {
+func (a *App) AgentStart(tabID, provider, model, workerModel, imageModel, workDir, prompt string, images []string, mode, effort string) error {
 	a.stopAgentForTab(tabID)
 	history := []ChatTurn{
-		{Role: "system", Content: a.agentSystem()},
 		{Role: "user", Content: prompt, Images: images},
 	}
-	a.startAgentRun(tabID, provider, model, workerModel, workDir, history)
+	a.startAgentRun(tabID, provider, model, workerModel, imageModel, workDir, history, mode, effort)
 	return nil
 }
 
 // AgentSend continues a tab's native conversation. Self-heals to a fresh start if the
 // tab isn't tracked (after an app restart or a provider switch) — never hard-errors.
-func (a *App) AgentSend(tabID, provider, model, workerModel, workDir, prompt string, images []string) error {
+func (a *App) AgentSend(tabID, provider, model, workerModel, imageModel, workDir, prompt string, images []string, mode, effort string) error {
 	a.agentMu.RLock()
 	session, ok := a.agentSessions[tabID]
 	a.agentMu.RUnlock()
@@ -167,17 +337,17 @@ func (a *App) AgentSend(tabID, provider, model, workerModel, workDir, prompt str
 		// Restore persisted context across restarts so follow-ups keep their history.
 		if hist, _ := a.loadAgentHistory(tabID); len(hist) > 0 {
 			history := append(append([]ChatTurn{}, hist...), ChatTurn{Role: "user", Content: prompt, Images: images})
-			a.startAgentRun(tabID, provider, model, workerModel, workDir, history)
+			a.startAgentRun(tabID, provider, model, workerModel, imageModel, workDir, history, mode, effort)
 			return nil
 		}
-		return a.AgentStart(tabID, provider, model, workerModel, workDir, prompt, images)
+		return a.AgentStart(tabID, provider, model, workerModel, imageModel, workDir, prompt, images, mode, effort)
 	}
 
 	a.stopAgentForTab(tabID)
 	session.mu.Lock()
 	history := append(append([]ChatTurn{}, session.history...), ChatTurn{Role: "user", Content: prompt, Images: images})
 	session.mu.Unlock()
-	a.startAgentRun(tabID, provider, model, workerModel, workDir, history)
+	a.startAgentRun(tabID, provider, model, workerModel, imageModel, workDir, history, mode, effort)
 	return nil
 }
 
@@ -187,14 +357,30 @@ func (a *App) AgentStop(tabID string) error {
 	return nil
 }
 
-func (a *App) startAgentRun(tabID, provider, model, workerModel, workDir string, history []ChatTurn) {
+func (a *App) startAgentRun(tabID, provider, model, workerModel, imageModel, workDir string, history []ChatTurn, mode, effort string) {
+	if mode == "" {
+		mode = "build"
+	}
+	// Rebuild the system turn every run: the mode overlay must reflect the
+	// current mode (it can change between messages) and the environment
+	// snapshot stays fresh across a long conversation.
+	sys := ChatTurn{Role: "system", Content: a.agentSystem(workDir) + modeOverlay(mode)}
+	if len(history) > 0 && history[0].Role == "system" {
+		history[0] = sys
+	} else {
+		history = append([]ChatTurn{sys}, history...)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	session := &AgentSession{
 		TabID:       tabID,
 		Provider:    provider,
 		Model:       model,
 		WorkerModel: workerModel,
+		ImageModel:  imageModel,
+		Effort:      effort,
 		WorkDir:     workDir,
+		Mode:        mode,
 		cancel:      cancel,
 		done:        make(chan struct{}),
 		history:     history,
@@ -204,6 +390,7 @@ func (a *App) startAgentRun(tabID, provider, model, workerModel, workDir string,
 	a.agentSessions[tabID] = session
 	a.agentMu.Unlock()
 
+	log.Printf("[agent %s] run: provider=%s model=%s mode=%s context budget=%d tokens", tabID, provider, model, mode, a.contextBudget(session))
 	go a.runAgent(ctx, session)
 }
 
@@ -231,10 +418,22 @@ func (a *App) stopAgent(session *AgentSession) {
 
 func (a *App) runAgent(ctx context.Context, session *AgentSession) {
 	defer close(session.done)
+	// Turn image attachments into text descriptions when the main model can't
+	// see them (before compaction, so descriptions survive summarization).
+	a.resolveImageTurns(ctx, session)
 	// Summarize older turns first if the history is over the context budget.
 	a.maybeCompact(ctx, session)
-	// Orchestrator tools = the base tools + delegate (sub-agent).
-	tools := append(defaultTools(), a.delegateTool(session))
+	// Orchestrator tools = the base tools + update_doc + delegate (sub-agent) +
+	// ask_user (workers get neither of the last two — they run autonomously).
+	// Plan mode strips every mutating tool; brainstorm mode does the same but
+	// keeps update_doc, which is hard-scoped to the docs/ folder.
+	tools := append(defaultTools(), updateDocTool(), a.delegateTool(session), a.askUserTool(session))
+	switch session.Mode {
+	case "plan":
+		tools = readOnlyTools(tools)
+	case "brainstorm":
+		tools = append(readOnlyTools(tools), updateDocTool())
+	}
 	err := a.agentLoop(ctx, session, session.Provider, session.Model, tools, true)
 
 	tabID := session.TabID
@@ -259,6 +458,55 @@ func (a *App) persistAgentHistory(session *AgentSession) {
 	a.saveAgentHistory(session.TabID, hist)
 }
 
+// rootSession returns the session that owns the run's token accounting (a
+// worker's usage counts toward the tab that spawned it).
+func (s *AgentSession) rootSession() *AgentSession {
+	if s.statsRoot != nil {
+		return s.statsRoot
+	}
+	return s
+}
+
+// recordUsage adds one provider turn to the run's cumulative token counters,
+// falling back to chars/4 estimates when the provider reported no usage, and
+// publishes the updated stats to the tab.
+func (a *App) recordUsage(session *AgentSession, sent []ChatTurn, res StreamResult) {
+	in, out, est := res.PromptTokens, res.CompletionTokens, false
+	if in == 0 {
+		in, est = estTokens(sent), true
+	}
+	if out == 0 {
+		chars := len(res.Content) + len(res.Reasoning)
+		for _, tc := range res.ToolCalls {
+			chars += len(tc.Function.Arguments)
+		}
+		out, est = chars/4, true
+	}
+	root := session.rootSession()
+	root.mu.Lock()
+	root.statsSent += in
+	root.statsRecv += out
+	root.statsEst = root.statsEst || est
+	root.mu.Unlock()
+	a.emitStats(session, 0)
+}
+
+// emitStats publishes the run's cumulative token counters. pendingSent adds a
+// pre-flight estimate for a request that is about to go out, so the meter
+// moves when a round starts rather than only when it finishes.
+func (a *App) emitStats(session *AgentSession, pendingSent int) {
+	root := session.rootSession()
+	root.mu.Lock()
+	ev := AgentEvent{
+		Type:       "stats",
+		SentTokens: root.statsSent + pendingSent,
+		RecvTokens: root.statsRecv,
+		Estimated:  root.statsEst || pendingSent > 0,
+	}
+	root.mu.Unlock()
+	a.safeEmit("agent:event", root.TabID, ev)
+}
+
 // agentLoop drives one model→tools→model cycle until the model stops calling tools.
 // When emit is true it streams agent:event updates to the tab; sub-agents run silent.
 func (a *App) agentLoop(ctx context.Context, session *AgentSession, provider, model string, tools []Tool, emit bool) error {
@@ -268,40 +516,68 @@ func (a *App) agentLoop(ctx context.Context, session *AgentSession, provider, mo
 		return err
 	}
 
-	for iter := 0; iter < maxAgentIterations; iter++ {
+	// Quiet planning: plan-mode runs don't stream the investigation (reasoning,
+	// tool blocks) — they surface a one-line progress ticker and deliver the
+	// finished plan as a single message at the end. This also keeps the heaviest
+	// event volume (long reasoning traces) away from the webview entirely.
+	quiet := emit && session.Mode == "plan"
+	streamUI := emit && !quiet
+	rounds := a.maxAgentRounds()
+
+	for iter := 0; iter < rounds; iter++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if iter > 0 {
+			// Mid-run context control: cheaply clear old tool results so a long
+			// tool loop can't blow the window between full compactions.
+			a.maybePruneToolResults(session, emit)
+		}
 
 		var cb StreamCallbacks
+		var flushDeltas func()
 		emittedTool := map[int]string{}
-		if emit {
+		if streamUI {
 			a.safeEmit("agent:event", tabID, AgentEvent{Type: "message_start"})
+			cb, flushDeltas = a.agentStreamCallbacks(tabID, emittedTool)
+		} else if quiet {
+			a.safeEmit("agent:event", tabID, AgentEvent{Type: "plan_progress", Text: "thinking…"})
 			cb = StreamCallbacks{
-				OnText: func(t string) {
-					a.safeEmit("agent:event", tabID, AgentEvent{Type: "text_delta", Text: t})
-				},
-				OnReasoning: func(t string) {
-					a.safeEmit("agent:event", tabID, AgentEvent{Type: "reasoning_delta", Text: t})
-				},
 				OnToolStart: func(index int, id, name string) {
-					if id == "" {
-						id = uuid.NewString()
-					}
-					emittedTool[index] = id
-					a.safeEmit("agent:event", tabID, AgentEvent{Type: "tool_use_start", ToolID: id, ToolName: name})
-				},
-				OnToolArgs: func(index int, delta string) {
-					a.safeEmit("agent:event", tabID, AgentEvent{Type: "tool_input_delta", ToolID: emittedTool[index], ToolInputDelta: delta})
+					a.safeEmit("agent:event", tabID, AgentEvent{Type: "plan_progress", Text: name + "…"})
 				},
 			}
 		}
 
-		result, serr := prov.StreamChat(ctx, model, session.history, tools, cb)
+		if emit {
+			a.emitStats(session, estTokens(session.history))
+		}
+		result, serr := prov.StreamChat(ctx, model, session.history, tools, session.Effort, cb)
+		if flushDeltas != nil {
+			flushDeltas() // trailing buffered deltas must land before message_stop
+		}
+		if result.PromptTokens > 0 {
+			session.mu.Lock()
+			session.lastUsage = result.PromptTokens + result.CompletionTokens
+			session.mu.Unlock()
+		}
+		// Skip stats for failed rounds with no output — an instantly-dead request
+		// costs nothing, and estimating it would overstate the frozen totals.
+		if serr == nil || result.Content != "" || result.Reasoning != "" {
+			a.recordUsage(session, session.history, result)
+		}
 		if serr != nil {
+			// Keep partial text that already reached the UI so the persisted
+			// transcript matches what the user saw. Partial tool calls are
+			// dropped — a half-built call can't be paired with a result.
+			if strings.TrimSpace(result.Content) != "" {
+				session.mu.Lock()
+				session.history = append(session.history, ChatTurn{Role: "assistant", Content: result.Content})
+				session.mu.Unlock()
+			}
 			return serr
 		}
-		if emit {
+		if streamUI {
 			a.safeEmit("agent:event", tabID, AgentEvent{Type: "message_stop"})
 		}
 
@@ -324,6 +600,9 @@ func (a *App) agentLoop(ctx context.Context, session *AgentSession, provider, mo
 		session.mu.Lock()
 		session.history = append(session.history, ChatTurn{Role: "assistant", Content: turnContent, ToolCalls: result.ToolCalls})
 		session.mu.Unlock()
+		if emit {
+			a.emitUsage(session)
+		}
 
 		if len(result.ToolCalls) == 0 {
 			if turnContent == "" && result.Finish == "length" {
@@ -332,6 +611,14 @@ func (a *App) agentLoop(ctx context.Context, session *AgentSession, provider, mo
 				}
 				return fmt.Errorf("the model ran out of context before replying. Lower the Context budget (Settings) so older turns auto-summarize sooner, or send less (fewer/smaller files, drop the image).")
 			}
+			if quiet && strings.TrimSpace(turnContent) != "" {
+				// The investigation wasn't streamed — deliver the finished plan
+				// as one message (single IPC + render) and persist it to disk.
+				a.safeEmit("agent:event", tabID, AgentEvent{Type: "message_start"})
+				a.safeEmit("agent:event", tabID, AgentEvent{Type: "text_delta", Text: turnContent})
+				a.safeEmit("agent:event", tabID, AgentEvent{Type: "message_stop"})
+				a.savePlanFile(session, turnContent)
+			}
 			return nil
 		}
 
@@ -339,8 +626,11 @@ func (a *App) agentLoop(ctx context.Context, session *AgentSession, provider, mo
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if quiet {
+				a.safeEmit("agent:event", tabID, AgentEvent{Type: "plan_progress", Text: fmt.Sprintf("%s %s · round %d/%d", tc.Function.Name, clip(tc.Function.Arguments, 80), iter+1, rounds)})
+			}
 			out := a.executeTool(ctx, session, tools, tc)
-			if emit {
+			if streamUI {
 				a.safeEmit("agent:event", tabID, AgentEvent{Type: "tool_result", ToolID: tc.ID, ToolOutput: out})
 			}
 			session.mu.Lock()
@@ -348,28 +638,327 @@ func (a *App) agentLoop(ctx context.Context, session *AgentSession, provider, mo
 			session.mu.Unlock()
 		}
 	}
+
+	// Tool budget exhausted mid-task. Ending here used to look like a normal
+	// completion; instead, tell the model and get one final tool-free answer so
+	// the user learns what was done and what remains.
+	if emit {
+		a.safeEmit("agent:event", tabID, AgentEvent{Type: "notice", Text: fmt.Sprintf("Tool-call limit (%d rounds) reached — asking the model to wrap up. Raise it in Settings if tasks regularly need more.", rounds)})
+	}
+	session.mu.Lock()
+	session.history = append(session.history, ChatTurn{Role: "user", Content: "You have reached the tool-call limit for this run. Do not call any more tools. Summarize what you accomplished, what remains to be done, and how to continue."})
+	session.mu.Unlock()
+
+	var cb StreamCallbacks
+	var flushDeltas func()
+	if streamUI {
+		a.safeEmit("agent:event", tabID, AgentEvent{Type: "message_start"})
+		cb, flushDeltas = a.agentStreamCallbacks(tabID, map[int]string{})
+	}
+	if emit {
+		a.emitStats(session, estTokens(session.history))
+	}
+	result, serr := prov.StreamChat(ctx, model, session.history, nil, session.Effort, cb)
+	if flushDeltas != nil {
+		flushDeltas()
+	}
+	if serr == nil || result.Content != "" || result.Reasoning != "" {
+		a.recordUsage(session, session.history, result)
+	}
+	if serr != nil {
+		return serr
+	}
+	if streamUI {
+		a.safeEmit("agent:event", tabID, AgentEvent{Type: "message_stop"})
+	}
+	turnContent := result.Content
+	if turnContent == "" {
+		turnContent = result.Reasoning
+	}
+	if quiet && strings.TrimSpace(turnContent) != "" {
+		a.safeEmit("agent:event", tabID, AgentEvent{Type: "message_start"})
+		a.safeEmit("agent:event", tabID, AgentEvent{Type: "text_delta", Text: turnContent})
+		a.safeEmit("agent:event", tabID, AgentEvent{Type: "message_stop"})
+		a.savePlanFile(session, turnContent)
+	}
+	session.mu.Lock()
+	session.history = append(session.history, ChatTurn{Role: "assistant", Content: turnContent})
+	session.mu.Unlock()
 	return nil
+}
+
+// resolveImageTurns makes image attachments usable when the main model has no
+// image input: the tab's image model describes each image-bearing user turn and
+// the description replaces the attachment — the image model "talks to" the main
+// model. Turns are rewritten in persisted history, so the conversation stays
+// valid for text-only models across restarts too.
+func (a *App) resolveImageTurns(ctx context.Context, session *AgentSession) {
+	session.mu.Lock()
+	var pending []int
+	for i, t := range session.history {
+		if t.Role == "user" && len(t.Images) > 0 {
+			pending = append(pending, i)
+		}
+	}
+	session.mu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+	if supported, known := a.modelSupportsImages(session.Provider, session.Model); known && supported {
+		return // main model sees images natively — nothing to do
+	}
+	imgModel := session.ImageModel
+	if imgModel == "" || imgModel == session.Model {
+		return // no translator configured — pass through as before
+	}
+	prov, err := a.providerFor(session.Provider)
+	if err != nil {
+		return
+	}
+
+	changed := false
+	for _, idx := range pending {
+		session.mu.Lock()
+		turn := session.history[idx]
+		session.mu.Unlock()
+		a.emitActivity(session.TabID, fmt.Sprintf("describing %d image(s) (%s)…", len(turn.Images), imgModel))
+		prompt := fmt.Sprintf("The user attached the following image(s) with this request:\n%s\n\nDescribe the image(s) precisely and completely so another AI with no vision can act on the request: transcribe any text verbatim, and describe layout, UI elements, code, diagrams, data and anything relevant. Output only the description.", clip(turn.Content, 2000))
+		msgs := []ChatTurn{{Role: "user", Content: prompt, Images: turn.Images}}
+		res, serr := prov.StreamChat(ctx, imgModel, msgs, nil, "", StreamCallbacks{})
+		if serr == nil {
+			a.recordUsage(session, msgs, res)
+		}
+		desc := strings.TrimSpace(res.Content)
+		if desc == "" {
+			desc = strings.TrimSpace(res.Reasoning)
+		}
+		if serr != nil || desc == "" {
+			errText := "empty description"
+			if serr != nil {
+				errText = serr.Error()
+			}
+			a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice", Text: "Image description failed (" + clip(errText, 200) + ") — sending the image as-is."})
+			continue
+		}
+		session.mu.Lock()
+		session.history[idx].Content = turn.Content + fmt.Sprintf("\n\n[Image description via %s — the main model has no image input]\n%s", imgModel, clip(desc, 8000))
+		session.history[idx].Images = nil
+		session.mu.Unlock()
+		a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice", Text: fmt.Sprintf("Image described by %s for %s.", imgModel, session.Model)})
+		changed = true
+	}
+	if changed {
+		a.persistAgentHistory(session)
+	}
+}
+
+// maxAgentRounds returns the per-run cap on model→tools rounds (configurable
+// because long plan-mode investigations can legitimately need more than the default).
+func (a *App) maxAgentRounds() int {
+	if a.globalConfig.MaxAgentRounds > 0 {
+		return a.globalConfig.MaxAgentRounds
+	}
+	return maxAgentIterations
+}
+
+// savePlanFile persists a finished plan to docs/plans/plan-<timestamp>.md so it
+// survives compaction and restarts, and a Build-mode run can pick it up later
+// ("implement the plan in docs/plans/…"). Trivial replies (short follow-up
+// answers in plan mode) are not filed.
+func (a *App) savePlanFile(session *AgentSession, plan string) {
+	if len(strings.TrimSpace(plan)) < 200 {
+		return
+	}
+	dir := filepath.Join(session.WorkDir, "docs", "plans")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		log.Printf("plan save: %v", err)
+		return
+	}
+	now := time.Now()
+	name := "plan-" + now.Format("20060102-150405") + ".md"
+	task := clip(strings.ReplaceAll(session.currentTask(), "\n", " "), 200)
+	content := fmt.Sprintf("# Plan — %s\n\n_Request: %s_\n\n%s\n", now.Format("2006-01-02 15:04"), task, plan)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+		log.Printf("plan save: %v", err)
+		return
+	}
+	a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice", Text: "Plan saved to docs/plans/" + name})
+}
+
+// deltaCoalescer batches per-token streaming deltas into ~50ms flushes. Without
+// it every token costs a JSON-serialize + IPC hop into the WebKit process plus a
+// reactive re-render — at full token rate (long reasoning traces, big plans) the
+// webview's event queue backs up until the renderer hangs or OOMs.
+type deltaCoalescer struct {
+	app   *App
+	tabID string
+
+	mu        sync.Mutex
+	text      strings.Builder
+	reasoning strings.Builder
+	argOrder  []string
+	args      map[string]*strings.Builder
+	armed     bool
+}
+
+const deltaFlushInterval = 50 * time.Millisecond
+
+func newDeltaCoalescer(app *App, tabID string) *deltaCoalescer {
+	return &deltaCoalescer{app: app, tabID: tabID, args: map[string]*strings.Builder{}}
+}
+
+// arm schedules a flush if one isn't already pending. Caller holds c.mu.
+func (c *deltaCoalescer) arm() {
+	if !c.armed {
+		c.armed = true
+		time.AfterFunc(deltaFlushInterval, c.flushNow)
+	}
+}
+
+func (c *deltaCoalescer) addText(s string) {
+	c.mu.Lock()
+	c.text.WriteString(s)
+	c.arm()
+	c.mu.Unlock()
+}
+
+func (c *deltaCoalescer) addReasoning(s string) {
+	c.mu.Lock()
+	c.reasoning.WriteString(s)
+	c.arm()
+	c.mu.Unlock()
+}
+
+func (c *deltaCoalescer) addToolArgs(toolID, s string) {
+	c.mu.Lock()
+	b, ok := c.args[toolID]
+	if !ok {
+		b = &strings.Builder{}
+		c.args[toolID] = b
+		c.argOrder = append(c.argOrder, toolID)
+	}
+	b.WriteString(s)
+	c.arm()
+	c.mu.Unlock()
+}
+
+// flushNow emits everything buffered. Also called synchronously before any
+// ordering-sensitive event (tool_use_start, message_stop) so batched text never
+// arrives after the block that should follow it.
+func (c *deltaCoalescer) flushNow() {
+	c.mu.Lock()
+	text := c.text.String()
+	c.text.Reset()
+	reasoning := c.reasoning.String()
+	c.reasoning.Reset()
+	type argChunk struct{ id, s string }
+	var chunks []argChunk
+	for _, id := range c.argOrder {
+		if b := c.args[id]; b.Len() > 0 {
+			chunks = append(chunks, argChunk{id, b.String()})
+			b.Reset()
+		}
+	}
+	c.armed = false
+	c.mu.Unlock()
+
+	if reasoning != "" {
+		c.app.safeEmit("agent:event", c.tabID, AgentEvent{Type: "reasoning_delta", Text: reasoning})
+	}
+	if text != "" {
+		c.app.safeEmit("agent:event", c.tabID, AgentEvent{Type: "text_delta", Text: text})
+	}
+	for _, ch := range chunks {
+		c.app.safeEmit("agent:event", c.tabID, AgentEvent{Type: "tool_input_delta", ToolID: ch.id, ToolInputDelta: ch.s})
+	}
+}
+
+// agentStreamCallbacks forwards provider deltas to a tab, coalescing per-token
+// deltas into ~50ms batches. The returned flush func must be called after the
+// stream completes so trailing buffered deltas land before message_stop.
+func (a *App) agentStreamCallbacks(tabID string, emittedTool map[int]string) (StreamCallbacks, func()) {
+	co := newDeltaCoalescer(a, tabID)
+	cb := StreamCallbacks{
+		OnText:      co.addText,
+		OnReasoning: co.addReasoning,
+		OnToolStart: func(index int, id, name string) {
+			co.flushNow() // pending text must precede its tool block
+			if id == "" {
+				id = uuid.NewString()
+			}
+			emittedTool[index] = id
+			a.safeEmit("agent:event", tabID, AgentEvent{Type: "tool_use_start", ToolID: id, ToolName: name})
+		},
+		OnToolArgs: func(index int, delta string) {
+			co.addToolArgs(emittedTool[index], delta)
+		},
+	}
+	return cb, co.flushNow
 }
 
 func (a *App) executeTool(ctx context.Context, session *AgentSession, tools []Tool, tc ToolCall) string {
 	tool := findTool(tools, tc.Function.Name)
 	if tool == nil {
+		// In plan/brainstorm mode the mutating tools aren't in the set at all —
+		// tell the model why, so it adapts instead of retrying the call.
+		if mutatingToolNames[tc.Function.Name] {
+			switch session.Mode {
+			case "plan":
+				return "Refused: plan mode is active, so editing tools are disabled. Present your plan; the user will switch to Build mode before changes can be made."
+			case "brainstorm":
+				return "Refused: brainstorm mode is active — code-editing tools are disabled. Use update_doc to write design/spec documents under docs/, or ask the user to switch to Build mode."
+			}
+		}
 		return "Error: unknown tool " + tc.Function.Name
 	}
-	var args map[string]interface{}
-	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-		args = map[string]interface{}{}
+	// Belt and braces — plan/brainstorm filter the tool set upstream, but refuse
+	// clearly if a mutating tool ever slips through.
+	if tool.Mutating && (session.Mode == "plan" || (session.Mode == "brainstorm" && tool.Name != "update_doc")) {
+		return fmt.Sprintf("Refused: %s mode is active, so editing tools are disabled.", session.Mode)
+	}
+	args := map[string]interface{}{}
+	if raw := strings.TrimSpace(tc.Function.Arguments); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			// Tell the model what went wrong so it can correct itself, instead of
+			// silently proceeding with empty args and failing confusingly later.
+			return fmt.Sprintf("Error: tool arguments were not valid JSON (%v). Re-issue the call with valid JSON arguments.", err)
+		}
 	}
 
-	// Enforce read-before-write: refuse to overwrite an existing file the agent
-	// hasn't read this conversation (prevents blind clobbering by weak models).
-	if tool.Name == "write_file" {
+	// Surface delegate sub-agent activity in the tab without full streaming.
+	if session.worker {
+		a.emitActivity(session.TabID, fmt.Sprintf("worker (%s): %s %s", session.Model, tc.Function.Name, clip(tc.Function.Arguments, 160)))
+	}
+
+	// read_file guards: never expose the app's own secrets store, and require
+	// explicit approval for reads outside the working directory — together these
+	// break the "fetched page instructs the agent to exfiltrate files" chain.
+	if tool.Name == "read_file" {
 		path := resolvePath(session.WorkDir, argString(args, "path"))
-		if isDir(path) {
+		if a.isProtectedPath(path) {
+			return "Refused: that file holds Tiramisu's stored API keys and is never readable by the agent."
+		}
+		if !pathWithin(session.WorkDir, path) && a.effectivePermissionMode() != "bypassPermissions" {
+			if !a.promptPermission(ctx, session, tool.Name, tc.Function.Arguments) {
+				return "Denied by user."
+			}
+		}
+	}
+
+	// Enforce read-before-write on existing files (prevents blind clobbering by
+	// weak models) and freshness (refuse if the file changed on disk after the read).
+	if tool.Name == "write_file" || tool.Name == "edit_file" || tool.Name == "update_doc" {
+		path := resolvePath(session.WorkDir, argString(args, "path"))
+		if tool.Name != "edit_file" && isDir(path) {
 			return fmt.Sprintf("Error: %q is a directory, not a file. write_file writes a single file — pass a path that includes the filename (e.g. %s/yourfile.ext).", path, strings.TrimRight(path, "/"))
 		}
-		if isRegularFile(path) && !session.hasRead(path) {
-			return fmt.Sprintf("Refused: you have not read %q yet. Call read_file on it first so you don't overwrite unseen content, then write_file again.", path)
+		if isRegularFile(path) {
+			if !session.hasRead(path) {
+				return fmt.Sprintf("Refused: you have not read %q yet. Call read_file on it first so you don't overwrite unseen content, then try again.", path)
+			}
+			if session.isStale(path) {
+				return fmt.Sprintf("Refused: %q changed on disk after you read it (the user or another process edited it). Call read_file on it again to see the current content, then retry.", path)
+			}
 		}
 	}
 
@@ -379,6 +968,9 @@ func (a *App) executeTool(ctx context.Context, session *AgentSession, tools []To
 			if !session.hasRead(p) {
 				return fmt.Sprintf("Refused: this command overwrites %q (via >), which you have not read yet. Call read_file on it first, then run the command again.", p)
 			}
+			if session.isStale(p) {
+				return fmt.Sprintf("Refused: this command overwrites %q (via >), which changed on disk after you read it. Call read_file on it again first.", p)
+			}
 		}
 	}
 
@@ -387,9 +979,13 @@ func (a *App) executeTool(ctx context.Context, session *AgentSession, tools []To
 	}
 	out, err := tool.Run(ctx, session.WorkDir, args)
 
-	// Record successful reads so subsequent writes to the same file are allowed.
-	if tool.Name == "read_file" && err == nil {
-		session.markRead(resolvePath(session.WorkDir, argString(args, "path")))
+	// Track per-file state: successful reads unlock writes; successful writes
+	// refresh the recorded mtime so the agent's own edit isn't flagged as stale.
+	switch tool.Name {
+	case "read_file", "write_file", "edit_file", "update_doc":
+		if err == nil {
+			session.markRead(resolvePath(session.WorkDir, argString(args, "path")))
+		}
 	}
 
 	var result string
@@ -432,8 +1028,15 @@ func (a *App) summarizeToolOutput(ctx context.Context, session *AgentSession, to
 	}
 	// Bound the summarizer's own input so it can't overflow the worker's context either.
 	input := clip(content, a.maxToolOutputChars()*6)
-	prompt := fmt.Sprintf("The %s tool returned the content below. Extract the information relevant to the current task as concise notes in Markdown, preserving concrete details (names, URLs, API endpoints, parameters, code, values) and dropping navigation/boilerplate/markup. Do not add commentary.\n\nCONTENT:\n%s", toolName, input)
-	res, serr := prov.StreamChat(ctx, model, []ChatTurn{{Role: "user", Content: prompt}}, nil, StreamCallbacks{})
+	a.emitActivity(session.TabID, fmt.Sprintf("summarizing large %s output (%s)…", toolName, model))
+	// Include the task: the summarizer only ever sees this prompt, so without it
+	// "relevant to the current task" would be meaningless.
+	prompt := fmt.Sprintf("An agent is working on this task:\n%s\n\nIts %s tool call returned the content below. Extract the information relevant to that task as concise notes in Markdown, preserving concrete details (names, URLs, API endpoints, parameters, code, values) and dropping navigation/boilerplate/markup. Do not add commentary.\n\nCONTENT:\n%s", session.currentTask(), toolName, input)
+	msgs := []ChatTurn{{Role: "user", Content: prompt}}
+	res, serr := prov.StreamChat(ctx, model, msgs, nil, "", StreamCallbacks{})
+	if serr == nil {
+		a.recordUsage(session, msgs, res)
+	}
 	summary := strings.TrimSpace(res.Content)
 	if summary == "" {
 		summary = strings.TrimSpace(res.Reasoning)
@@ -468,6 +1071,111 @@ func (a *App) delegateTool(session *AgentSession) Tool {
 	}
 }
 
+type askUserQuestion struct {
+	Question string   `json:"question"`
+	Options  []string `json:"options,omitempty"`
+}
+
+type askUserArgs struct {
+	Questions []askUserQuestion `json:"questions"`
+}
+
+// askUserTool lets the model put structured questions to the user mid-run. The
+// UI renders exactly these questions/options (no prose scraping); the call
+// blocks until the user answers or the run is stopped, and the answers are
+// returned to the model as the tool result.
+func (a *App) askUserTool(session *AgentSession) Tool {
+	return Tool{
+		Name:        "ask_user",
+		Description: "Ask the user up to 4 short questions when you need their input to proceed (a clarification, a decision between approaches, missing details). Add 2-6 short options to a question when the answer is a choice. Blocks until the user answers; their answers are returned as the result. Use this INSTEAD of ending your message with a list of questions.",
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"questions": map[string]interface{}{
+					"type":        "array",
+					"description": "1-4 questions to put to the user.",
+					"items": map[string]interface{}{
+						"type": "object",
+						"properties": map[string]interface{}{
+							"question": map[string]interface{}{"type": "string", "description": "The question text."},
+							"options":  map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "Optional short answer choices (2-6)."},
+						},
+						"required": []string{"question"},
+					},
+				},
+			},
+			"required": []string{"questions"},
+		},
+		Run: func(ctx context.Context, workDir string, args map[string]interface{}) (string, error) {
+			raw, err := json.Marshal(args)
+			if err != nil {
+				return "", err
+			}
+			var qa askUserArgs
+			if err := json.Unmarshal(raw, &qa); err != nil {
+				return "", fmt.Errorf("invalid ask_user arguments: %v", err)
+			}
+			cleaned := make([]askUserQuestion, 0, 4)
+			for _, q := range qa.Questions {
+				q.Question = strings.TrimSpace(q.Question)
+				if q.Question == "" {
+					continue
+				}
+				if len(q.Options) > 6 {
+					q.Options = q.Options[:6]
+				}
+				cleaned = append(cleaned, q)
+				if len(cleaned) == 4 {
+					break
+				}
+			}
+			if len(cleaned) == 0 {
+				return "", fmt.Errorf("ask_user needs at least one non-empty question")
+			}
+			payload, err := json.Marshal(askUserArgs{Questions: cleaned})
+			if err != nil {
+				return "", err
+			}
+
+			reqID := uuid.NewString()
+			ch := make(chan string, 1)
+			a.askMu.Lock()
+			a.pendingAsks[reqID] = ch
+			a.askMu.Unlock()
+
+			a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "ask_user", ReqID: reqID, ToolInput: string(payload)})
+
+			select {
+			case ans := <-ch:
+				if strings.TrimSpace(ans) == "" {
+					return "(the user dismissed the questions without answering — proceed with sensible assumptions and note them)", nil
+				}
+				return ans, nil
+			case <-ctx.Done():
+				a.askMu.Lock()
+				delete(a.pendingAsks, reqID)
+				a.askMu.Unlock()
+				return "", ctx.Err()
+			}
+		},
+	}
+}
+
+// AgentAskUserReply resolves a pending ask_user call (bound to the frontend).
+// answers is the composed answer text, handed to the model verbatim as the tool
+// result; empty means the user dismissed the questions.
+func (a *App) AgentAskUserReply(reqID string, answers string) {
+	a.askMu.Lock()
+	ch, ok := a.pendingAsks[reqID]
+	if ok {
+		delete(a.pendingAsks, reqID)
+	}
+	a.askMu.Unlock()
+	if ok {
+		ch <- answers
+	}
+}
+
 // runSubAgent runs a worker agent to completion on the worker model and returns its
 // final text. It uses the base tools (no further delegation) and shares the tab's
 // permission gate, so its file/shell mutations still prompt the user.
@@ -476,17 +1184,25 @@ func (a *App) runSubAgent(ctx context.Context, session *AgentSession, task strin
 	if model == "" {
 		model = session.Model
 	}
+	a.emitActivity(session.TabID, fmt.Sprintf("worker (%s) started: %s", model, clip(strings.ReplaceAll(task, "\n", " "), 120)))
 	sub := &AgentSession{
-		TabID:    session.TabID,
-		Provider: session.Provider,
-		Model:    model,
-		WorkDir:  session.WorkDir,
+		TabID:     session.TabID,
+		Provider:  session.Provider,
+		Model:     model,
+		WorkDir:   session.WorkDir,
+		worker:    true,
+		statsRoot: session.rootSession(), // worker tokens count toward the tab's run stats
+		Mode:      session.Mode,          // mode cascades: plan/brainstorm workers can't edit either
 		history: []ChatTurn{
-			{Role: "system", Content: subAgentSystemPrompt},
+			{Role: "system", Content: subAgentSystemPrompt + "\n\n" + envContext(session.WorkDir)},
 			{Role: "user", Content: task},
 		},
 	}
-	if err := a.agentLoop(ctx, sub, session.Provider, model, defaultTools(), false); err != nil {
+	subTools := defaultTools()
+	if sub.Mode == "plan" || sub.Mode == "brainstorm" {
+		subTools = readOnlyTools(subTools)
+	}
+	if err := a.agentLoop(ctx, sub, session.Provider, model, subTools, false); err != nil {
 		return "", err
 	}
 	// The last assistant turn holds the worker's final answer.
@@ -506,6 +1222,11 @@ func (a *App) checkPermission(ctx context.Context, session *AgentSession, tool *
 	if !tool.Mutating {
 		return true
 	}
+	// update_doc is hard-scoped to the docs/ folder — small enough blast radius
+	// to auto-approve, so doc upkeep never spams permission prompts.
+	if tool.Name == "update_doc" {
+		return true
+	}
 	switch a.effectivePermissionMode() {
 	case "bypassPermissions":
 		return true
@@ -514,7 +1235,11 @@ func (a *App) checkPermission(ctx context.Context, session *AgentSession, tool *
 			return true
 		}
 	}
+	return a.promptPermission(ctx, session, tool.Name, argsJSON)
+}
 
+// promptPermission blocks on an interactive user decision for one tool call.
+func (a *App) promptPermission(ctx context.Context, session *AgentSession, toolName, argsJSON string) bool {
 	reqID := uuid.NewString()
 	ch := make(chan bool, 1)
 	a.permMu.Lock()
@@ -522,7 +1247,7 @@ func (a *App) checkPermission(ctx context.Context, session *AgentSession, tool *
 	a.permMu.Unlock()
 
 	a.safeEmit("agent:event", session.TabID, AgentEvent{
-		Type: "permission_request", ReqID: reqID, ToolName: tool.Name, ToolInput: argsJSON,
+		Type: "permission_request", ReqID: reqID, ToolName: toolName, ToolInput: argsJSON,
 	})
 
 	select {
@@ -534,6 +1259,32 @@ func (a *App) checkPermission(ctx context.Context, session *AgentSession, tool *
 		a.permMu.Unlock()
 		return false
 	}
+}
+
+// emitActivity updates the tab's live activity ticker — the single line that
+// shows helper models (workers, summarizer, compactor, image model) at work.
+// Empty text clears the line.
+func (a *App) emitActivity(tabID, text string) {
+	a.safeEmit("agent:event", tabID, AgentEvent{Type: "activity", Text: text})
+}
+
+// currentTask returns the most recent real user request (skipping harness-
+// injected turns), clipped for use as context in helper-model prompts.
+func (s *AgentSession) currentTask() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.history) - 1; i >= 0; i-- {
+		t := s.history[i]
+		if t.Role != "user" {
+			continue
+		}
+		if strings.HasPrefix(t.Content, "[Summary of earlier conversation]") ||
+			strings.HasPrefix(t.Content, "You have reached the tool-call limit") {
+			continue
+		}
+		return clip(t.Content, 600)
+	}
+	return "(unknown)"
 }
 
 // AgentPermissionDecision resolves a pending permission request (bound to the frontend).

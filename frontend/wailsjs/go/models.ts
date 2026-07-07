@@ -80,6 +80,7 @@ export namespace main {
 	    customInstructions: string;
 	    contextBudgetTokens: number;
 	    maxToolOutputChars: number;
+	    maxAgentRounds: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new GlobalConfig(source);
@@ -98,6 +99,7 @@ export namespace main {
 	        this.customInstructions = source["customInstructions"];
 	        this.contextBudgetTokens = source["contextBudgetTokens"];
 	        this.maxToolOutputChars = source["maxToolOutputChars"];
+	        this.maxAgentRounds = source["maxAgentRounds"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -174,6 +176,9 @@ export namespace main {
 	export class ModelInfo {
 	    id: string;
 	    name: string;
+	    contextLength?: number;
+	    supportsImages?: boolean;
+	    supportsReasoning?: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new ModelInfo(source);
@@ -183,6 +188,9 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
 	        this.name = source["name"];
+	        this.contextLength = source["contextLength"];
+	        this.supportsImages = source["supportsImages"];
+	        this.supportsReasoning = source["supportsReasoning"];
 	    }
 	}
 	

@@ -1,6 +1,24 @@
+<script lang="ts">
+// Module-level: one global listener for the backend's "file changed on disk"
+// events, fanned out to every mounted IDE panel. Each panel reloads the file
+// only if it has it open, so a single listener safely serves multiple IDE tabs.
+import { EventsOn } from '../../../wailsjs/runtime/runtime'
+
+const fileChangeHandlers = new Set<(path: string) => void>()
+let fileListenerRegistered = false
+
+function ensureFileChangeListener() {
+  if (fileListenerRegistered) return
+  fileListenerRegistered = true
+  EventsOn('editor:file-changed', (path: string) => {
+    fileChangeHandlers.forEach((h) => h(path))
+  })
+}
+</script>
+
 <script lang="ts" setup>
-import { ref, computed, watch, onMounted, nextTick } from 'vue'
-import { ReadFile, WriteFile, ListDirectory } from '../../../wailsjs/go/main/App'
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { ReadFile, WriteFile, ListDirectory, WatchEditorFiles } from '../../../wailsjs/go/main/App'
 import { useTabs } from '../../composables/useTabs'
 import { useConfig } from '../../composables/useConfig'
 import type { TabState } from '../../types/session'
@@ -138,6 +156,35 @@ async function saveFile() {
   }
 }
 
+// Re-read one open file from disk and adopt an on-disk change made outside the
+// editor (e.g. by a Claude session or another tool). A buffer with unsaved edits
+// is left untouched so we never clobber the user's work.
+async function reloadFile(path: string) {
+  if (!openFiles.value.some((f) => f.path === path)) return // not open here
+  let disk: string
+  try {
+    disk = await ReadFile(path)
+  } catch {
+    return // file may have been deleted/moved; keep the current buffer
+  }
+  const known = originalContents.value[path]
+  if (disk === known) return // unchanged on disk
+  if (fileContents.value[path] !== known) return // dirty: don't overwrite edits
+
+  originalContents.value[path] = disk
+  fileContents.value[path] = disk
+  if (path === activePath.value) {
+    editorRef.value?.setModelValue(path, disk) // update the visible model in place
+  } else {
+    editorRef.value?.disposeModel(path) // recreate fresh from disk on next switch
+  }
+}
+
+// Re-sync every open file (used when the tab regains focus).
+async function reloadOpenFiles() {
+  await Promise.all(openFiles.value.map((f) => reloadFile(f.path)))
+}
+
 function closeFile(path: string) {
   const idx = openFiles.value.findIndex((f) => f.path === path)
   if (idx === -1) return
@@ -162,9 +209,14 @@ watch(() => props.tab.workDir, (dir) => {
   if (dir) loadRoot()
 })
 
-// Re-measure Monaco when this tab becomes active (it's kept mounted under v-show).
+// When this tab becomes active (it's kept mounted under v-show), re-measure Monaco
+// and pick up any on-disk changes made while another tab was focused — refresh the
+// file tree so new files appear and reload open buffers from disk.
 watch(() => activeTabId.value, (id) => {
-  if (id === props.tab.id) nextTick(() => editorRef.value?.layout())
+  if (id !== props.tab.id) return
+  loadRoot()
+  reloadOpenFiles()
+  nextTick(() => editorRef.value?.layout())
 })
 
 // Re-measure Monaco when the markdown view toggles change its width/visibility.
@@ -177,6 +229,14 @@ watch([mdView, activePath], () => {
 watch(
   () => openFiles.value.map((f) => f.path).join('\n') + '\n' + activePath.value,
   () => setTabOpenFiles(props.tab.id, openFiles.value.map((f) => f.path), activePath.value)
+)
+
+// Tell the backend which files to watch on disk so it can push "editor:file-changed"
+// events when they're modified outside the editor. Keyed on the path list only, so
+// switching the active file doesn't churn the watch set.
+watch(
+  () => openFiles.value.map((f) => f.path).join('\n'),
+  () => WatchEditorFiles(props.tab.id, openFiles.value.map((f) => f.path))
 )
 
 // Reopen the files that were open in this tab last session, from disk.
@@ -192,13 +252,24 @@ async function restoreOpenFiles() {
   }
 }
 
+// Live-reload a file the backend reports changed on disk (fanned out from the
+// module-level listener). reloadFile ignores paths this tab doesn't have open.
+const onFileChanged = (path: string) => reloadFile(path)
+
 onMounted(async () => {
+  ensureFileChangeListener()
+  fileChangeHandlers.add(onFileChanged)
   if (props.tab.workDir) {
     loadRoot()
     await restoreOpenFiles()
   } else {
     showWorkDirPicker.value = true
   }
+})
+
+onUnmounted(() => {
+  fileChangeHandlers.delete(onFileChanged)
+  WatchEditorFiles(props.tab.id, []) // stop watching this tab's files on the backend
 })
 </script>
 

@@ -69,6 +69,9 @@ type GlobalConfig struct {
 	// Max characters of a single tool result kept in context (0 = default). Large
 	// outputs (e.g. curl of a web page) are truncated so they can't blow the context.
 	MaxToolOutputChars int `json:"maxToolOutputChars"`
+	// Max model→tools rounds per native agent run before the harness asks the
+	// model to wrap up (0 = default).
+	MaxAgentRounds int `json:"maxAgentRounds"`
 }
 
 // WindowSession holds per-window state.
@@ -108,6 +111,8 @@ type App struct {
 	agentMu          sync.RWMutex
 	pendingPerms     map[string]chan bool
 	permMu           sync.Mutex
+	pendingAsks      map[string]chan string
+	askMu            sync.Mutex
 	terminals        map[string]*PTYSession
 	termMu           sync.RWMutex
 	globalConfig     GlobalConfig
@@ -115,14 +120,26 @@ type App struct {
 	windowSession    *WindowSession
 	closing          bool
 	closingMu        sync.RWMutex
+	watcher          *fileWatcher
+	watcherMu        sync.Mutex
+	// Cache of per-model metadata (key "provider/model"), fetched lazily from
+	// each provider's model list at most once per app run.
+	modelCtxLens    map[string]int
+	modelImgIn      map[string]bool
+	modelCtxFetched map[string]bool
+	modelCtxMu      sync.Mutex
 }
 
 func NewApp() *App {
 	return &App{
-		sessions:      make(map[string]*ClaudeSession),
-		agentSessions: make(map[string]*AgentSession),
-		pendingPerms:  make(map[string]chan bool),
-		terminals:     make(map[string]*PTYSession),
+		sessions:        make(map[string]*ClaudeSession),
+		agentSessions:   make(map[string]*AgentSession),
+		pendingPerms:    make(map[string]chan bool),
+		pendingAsks:     make(map[string]chan string),
+		terminals:       make(map[string]*PTYSession),
+		modelCtxLens:    make(map[string]int),
+		modelImgIn:      make(map[string]bool),
+		modelCtxFetched: make(map[string]bool),
 	}
 }
 
@@ -181,6 +198,30 @@ func (a *App) cleanupOrphanScrollback() {
 	}
 }
 
+// WatchEditorFiles registers the set of files an editor tab currently has open
+// so the backend can notify the frontend ("editor:file-changed") when any of
+// them changes on disk — e.g. edited by a Claude session or an external tool.
+// The frontend calls this whenever a tab's open-file set changes; passing an
+// empty slice (or on tab close) stops watching that tab's files.
+func (a *App) WatchEditorFiles(tabID string, paths []string) error {
+	a.watcherMu.Lock()
+	if a.watcher == nil {
+		w, err := newFileWatcher(func(path string) {
+			a.safeEmit("editor:file-changed", path)
+		})
+		if err != nil {
+			a.watcherMu.Unlock()
+			return err
+		}
+		a.watcher = w
+	}
+	w := a.watcher
+	a.watcherMu.Unlock()
+
+	w.setTab(tabID, paths)
+	return nil
+}
+
 func (a *App) safeEmit(eventName string, data ...interface{}) {
 	a.closingMu.RLock()
 	defer a.closingMu.RUnlock()
@@ -232,6 +273,13 @@ func (a *App) shutdown(ctx context.Context) {
 			log.Printf("error closing terminal %s: %v", t.id, err)
 		}
 	}
+
+	a.watcherMu.Lock()
+	if a.watcher != nil {
+		a.watcher.close()
+		a.watcher = nil
+	}
+	a.watcherMu.Unlock()
 
 	if a.windowSession != nil {
 		_ = a.saveWindowSessionFile(a.windowSession)
@@ -287,6 +335,12 @@ func (a *App) loadGlobalConfig() {
 	}
 	if a.globalConfig.OllamaBaseURL == "" {
 		a.globalConfig.OllamaBaseURL = defaultOllamaBaseURL
+	}
+	// Migration: 6000 was the old forced default that the settings UI wrote on
+	// every save — nobody chose it deliberately. Treat it as "auto" (0) so the
+	// per-model budget from the provider's context_length can kick in.
+	if a.globalConfig.ContextBudgetTokens == 6000 {
+		a.globalConfig.ContextBudgetTokens = 0
 	}
 }
 

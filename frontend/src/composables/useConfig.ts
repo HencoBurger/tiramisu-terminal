@@ -18,8 +18,9 @@ const globalConfig = ref<GlobalConfig>({
   defaultModels: {},
   disableThinking: false,
   customInstructions: '',
-  contextBudgetTokens: 6000,
+  contextBudgetTokens: 0, // 0 = auto (derived from the model's context window)
   maxToolOutputChars: 8000,
+  maxAgentRounds: 0, // 0 = default (24)
 })
 
 const windowSession = ref<WindowSession | null>(null)
@@ -49,8 +50,11 @@ export function useConfig() {
         defaultModels: c.defaultModels || {},
         disableThinking: !!c.disableThinking,
         customInstructions: c.customInstructions || '',
-        contextBudgetTokens: c.contextBudgetTokens || 6000,
+        // 0 = auto — never normalize to a number here or it gets saved back as
+        // an explicit override, permanently disabling the per-model budget.
+        contextBudgetTokens: c.contextBudgetTokens || 0,
         maxToolOutputChars: c.maxToolOutputChars || 8000,
+        maxAgentRounds: c.maxAgentRounds || 0,
       }
       document.documentElement.setAttribute('data-theme', effectiveConfig.value.theme)
     } catch (e) {

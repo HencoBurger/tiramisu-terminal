@@ -7,7 +7,7 @@ import { useConfig } from '../composables/useConfig'
 import { useAgent } from '../composables/useAgent'
 
 const props = defineProps<{ tab: TabState }>()
-const { setTabProvider, setTabModel, setTabWorkerModel } = useTabs()
+const { setTabProvider, setTabModel, setTabWorkerModel, setTabImageModel, setTabEffort } = useTabs()
 const { globalConfig } = useConfig()
 const { agentStop, listProviderModels } = useAgent()
 
@@ -60,14 +60,44 @@ function onProviderChange(e: Event) {
   setTabProvider(props.tab.id, p === 'claude' ? '' : p)
   setTabModel(props.tab.id, '') // clear; pick a model for the new provider
   setTabWorkerModel(props.tab.id, '')
+  setTabImageModel(props.tab.id, '')
+  setTabEffort(props.tab.id, '')
 }
 
 function onModelChange(e: Event) {
   setTabModel(props.tab.id, (e.target as HTMLSelectElement).value)
+  // Effort support varies per model — reset so a stale level isn't sent silently.
+  setTabEffort(props.tab.id, '')
 }
 
 function onWorkerChange(e: Event) {
   setTabWorkerModel(props.tab.id, (e.target as HTMLSelectElement).value)
+}
+
+function onImageModelChange(e: Event) {
+  setTabImageModel(props.tab.id, (e.target as HTMLSelectElement).value)
+}
+
+// Vision-capable models first in the image-model picker (OpenRouter reports
+// modality; for Ollama the list is unfiltered since it doesn't).
+const visionModels = computed(() => {
+  const withVision = nativeModels.value.filter((m: any) => m.supportsImages)
+  return withVision.length > 0 ? withVision : nativeModels.value
+})
+
+const effortLevels = ['minimal', 'low', 'medium', 'high', 'xhigh']
+
+// Show the effort selector when the selected model accepts the reasoning
+// parameter (OpenRouter reports it; Ollama doesn't, so show it there always —
+// models without reasoning simply ignore it).
+const showEffort = computed(() => {
+  if (provider.value === 'ollama') return !!props.tab.model
+  const m = nativeModels.value.find((x: any) => x.id === props.tab.model) as any
+  return !!m?.supportsReasoning
+})
+
+function onEffortChange(e: Event) {
+  setTabEffort(props.tab.id, (e.target as HTMLSelectElement).value)
 }
 </script>
 
@@ -120,6 +150,30 @@ function onWorkerChange(e: Event) {
           <option value="">(same as main)</option>
           <option v-for="m in nativeModels" :key="m.id" :value="m.id">{{ m.name }}</option>
         </select>
+
+        <span class="text-xs opacity-40">vision</span>
+        <select
+          :value="tab.imageModel || ''"
+          class="select select-ghost select-xs text-xs h-5 min-h-0 pl-1 pr-5 max-w-[12rem]"
+          title="Image model: describes attached images for the main model when the main model has no image input"
+          @change="onImageModelChange"
+        >
+          <option value="">(none)</option>
+          <option v-for="m in visionModels" :key="m.id" :value="m.id">{{ m.name }}</option>
+        </select>
+
+        <template v-if="showEffort">
+          <span class="text-xs opacity-40">effort</span>
+          <select
+            :value="tab.effort || ''"
+            class="select select-ghost select-xs text-xs h-5 min-h-0 pl-1 pr-5"
+            title="Reasoning effort for the main model (which levels work depends on the model — e.g. GLM 5.2 supports high and xhigh)"
+            @change="onEffortChange"
+          >
+            <option value="">default</option>
+            <option v-for="lvl in effortLevels" :key="lvl" :value="lvl">{{ lvl }}</option>
+          </select>
+        </template>
       </template>
     </template>
   </div>

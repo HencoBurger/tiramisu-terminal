@@ -25,8 +25,9 @@ const hasOpenRouterKey = ref(false)
 const providerError = ref('')
 const localDisableThinking = ref(false)
 const localCustomInstructions = ref('')
-const localContextBudget = ref(6000)
+const localContextBudget = ref(0) // 0 = auto (from the model's context window)
 const localMaxToolOutput = ref(8000)
+const localMaxRounds = ref(0) // 0 = default (24)
 
 // Global defaults
 const localSound = ref('')
@@ -75,8 +76,9 @@ watch(() => props.open, (isOpen) => {
     localOllamaBaseURL.value = globalConfig.value.ollamaBaseURL || 'http://localhost:11434'
     localDisableThinking.value = !!globalConfig.value.disableThinking
     localCustomInstructions.value = globalConfig.value.customInstructions || ''
-    localContextBudget.value = globalConfig.value.contextBudgetTokens || 6000
+    localContextBudget.value = globalConfig.value.contextBudgetTokens || 0
     localMaxToolOutput.value = globalConfig.value.maxToolOutputChars || 8000
+    localMaxRounds.value = globalConfig.value.maxAgentRounds || 0
     openRouterKeyInput.value = ''
     providerError.value = ''
     hasProviderKey('openrouter').then((v) => (hasOpenRouterKey.value = v)).catch(() => {})
@@ -149,8 +151,9 @@ async function save() {
     defaultModels: globalConfig.value.defaultModels,
     disableThinking: localDisableThinking.value,
     customInstructions: localCustomInstructions.value,
-    contextBudgetTokens: Number(localContextBudget.value) || 6000,
+    contextBudgetTokens: Number(localContextBudget.value) || 0, // 0 = auto
     maxToolOutputChars: Number(localMaxToolOutput.value) || 8000,
+    maxAgentRounds: Number(localMaxRounds.value) || 0, // 0 = default
   })
 
   // Save session overrides
@@ -283,14 +286,35 @@ function close() {
         <input
           v-model.number="localContextBudget"
           type="number"
-          min="1000"
+          min="0"
           step="1000"
+          placeholder="0 = auto"
           class="input input-bordered w-40"
         />
         <p class="text-xs text-base-content/50 mt-1">
           When a native conversation grows past this, older turns are auto-summarized
-          (via the worker model) to free up context. Set it to roughly 70% of your
-          model/server context (e.g. OLLAMA_CONTEXT_LENGTH).
+          (via the worker model) to free up context. Leave at <b>0 for auto</b>: ~60%
+          of the model's context window as reported by the provider (OpenRouter), or
+          6000 when unknown (Ollama — match ~70% of OLLAMA_CONTEXT_LENGTH manually).
+        </p>
+      </div>
+
+      <div class="form-control mb-4">
+        <label class="label">
+          <span class="label-text">Max tool rounds per run</span>
+        </label>
+        <input
+          v-model.number="localMaxRounds"
+          type="number"
+          min="0"
+          step="4"
+          placeholder="0 = default (24)"
+          class="input input-bordered w-40"
+        />
+        <p class="text-xs text-base-content/50 mt-1">
+          How many model→tools rounds one run may use before the harness asks the
+          model to wrap up. Leave at <b>0 for the default (24)</b>; raise it if long
+          plan-mode investigations keep hitting the limit.
         </p>
       </div>
 

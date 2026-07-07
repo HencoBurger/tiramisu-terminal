@@ -9,9 +9,15 @@ const emit = defineEmits<{
   send: [message: string]
 }>()
 
+// One detected question, with any short bullet list that directly follows it
+// offered as clickable choices.
+interface QuestionBlock {
+  text: string
+  options: string[]
+}
+
 const answers = ref<string[]>([])
-const selectedOptions = ref<Set<number>>(new Set())
-const selectedQuickActions = ref<Set<number>>(new Set())
+const dismissed = ref(false)
 const firstInput = ref<HTMLInputElement>()
 
 // Remove fenced code blocks and inline code so code (e.g. a `cond ? a : b` ternary)
@@ -33,37 +39,47 @@ function stripMarkdown(text: string): string {
     .trim()
 }
 
-function extractQuestions(text: string): string[] {
-  const found: string[] = []
-  const matches = text.match(/[^.!?\n]*\?/g)
-  if (matches) {
-    for (const m of matches) {
-      const clean = stripMarkdown(m.trim())
-      if (clean.length > 5) {
-        found.push(clean)
-      }
-    }
-  }
-  return found
-}
+const listMarkerRe = /^(?:\d+[.)]\s*|[-•*]\s+)/
 
-function extractOptions(text: string): string[] {
+// extractQuestionBlocks finds real questions: whole lines ending in "?" (never
+// mid-sentence fragments), each optionally followed by a short bullet list that
+// reads as its answer choices. Only the last few are kept — models put their
+// actual asks at the end of a message.
+function extractQuestionBlocks(text: string): QuestionBlock[] {
   const lines = text.split('\n')
-  const found: string[] = []
+  const blocks: QuestionBlock[] = []
+  const seen = new Set<string>()
 
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    const match = trimmed.match(/^(?:\d+[.)]\s*|[-•]\s+|\*\s+)(.+)/)
-    if (match) {
-      const cleaned = stripMarkdown(match[1].trim())
-      if (cleaned) {
-        found.push(cleaned)
-      }
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].trim()
+    if (!raw) continue
+    const clean = stripMarkdown(raw.replace(listMarkerRe, ''))
+    if (!clean.endsWith('?') || clean.length < 8) continue
+
+    // Collect an options list: consecutive bullets right after the question,
+    // each short and not itself a question. Only 2–6 items read as "choices" —
+    // anything else is prose and stays out of the UI.
+    const options: string[] = []
+    let j = i + 1
+    for (; j < lines.length; j++) {
+      const t = lines[j].trim()
+      if (!t || !listMarkerRe.test(t)) break
+      const opt = stripMarkdown(t.replace(listMarkerRe, ''))
+      if (!opt || opt.endsWith('?') || opt.length > 60) break
+      options.push(opt)
+      if (options.length > 6) break
+    }
+    const useOptions = options.length >= 2 && options.length <= 6
+    if (useOptions) i = j - 1 // consume the bullets so they aren't re-scanned
+
+    if (!seen.has(clean)) {
+      seen.add(clean)
+      blocks.push({ text: clean, options: useOptions ? options : [] })
     }
   }
 
-  return found
+  // Keep the tail — the message's actual asks — never a wall of inputs.
+  return blocks.slice(-4)
 }
 
 function isPermissionRequest(text: string): boolean {
@@ -84,59 +100,32 @@ function isPermissionRequest(text: string): boolean {
 }
 
 const cleanMessage = computed(() => stripCode(props.message))
-const questions = computed(() => extractQuestions(cleanMessage.value))
-// Only show selectable options if the message actually asks a question
-const options = computed(() => questions.value.length > 0 ? extractOptions(cleanMessage.value) : [])
-const isPermission = computed(() => isPermissionRequest(cleanMessage.value))
+const blocks = computed(() => extractQuestionBlocks(cleanMessage.value))
 
-const quickActions = computed(() => {
-  if (options.value.length > 0) return []
-  if (isPermission.value) {
-    return ['Yes', 'No', 'Yes, and allow for this session']
-  }
-  return []
-})
-
-const hasQuestions = computed(() =>
-  questions.value.length > 0 || options.value.length > 0 || quickActions.value.length > 0
+// Simple approve/deny ask with at most one question: offer one-click Yes/No.
+const quickMode = computed(() =>
+  isPermissionRequest(cleanMessage.value) &&
+  blocks.value.length <= 1 &&
+  blocks.value.every(b => b.options.length === 0)
 )
 
-const hasAnySelection = computed(() => {
-  if (selectedOptions.value.size > 0) return true
-  if (selectedQuickActions.value.size > 0) return true
-  if (answers.value.some(a => a.trim())) return true
-  return false
-})
+const visible = computed(() => !dismissed.value && (blocks.value.length > 0 || quickMode.value))
 
-onMounted(() => {
-  answers.value = questions.value.map(() => '')
+const answeredCount = computed(() => answers.value.filter(a => a.trim()).length)
+
+function reset() {
+  answers.value = blocks.value.map(() => '')
+  dismissed.value = false
   nextTick(() => firstInput.value?.focus())
-})
-
-watch(() => props.message, () => {
-  answers.value = questions.value.map(() => '')
-  selectedOptions.value = new Set()
-  selectedQuickActions.value = new Set()
-})
-
-function toggleOption(index: number) {
-  const s = new Set(selectedOptions.value)
-  if (s.has(index)) {
-    s.delete(index)
-  } else {
-    s.add(index)
-  }
-  selectedOptions.value = s
 }
 
-function toggleQuickAction(index: number) {
-  const s = new Set(selectedQuickActions.value)
-  if (s.has(index)) {
-    s.delete(index)
-  } else {
-    s.add(index)
-  }
-  selectedQuickActions.value = s
+onMounted(reset)
+watch(() => props.message, reset)
+
+// Clicking a choice fills (or clears) that question's answer — visible and
+// editable in the input, sent together with everything else.
+function pickOption(qi: number, opt: string) {
+  answers.value[qi] = answers.value[qi] === opt ? '' : opt
 }
 
 function handleKeydown(e: KeyboardEvent) {
@@ -146,87 +135,82 @@ function handleKeydown(e: KeyboardEvent) {
   }
 }
 
+// Quick Yes/No replies send immediately — approving shouldn't take two clicks.
+function sendQuick(text: string) {
+  emit('send', text)
+  dismissed.value = true
+}
+
 function send() {
-  const parts: string[] = []
+  const pairs: { q: string; a: string }[] = []
+  blocks.value.forEach((b, i) => {
+    const a = (answers.value[i] || '').trim()
+    if (a) pairs.push({ q: b.text, a })
+  })
+  if (pairs.length === 0) return
 
-  // Collect selected quick actions
-  for (const i of selectedQuickActions.value) {
-    parts.push(quickActions.value[i])
-  }
+  // A lone question gets a bare answer; multiple answers quote their questions
+  // so the model can map each answer back to what it asked.
+  const msg = blocks.value.length === 1
+    ? pairs[0].a
+    : pairs.map(p => `> ${p.q}\n\n${p.a}`).join('\n\n')
 
-  // Collect selected options
-  for (const i of selectedOptions.value) {
-    parts.push(options.value[i])
-  }
-
-  // Collect answered questions
-  for (let i = 0; i < answers.value.length; i++) {
-    if (answers.value[i].trim()) {
-      parts.push(answers.value[i].trim())
-    }
-  }
-
-  if (parts.length === 0) return
-
-  emit('send', parts.join(', '))
-  answers.value = questions.value.map(() => '')
-  selectedOptions.value = new Set()
-  selectedQuickActions.value = new Set()
+  emit('send', msg)
+  dismissed.value = true
 }
 </script>
 
 <template>
-  <div v-if="hasQuestions" class="mt-3 max-w-xl space-y-3">
-    <!-- Quick action buttons (permissions, yes/no) — toggle select -->
-    <div v-if="quickActions.length > 0" class="flex flex-wrap gap-2">
-      <button
-        v-for="(action, i) in quickActions"
-        :key="'qa-' + i"
-        class="btn btn-sm"
-        :class="selectedQuickActions.has(i)
-          ? (action === 'Yes' ? 'btn-success' : action === 'No' ? 'btn-error' : 'btn-primary')
-          : 'btn-outline'"
-        @click="toggleQuickAction(i)"
-      >
-        {{ action }}
-      </button>
-    </div>
+  <div v-if="visible" class="mt-3 max-w-2xl">
+    <div class="rounded-lg border border-base-300 bg-base-200/60 p-3 space-y-3">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-semibold uppercase tracking-wide text-base-content/50">
+          {{ quickMode ? 'Confirm' : blocks.length === 1 ? 'Question' : `Questions (${blocks.length})` }}
+        </span>
+        <button class="btn btn-ghost btn-xs" title="Dismiss — reply in the box below instead" @click="dismissed = true">✕</button>
+      </div>
 
-    <!-- Selectable options from lists — toggle select -->
-    <div v-if="options.length > 0" class="flex flex-wrap gap-2">
-      <button
-        v-for="(opt, i) in options"
-        :key="'opt-' + i"
-        class="btn btn-sm"
-        :class="selectedOptions.has(i) ? 'btn-primary' : 'btn-outline'"
-        @click="toggleOption(i)"
-      >
-        {{ opt }}
-      </button>
-    </div>
+      <!-- One-click approve/deny for permission-style asks -->
+      <div v-if="quickMode" class="space-y-2">
+        <p v-if="blocks.length" class="text-sm text-base-content/80">{{ blocks[0].text }}</p>
+        <div class="flex gap-2">
+          <button class="btn btn-success btn-sm" @click="sendQuick('Yes, go ahead.')">Yes, go ahead</button>
+          <button class="btn btn-error btn-outline btn-sm" @click="sendQuick('No, don\'t do that.')">No</button>
+        </div>
+      </div>
 
-    <!-- Question input fields -->
-    <div v-if="questions.length > 0" class="space-y-2">
-      <div v-for="(q, i) in questions" :key="'q-' + i" class="flex flex-col gap-1">
-        <label class="text-sm text-base-content/70 font-medium">{{ q }}</label>
-        <input
-          :ref="(el) => { if (i === 0) firstInput = el as HTMLInputElement }"
-          v-model="answers[i]"
-          type="text"
-          placeholder="Answer..."
-          class="input input-bordered input-sm w-full"
-          @keydown="handleKeydown"
-        />
+      <!-- Per-question answers -->
+      <div v-else class="space-y-3">
+        <div v-for="(b, i) in blocks" :key="'q-' + i" class="space-y-1.5">
+          <p class="text-sm text-base-content/80">{{ b.text }}</p>
+          <div v-if="b.options.length" class="flex flex-wrap gap-1.5">
+            <button
+              v-for="opt in b.options"
+              :key="opt"
+              class="btn btn-xs"
+              :class="answers[i] === opt ? 'btn-primary' : 'btn-outline'"
+              @click="pickOption(i, opt)"
+            >
+              {{ opt }}
+            </button>
+          </div>
+          <input
+            :ref="(el) => { if (i === 0) firstInput = el as HTMLInputElement }"
+            v-model="answers[i]"
+            type="text"
+            :placeholder="b.options.length ? 'Pick an option above or type your own…' : 'Answer (leave blank to skip)…'"
+            class="input input-bordered input-sm w-full"
+            @keydown="handleKeydown"
+          />
+        </div>
+
+        <div class="flex items-center gap-3">
+          <button class="btn btn-primary btn-sm" :disabled="answeredCount === 0" @click="send">
+            Send {{ answeredCount > 0 && blocks.length > 1 ? `${answeredCount} answer${answeredCount > 1 ? 's' : ''}` : '' }}
+          </button>
+          <span class="text-xs text-base-content/40">Enter ↵ sends · blank answers are skipped</span>
+        </div>
       </div>
     </div>
-
-    <!-- Single send button for everything -->
-    <button
-      class="btn btn-primary btn-sm"
-      :disabled="!hasAnySelection"
-      @click="send"
-    >
-      Send
-    </button>
   </div>
 </template>

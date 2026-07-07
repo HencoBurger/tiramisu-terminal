@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // openAICompat is one OpenAI-compatible client used by BOTH providers. Ollama and
@@ -44,12 +46,13 @@ type oaToolDef struct {
 }
 
 type oaChatRequest struct {
-	Model           string        `json:"model"`
-	Messages        []interface{} `json:"messages"`
-	Stream          bool          `json:"stream"`
-	Tools           []oaToolDef   `json:"tools,omitempty"`
-	ReasoningEffort string        `json:"reasoning_effort,omitempty"` // Ollama: "none" to skip thinking
-	Reasoning       interface{}   `json:"reasoning,omitempty"`        // OpenRouter: {exclude:true}
+	Model           string                 `json:"model"`
+	Messages        []interface{}          `json:"messages"`
+	Stream          bool                   `json:"stream"`
+	StreamOptions   map[string]interface{} `json:"stream_options,omitempty"` // {"include_usage":true} — providers report token usage in the final chunk
+	Tools           []oaToolDef            `json:"tools,omitempty"`
+	ReasoningEffort string                 `json:"reasoning_effort,omitempty"` // Ollama: "none" to skip thinking
+	Reasoning       interface{}            `json:"reasoning,omitempty"`        // OpenRouter: {exclude:true}
 }
 
 // toOAMessage converts a ChatTurn to an OpenAI message. Turns with images become
@@ -96,6 +99,10 @@ type oaChatChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
@@ -114,16 +121,62 @@ func toolDefs(tools []Tool) []oaToolDef {
 	return defs
 }
 
-func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []ChatTurn, tools []Tool, cb StreamCallbacks) (StreamResult, error) {
+// retryableError marks a transient provider failure (rate limit, 5xx, dropped
+// connection) that is safe to retry because nothing has reached the UI yet.
+type retryableError struct {
+	msg        string
+	retryAfter time.Duration
+}
+
+func (e *retryableError) Error() string { return e.msg }
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+		529: // "overloaded", used by some upstreams
+		return true
+	}
+	return false
+}
+
+func parseRetryAfter(h string) time.Duration {
+	if secs, err := strconv.Atoi(strings.TrimSpace(h)); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	return 0
+}
+
+const streamMaxAttempts = 3
+
+// StreamChat sends one streaming chat-completion request, retrying transient
+// failures (429/5xx/network blips) with backoff. Retries only happen while nothing
+// has been streamed to the UI callbacks — after that a retry would duplicate
+// output, so mid-stream failures surface as errors instead.
+func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []ChatTurn, tools []Tool, effort string, cb StreamCallbacks) (StreamResult, error) {
 	msgs := make([]interface{}, len(messages))
 	for i, t := range messages {
 		msgs[i] = toOAMessage(t)
 	}
-	reqBody := oaChatRequest{Model: model, Messages: msgs, Stream: true}
+	reqBody := oaChatRequest{
+		Model:         model,
+		Messages:      msgs,
+		Stream:        true,
+		StreamOptions: map[string]interface{}{"include_usage": true},
+	}
 	if len(tools) > 0 {
 		reqBody.Tools = toolDefs(tools)
 	}
-	if c.disableReasoning {
+	switch {
+	case effort != "":
+		// An explicit per-tab effort wins over the global disable-thinking toggle.
+		if c.listKind == "ollama" {
+			reqBody.ReasoningEffort = effort
+		} else {
+			reqBody.Reasoning = map[string]interface{}{"effort": effort}
+		}
+	case c.disableReasoning:
 		// Ollama understands reasoning_effort:none; OpenRouter uses reasoning:{exclude:true}.
 		if c.listKind == "ollama" {
 			reqBody.ReasoningEffort = "none"
@@ -135,9 +188,42 @@ func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []
 	if err != nil {
 		return StreamResult{}, err
 	}
+
+	var lastErr error
+	var lastRes StreamResult // partial output accompanying a mid-stream error
+	for attempt := 0; attempt < streamMaxAttempts; attempt++ {
+		res, emitted, serr := c.streamOnce(ctx, body, cb)
+		if serr == nil {
+			return res, nil
+		}
+		lastErr = serr
+		lastRes = res
+		re, retryable := serr.(*retryableError)
+		if !retryable || emitted || attempt == streamMaxAttempts-1 {
+			break
+		}
+		delay := time.Duration(1<<attempt) * time.Second
+		if re.retryAfter > delay {
+			delay = re.retryAfter
+		}
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return StreamResult{}, ctx.Err()
+		}
+	}
+	return lastRes, lastErr
+}
+
+// streamOnce performs a single request/stream cycle. The returned bool reports
+// whether any delta reached a UI callback (which makes the attempt non-retryable).
+func (c *openAICompat) streamOnce(ctx context.Context, body []byte, cb StreamCallbacks) (StreamResult, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.chatURL, bytes.NewReader(body))
 	if err != nil {
-		return StreamResult{}, err
+		return StreamResult{}, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.apiKey != "" {
@@ -146,22 +232,50 @@ func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return StreamResult{}, err
+		if ctx.Err() != nil {
+			return StreamResult{}, false, ctx.Err()
+		}
+		return StreamResult{}, false, &retryableError{msg: err.Error()}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return StreamResult{}, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		msg := fmt.Sprintf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		if isRetryableStatus(resp.StatusCode) {
+			return StreamResult{}, false, &retryableError{msg: msg, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+		}
+		return StreamResult{}, false, fmt.Errorf("%s", msg)
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+
+	hasUI := cb.OnText != nil || cb.OnReasoning != nil || cb.OnToolStart != nil || cb.OnToolArgs != nil
+	emitted := false
 
 	var content strings.Builder
 	var reasoning strings.Builder
 	acc := map[int]*ToolCall{}
 	var order []int
 	finish := ""
+	promptTokens, completionTokens := 0, 0
+
+	// assemble returns what has accumulated so far — used both for the final
+	// result and to hand partial output back alongside mid-stream errors, so the
+	// caller can keep text the user already saw.
+	assemble := func() StreamResult {
+		res := StreamResult{
+			Content:          content.String(),
+			Reasoning:        reasoning.String(),
+			Finish:           finish,
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+		}
+		for _, idx := range order {
+			res.ToolCalls = append(res.ToolCalls, *acc[idx])
+		}
+		return res
+	}
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -177,7 +291,14 @@ func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []
 			continue
 		}
 		if chunk.Error != nil {
-			return StreamResult{}, fmt.Errorf("%s", chunk.Error.Message)
+			if emitted {
+				return assemble(), true, fmt.Errorf("%s", chunk.Error.Message)
+			}
+			return StreamResult{}, false, &retryableError{msg: chunk.Error.Message}
+		}
+		if chunk.Usage != nil {
+			promptTokens = chunk.Usage.PromptTokens
+			completionTokens = chunk.Usage.CompletionTokens
 		}
 		if len(chunk.Choices) == 0 {
 			continue
@@ -188,12 +309,14 @@ func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []
 			if cb.OnText != nil {
 				cb.OnText(ch.Delta.Content)
 			}
+			emitted = emitted || hasUI
 		}
 		if ch.Delta.Reasoning != "" {
 			reasoning.WriteString(ch.Delta.Reasoning)
 			if cb.OnReasoning != nil {
 				cb.OnReasoning(ch.Delta.Reasoning)
 			}
+			emitted = emitted || hasUI
 		}
 		for _, tc := range ch.Delta.ToolCalls {
 			cur, ok := acc[tc.Index]
@@ -218,20 +341,23 @@ func (c *openAICompat) StreamChat(ctx context.Context, model string, messages []
 					cb.OnToolArgs(tc.Index, tc.Function.Arguments)
 				}
 			}
+			emitted = emitted || hasUI
 		}
 		if ch.FinishReason != nil {
 			finish = *ch.FinishReason
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return StreamResult{}, err
+		if ctx.Err() != nil {
+			return assemble(), emitted, ctx.Err()
+		}
+		if emitted {
+			return assemble(), true, err
+		}
+		return StreamResult{}, false, &retryableError{msg: err.Error()}
 	}
 
-	res := StreamResult{Content: content.String(), Reasoning: reasoning.String(), Finish: finish}
-	for _, idx := range order {
-		res.ToolCalls = append(res.ToolCalls, *acc[idx])
-	}
-	return res, nil
+	return assemble(), emitted, nil
 }
 
 func (c *openAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
@@ -274,8 +400,14 @@ func (c *openAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 
 	var out struct {
 		Data []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID            string `json:"id"`
+			Name          string `json:"name"`
+			ContextLength int    `json:"context_length"`
+			Architecture  struct {
+				Modality        string   `json:"modality"`
+				InputModalities []string `json:"input_modalities"`
+			} `json:"architecture"`
+			SupportedParameters []string `json:"supported_parameters"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -287,7 +419,22 @@ func (c *openAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		if name == "" {
 			name = m.ID
 		}
-		models = append(models, ModelInfo{ID: m.ID, Name: name})
+		img := false
+		for _, mod := range m.Architecture.InputModalities {
+			if mod == "image" {
+				img = true
+			}
+		}
+		if !img && strings.Contains(strings.Split(m.Architecture.Modality, "->")[0], "image") {
+			img = true
+		}
+		reasoning := false
+		for _, p := range m.SupportedParameters {
+			if p == "reasoning" {
+				reasoning = true
+			}
+		}
+		models = append(models, ModelInfo{ID: m.ID, Name: name, ContextLength: m.ContextLength, SupportsImages: img, SupportsReasoning: reasoning})
 	}
 	return models, nil
 }

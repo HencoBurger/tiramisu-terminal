@@ -1,6 +1,6 @@
 import { ref, computed } from 'vue'
 import { useConfig } from './useConfig'
-import type { TabState, ChatMessage, SessionStatus, TabConfig, TabType } from '../types/session'
+import type { TabState, ChatMessage, SessionStatus, TabConfig, TabType, ConvMode } from '../types/session'
 
 const tabs = ref<TabState[]>([])
 const activeTabId = ref<string>('')
@@ -32,10 +32,12 @@ export function useTabs() {
       totalCost: 0,
       soundOverride: '',
       profileId: '',
-      planMode: false,
+      mode: 'build',
       model: '',
       provider: '',
       workerModel: '',
+      imageModel: '',
+      effort: '',
       type,
       activity: false,
       openFiles: [],
@@ -102,9 +104,9 @@ export function useTabs() {
     if (tab) tab.profileId = profileId
   }
 
-  function setTabPlanMode(id: string, enabled: boolean) {
+  function setTabMode(id: string, mode: ConvMode) {
     const tab = tabs.value.find(t => t.id === id)
-    if (tab) tab.planMode = enabled
+    if (tab) tab.mode = mode
   }
 
   function setTabModel(id: string, model: string) {
@@ -120,6 +122,16 @@ export function useTabs() {
   function setTabWorkerModel(id: string, workerModel: string) {
     const tab = tabs.value.find(t => t.id === id)
     if (tab) tab.workerModel = workerModel
+  }
+
+  function setTabImageModel(id: string, imageModel: string) {
+    const tab = tabs.value.find(t => t.id === id)
+    if (tab) tab.imageModel = imageModel
+  }
+
+  function setTabEffort(id: string, effort: string) {
+    const tab = tabs.value.find(t => t.id === id)
+    if (tab) tab.effort = effort
   }
 
   function setTabActivity(id: string, active: boolean) {
@@ -184,6 +196,8 @@ export function useTabs() {
       model: t.model,
       provider: t.provider,
       workerModel: t.workerModel,
+      imageModel: t.imageModel,
+      effort: t.effort,
       type: t.type,
       openFiles: t.openFiles,
       activeFile: t.activeFile,
@@ -205,10 +219,12 @@ export function useTabs() {
         totalCost: 0,
         soundOverride: cfg.soundOverride,
         profileId: cfg.profileId || '',
-        planMode: false,
+        mode: 'build',
         model: cfg.model || '',
         provider: cfg.provider || '',
         workerModel: cfg.workerModel || '',
+        imageModel: cfg.imageModel || '',
+        effort: cfg.effort || '',
         type: cfg.type || 'chat',
         activity: false,
         openFiles: cfg.openFiles || [],
@@ -236,10 +252,12 @@ export function useTabs() {
     setTabSessionId,
     setTabWorkDir,
     setTabProfile,
-    setTabPlanMode,
+    setTabMode,
     setTabModel,
     setTabProvider,
     setTabWorkerModel,
+    setTabImageModel,
+    setTabEffort,
     setTabActivity,
     setTabOpenFiles,
     setTabInitialCommand,

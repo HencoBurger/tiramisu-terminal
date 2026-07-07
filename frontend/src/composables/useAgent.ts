@@ -14,11 +14,11 @@ import {
 // Thin wrapper over the native chat runtime bindings (mirrors useSession.ts for the
 // Claude path). Responses arrive asynchronously via the 'agent:event' Wails event.
 export function useAgent() {
-  async function agentStart(tabId: string, provider: string, model: string, workerModel: string, workDir: string, prompt: string, images: string[] = []) {
-    await AgentStart(tabId, provider, model, workerModel, workDir, prompt, images)
+  async function agentStart(tabId: string, provider: string, model: string, workerModel: string, imageModel: string, workDir: string, prompt: string, images: string[] = [], mode = 'build', effort = '') {
+    await AgentStart(tabId, provider, model, workerModel, imageModel, workDir, prompt, images, mode, effort)
   }
-  async function agentSend(tabId: string, provider: string, model: string, workerModel: string, workDir: string, prompt: string, images: string[] = []) {
-    await AgentSend(tabId, provider, model, workerModel, workDir, prompt, images)
+  async function agentSend(tabId: string, provider: string, model: string, workerModel: string, imageModel: string, workDir: string, prompt: string, images: string[] = [], mode = 'build', effort = '') {
+    await AgentSend(tabId, provider, model, workerModel, imageModel, workDir, prompt, images, mode, effort)
   }
   async function agentStop(tabId: string) {
     await AgentStop(tabId)

@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { ref, watch, nextTick, computed } from 'vue'
-import type { TabState } from '../types/session'
+import { ref, watch, nextTick, computed, onUnmounted } from 'vue'
+import type { TabState, ConvMode } from '../types/session'
 import { useSession } from '../composables/useSession'
 import { useTabs } from '../composables/useTabs'
 import { useConfig } from '../composables/useConfig'
 import { useAgent } from '../composables/useAgent'
 import { usePermissions } from '../composables/usePermissions'
+import { useAsks } from '../composables/useAsks'
 import { slashCommands } from '../types/slashCommands'
 import { RunGitDiff } from '../../wailsjs/go/main/App'
 import MessageBubble from './MessageBubble.vue'
+import AskUserForm from './AskUserForm.vue'
 import InlineReply from './InlineReply.vue'
 import InputBar from './InputBar.vue'
 import WorkDirPicker from './WorkDirPicker.vue'
@@ -19,10 +21,29 @@ const props = defineProps<{
 }>()
 
 const { startSession, sendMessage, resumeSession, stopSession } = useSession()
-const { addMessage, setTabStatus, setTabWorkDir, setTabProfile, setTabPlanMode, setTabModel, autoNameTab, renameTab } = useTabs()
+const { addMessage, setTabStatus, setTabWorkDir, setTabProfile, setTabMode, setTabModel, autoNameTab, renameTab } = useTabs()
 const { effectiveConfig, maybeSetDefaultWorkDir } = useConfig()
 const { agentStart, agentSend, agentStop, agentPermissionDecision, deleteAgentHistory } = useAgent()
 const { pending: pendingPerms, clear: clearPerm } = usePermissions()
+const { pending: pendingAsks } = useAsks()
+
+const modeDescriptions: Record<ConvMode, string> = {
+  build: 'The assistant has full tools and can make changes.',
+  plan: 'Read-only — the assistant investigates and presents an implementation plan. Switch back to Build to approve it.',
+  brainstorm: 'Exploring — read-only except docs/. The discussion is captured into a design doc, and a tech spec once you ask how to build it.',
+}
+
+function setMode(mode: ConvMode) {
+  if (props.tab.mode === mode) return
+  setTabMode(props.tab.id, mode)
+  addMessage(props.tab.id, {
+    role: 'system',
+    content: `Switched to **${mode}** mode. ${modeDescriptions[mode]}`,
+    toolUse: [],
+    timestamp: Date.now(),
+    isStreaming: false,
+  })
+}
 
 function permFor() {
   return pendingPerms[props.tab.id]
@@ -60,6 +81,77 @@ const pendingMessage = ref('')
 
 const needsWorkDir = computed(() => !props.tab.workDir)
 const isBusy = computed(() => props.tab.status === 'thinking' || props.tab.status === 'tool_use')
+
+const inputPlaceholder = computed(() => {
+  if (needsWorkDir.value) return 'Select a working directory first...'
+  if (isBusy.value) return 'Working… type a follow-up and it will send when this finishes'
+  return undefined
+})
+
+// Context meter (native runtime): tokens used vs. the budget where older turns
+// get summarized/pruned. Hidden until the first usage event arrives.
+const contextPct = computed(() => {
+  const used = props.tab.contextUsed || 0
+  const budget = props.tab.contextBudget || 0
+  if (!budget) return 0
+  return Math.min(100, Math.round((used / budget) * 100))
+})
+const contextMeterClass = computed(() => {
+  if (contextPct.value >= 90) return 'bg-error'
+  if (contextPct.value >= 70) return 'bg-warning'
+  return 'bg-success'
+})
+function fmtTokens(n: number): string {
+  if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k'
+  return String(n)
+}
+
+// Run stats strip: tokens sent ↑ / received ↓ and elapsed time for the
+// current/last run, ticking once a second while the AI is working.
+const nowTick = ref(Date.now())
+let tickTimer: ReturnType<typeof setInterval> | undefined
+watch(isBusy, (busy) => {
+  if (busy && !tickTimer) {
+    nowTick.value = Date.now()
+    tickTimer = setInterval(() => { nowTick.value = Date.now() }, 1000)
+  } else if (!busy && tickTimer) {
+    clearInterval(tickTimer)
+    tickTimer = undefined
+  }
+}, { immediate: true })
+onUnmounted(() => { if (tickTimer) clearInterval(tickTimer) })
+
+// A new run counts and times from zero.
+function beginRunStats() {
+  const t = props.tab
+  t.runStartedAt = Date.now()
+  t.runElapsedMs = 0
+  t.statsSent = 0
+  t.statsRecv = 0
+  t.statsRecvChars = 0
+  t.statsEstimated = false
+}
+
+const runElapsed = computed(() => {
+  if (!props.tab.runStartedAt) return 0
+  if (isBusy.value) return Math.max(0, nowTick.value - props.tab.runStartedAt)
+  return props.tab.runElapsedMs || 0
+})
+// Received = last reported total + a live chars/4 estimate of what has
+// streamed in since (corrected each time real usage arrives).
+const runRecvTokens = computed(() => (props.tab.statsRecv || 0) + Math.round((props.tab.statsRecvChars || 0) / 4))
+const showRunStats = computed(() => !!props.tab.runStartedAt && (isBusy.value || (props.tab.runElapsedMs || 0) > 0))
+const runStatsTooltip = computed(() => {
+  const approx = props.tab.statsEstimated ? '~' : ''
+  const state = isBusy.value ? 'working for' : 'finished in'
+  return `This run: ${approx}${props.tab.statsSent || 0} tokens sent, ${approx}${runRecvTokens.value} received · ${state} ${fmtElapsed(runElapsed.value)}`
+})
+function fmtElapsed(ms: number): string {
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
+}
 
 const lastAssistantMessage = computed(() => {
   const msgs = props.tab.messages
@@ -102,6 +194,15 @@ function scrollToBottom() {
   }
 }
 
+// Follow-ups typed while a run is active are queued (never dropped, never
+// cancelling the run) and dispatched in order when the tab goes idle.
+interface QueuedMessage {
+  text: string
+  images: string[]
+  msgId: string
+}
+const messageQueue = ref<QueuedMessage[]>([])
+
 async function handleSend(text: string, images: string[] = []) {
   if (needsWorkDir.value) {
     showWorkDirPicker.value = true
@@ -113,15 +214,18 @@ async function handleSend(text: string, images: string[] = []) {
   // Images are only supported by the native runtime (vision models), not Claude CLI.
   const provider = props.tab.provider || 'claude'
   const sendImages = provider === 'claude' ? [] : images
+  const busy = isBusy.value
 
-  // Add user message to chat
-  addMessage(props.tab.id, {
+  // Add the user message to the transcript immediately (marked queued if a run
+  // is in flight) so what the user typed always shows in the order they sent it.
+  const msg = addMessage(props.tab.id, {
     role: 'user',
     content: text,
     toolUse: [],
     timestamp: Date.now(),
     isStreaming: false,
     images: sendImages.length ? sendImages : undefined,
+    queued: busy,
   })
 
   if (provider === 'claude' && images.length) {
@@ -140,22 +244,37 @@ async function handleSend(text: string, images: string[] = []) {
     autoNameTab(props.tab.id, text || '(image)')
   }
 
-  // Plan mode: prepend planning prefix to the prompt sent to Claude
-  let promptToSend = text
-  if (props.tab.planMode) {
-    promptToSend = `Before taking any action, first create a detailed plan. Outline what files you'll change, what approach you'll take, and any risks. Present the plan and ask for confirmation before proceeding. Do NOT make any edits or tool calls until the plan is approved.\n\nUser's request:\n${text}`
+  const item: QueuedMessage = { text, images: sendImages, msgId: msg.id }
+  if (busy) {
+    messageQueue.value.push(item)
+    return
   }
+  await dispatch(item)
+}
+
+// dispatch actually sends one message to the backend. Conversation mode
+// (build/plan/brainstorm) is enforced backend-side on every path, so no
+// prompt-prefix tricks are needed here.
+async function dispatch(item: QueuedMessage) {
+  const queuedMsg = props.tab.messages.find(m => m.id === item.msgId)
+  if (queuedMsg) queuedMsg.queued = false
+
+  const provider = props.tab.provider || 'claude'
+  // Mark busy synchronously so the drain watcher won't fire the next queued
+  // item until this run reports back as idle.
+  setTabStatus(props.tab.id, 'thinking')
+  beginRunStats()
 
   // Native providers (Ollama/OpenRouter) go through the agent runtime, not Claude CLI.
   if (provider !== 'claude') {
-    setTabStatus(props.tab.id, 'thinking')
-    const hasAssistant = props.tab.messages.some(m => m.role === 'assistant')
+    const hasAssistant = props.tab.messages.some(m => m.role === 'assistant' && m.id !== item.msgId)
     try {
       const worker = props.tab.workerModel || ''
+      const imageModel = props.tab.imageModel || ''
       if (hasAssistant) {
-        await agentSend(props.tab.id, provider, props.tab.model, worker, props.tab.workDir, promptToSend, sendImages)
+        await agentSend(props.tab.id, provider, props.tab.model, worker, imageModel, props.tab.workDir, item.text, item.images, props.tab.mode, props.tab.effort || '')
       } else {
-        await agentStart(props.tab.id, provider, props.tab.model, worker, props.tab.workDir, promptToSend, sendImages)
+        await agentStart(props.tab.id, provider, props.tab.model, worker, imageModel, props.tab.workDir, item.text, item.images, props.tab.mode, props.tab.effort || '')
       }
     } catch (e: any) {
       error.value = e?.message || String(e)
@@ -169,25 +288,44 @@ async function handleSend(text: string, images: string[] = []) {
   try {
     if (props.tab.sessionId) {
       try {
-        await sendMessage(props.tab.id, promptToSend, props.tab.profileId, model)
+        await sendMessage(props.tab.id, item.text, props.tab.profileId, model, props.tab.mode)
       } catch {
         // Go session map lost (e.g. after restart) — resume with stored sessionId
-        await resumeSession(props.tab.id, props.tab.workDir, props.tab.sessionId, promptToSend, props.tab.profileId, model)
+        await resumeSession(props.tab.id, props.tab.workDir, props.tab.sessionId, item.text, props.tab.profileId, model, props.tab.mode)
       }
     } else {
-      await startSession(props.tab.id, props.tab.workDir, promptToSend, props.tab.profileId, model)
+      await startSession(props.tab.id, props.tab.workDir, item.text, props.tab.profileId, model, props.tab.mode)
     }
   } catch (e: any) {
     const msg = e?.message || String(e)
     if (msg.includes('no such file or directory') || msg.includes('does not exist')) {
       error.value = `Directory "${props.tab.workDir}" no longer exists. Please choose a new working directory.`
-      pendingMessage.value = text
+      pendingMessage.value = item.text
       showWorkDirPicker.value = true
     } else {
       error.value = msg
     }
     setTabStatus(props.tab.id, 'error')
   }
+}
+
+// Drain the queue when the tab leaves the busy state: send the next follow-up.
+// dispatch() flips the tab back to busy, so items go out one at a time in order.
+// After an error we hold (don't cascade) — the queued text stays visible and a
+// later successful turn drains it.
+watch(isBusy, (busy) => {
+  if (busy || props.tab.status === 'error' || messageQueue.value.length === 0) return
+  const next = messageQueue.value.shift()!
+  nextTick(() => dispatch(next))
+})
+
+// Drop any queued follow-ups (called on stop/clear so they don't fire later).
+function clearQueue() {
+  for (const item of messageQueue.value) {
+    const m = props.tab.messages.find(x => x.id === item.msgId)
+    if (m) m.queued = false
+  }
+  messageQueue.value = []
 }
 
 function handleWorkDirSelect(dir: string) {
@@ -202,10 +340,11 @@ function handleWorkDirSelect(dir: string) {
     nextTick(async () => {
       try {
         setTabStatus(props.tab.id, 'thinking')
+        beginRunStats()
         if (props.tab.sessionId) {
-          await resumeSession(props.tab.id, dir, props.tab.sessionId, text, props.tab.profileId, props.tab.model)
+          await resumeSession(props.tab.id, dir, props.tab.sessionId, text, props.tab.profileId, props.tab.model, props.tab.mode)
         } else {
-          await startSession(props.tab.id, dir, text, props.tab.profileId, props.tab.model)
+          await startSession(props.tab.id, dir, text, props.tab.profileId, props.tab.model, props.tab.mode)
         }
       } catch (e: any) {
         error.value = e?.message || String(e)
@@ -218,15 +357,24 @@ function handleWorkDirSelect(dir: string) {
 async function handleCommand(action: string) {
   switch (action) {
     case 'clear':
+      clearQueue()
       props.tab.messages.splice(0)
       if ((props.tab.provider || 'claude') !== 'claude') {
         agentStop(props.tab.id).catch(() => {})
         deleteAgentHistory(props.tab.id).catch(() => {})
       }
+      props.tab.runStartedAt = 0
+      props.tab.runElapsedMs = 0
+      setTabStatus(props.tab.id, 'idle')
       break
     case 'stop':
+      clearQueue()
       if ((props.tab.provider || 'claude') === 'claude') stopSession(props.tab.id).catch(() => {})
       else agentStop(props.tab.id).catch(() => {})
+      if (isBusy.value && props.tab.runStartedAt) {
+        props.tab.runElapsedMs = Date.now() - props.tab.runStartedAt
+      }
+      setTabStatus(props.tab.id, 'idle')
       break
     case 'workdir':
       showWorkDirPicker.value = true
@@ -236,20 +384,12 @@ async function handleCommand(action: string) {
       if (name) renameTab(props.tab.id, name)
       break
     }
-    case 'plan': {
-      const newState = !props.tab.planMode
-      setTabPlanMode(props.tab.id, newState)
-      addMessage(props.tab.id, {
-        role: 'system',
-        content: newState
-          ? 'Plan mode **enabled**. Claude will outline a plan before taking action.'
-          : 'Plan mode **disabled**. Claude will act directly on requests.',
-        toolUse: [],
-        timestamp: Date.now(),
-        isStreaming: false,
-      })
+    case 'plan':
+      setMode(props.tab.mode === 'plan' ? 'build' : 'plan')
       break
-    }
+    case 'brainstorm':
+      setMode(props.tab.mode === 'brainstorm' ? 'build' : 'brainstorm')
+      break
     case 'help': {
       const lines = slashCommands.map(c => `- \`${c.name}\` — ${c.description}`)
       addMessage(props.tab.id, {
@@ -271,7 +411,7 @@ async function handleCommand(action: string) {
         `- **Status:** ${t.status}`,
         `- **Messages:** ${t.messages.length}`,
         `- **Cost:** $${t.totalCost.toFixed(4)}`,
-        `- **Plan Mode:** ${t.planMode ? 'on' : 'off'}`,
+        `- **Mode:** ${t.mode}`,
         `- **Model:** ${t.model || '(default)'}`,
       ]
       addMessage(props.tab.id, {
@@ -383,11 +523,17 @@ async function handleCommand(action: string) {
     <!-- Work dir + profile indicator -->
     <div class="px-3 py-1 text-xs text-base-content/50 bg-base-200 border-b border-base-300 flex items-center gap-2">
       <span v-if="tab.workDir" class="font-mono">{{ tab.workDir }}</span>
-      <button
-        class="btn btn-xs"
-        :class="tab.planMode ? 'btn-warning' : 'btn-ghost'"
-        @click="handleCommand('plan')"
-      >Plan Mode</button>
+      <div class="join" title="Conversation mode: Build = full tools · Plan = read-only, produce a plan · Brainstorm = capture the discussion into design docs">
+        <button
+          v-for="m in (['build', 'plan', 'brainstorm'] as ConvMode[])"
+          :key="m"
+          class="btn btn-xs join-item capitalize"
+          :class="tab.mode === m
+            ? (m === 'build' ? 'btn-primary' : m === 'plan' ? 'btn-warning' : 'btn-info')
+            : 'btn-ghost'"
+          @click="setMode(m)"
+        >{{ m }}</button>
+      </div>
       <ProviderModelPicker :tab="tab" />
       <select
         v-if="profiles.length > 0"
@@ -398,7 +544,28 @@ async function handleCommand(action: string) {
         <option value="">Default profile</option>
         <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
       </select>
-      <span v-if="tab.totalCost > 0" class="ml-auto">${{ tab.totalCost.toFixed(4) }}</span>
+      <span class="ml-auto flex items-center gap-3">
+        <span
+          v-if="showRunStats"
+          class="flex items-center gap-1.5 tabular-nums"
+          :title="runStatsTooltip"
+        >
+          <span>↑{{ (tab.statsEstimated ? '~' : '') + fmtTokens(tab.statsSent || 0) }}</span>
+          <span>↓{{ (tab.statsEstimated ? '~' : '') + fmtTokens(runRecvTokens) }}</span>
+          <span>{{ fmtElapsed(runElapsed) }}</span>
+        </span>
+        <span
+          v-if="tab.contextBudget"
+          class="flex items-center gap-1.5"
+          :title="`Context: ~${tab.contextUsed} of ${tab.contextBudget} tokens used before auto-compaction`"
+        >
+          <span class="w-16 h-1.5 bg-base-300 rounded-full overflow-hidden inline-block">
+            <span class="block h-full rounded-full transition-all" :class="contextMeterClass" :style="{ width: contextPct + '%' }"></span>
+          </span>
+          <span class="tabular-nums">{{ fmtTokens(tab.contextUsed || 0) }}/{{ fmtTokens(tab.contextBudget) }}</span>
+        </span>
+        <span v-if="tab.totalCost > 0">${{ tab.totalCost.toFixed(4) }}</span>
+      </span>
     </div>
 
     <!-- Messages -->
@@ -425,8 +592,23 @@ async function handleCommand(action: string) {
       <div v-if="isBusy && (tab.messages.length === 0 || !tab.messages[tab.messages.length - 1]?.isStreaming)" class="chat chat-start">
         <div class="chat-bubble">
           <span class="loading loading-dots loading-sm"></span>
+          <span v-if="showRunStats" class="text-xs opacity-70 ml-2 tabular-nums">
+            {{ fmtElapsed(runElapsed) }} · ↑{{ fmtTokens(tab.statsSent || 0) }} ↓{{ fmtTokens(runRecvTokens) }}
+          </span>
         </div>
       </div>
+    </div>
+
+    <!-- Structured questions from the model (ask_user tool) -->
+    <AskUserForm v-if="pendingAsks[tab.id]" :tab-id="tab.id" :request="pendingAsks[tab.id]" />
+
+    <!-- Live activity ticker: delegate workers and quiet plan-mode progress -->
+    <div
+      v-if="isBusy && tab.workerActivity"
+      class="px-3 py-1 text-xs bg-base-200 border-t border-base-300 flex items-center gap-2 text-base-content/60"
+    >
+      <span class="loading loading-dots loading-xs"></span>
+      <code class="font-mono truncate">{{ tab.workerActivity }}</code>
     </div>
 
     <!-- Permission request (native agent tool gate) -->
@@ -448,10 +630,9 @@ async function handleCommand(action: string) {
       <button class="btn btn-ghost btn-xs" @click="error = ''">dismiss</button>
     </div>
 
-    <!-- Input -->
+    <!-- Input — stays enabled while busy; follow-ups queue and send in order. -->
     <InputBar
-      :disabled="isBusy"
-      :placeholder="needsWorkDir ? 'Select a working directory first...' : undefined"
+      :placeholder="inputPlaceholder"
       @send="handleSend"
       @command="handleCommand"
     />

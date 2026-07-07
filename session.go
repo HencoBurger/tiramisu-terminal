@@ -23,7 +23,7 @@ type ClaudeSession struct {
 	mu        sync.Mutex
 }
 
-func (a *App) SessionStart(tabID, workDir, prompt, profileID, model string) error {
+func (a *App) SessionStart(tabID, workDir, prompt, profileID, model string, mode string) error {
 	a.sessMu.Lock()
 	existing, exists := a.sessions[tabID]
 	a.sessMu.Unlock()
@@ -32,10 +32,10 @@ func (a *App) SessionStart(tabID, workDir, prompt, profileID, model string) erro
 		a.stopSession(existing)
 	}
 
-	return a.spawnClaude(tabID, workDir, "", prompt, profileID, model)
+	return a.spawnClaude(tabID, workDir, "", prompt, profileID, model, mode)
 }
 
-func (a *App) SessionSend(tabID, message, profileID, model string) error {
+func (a *App) SessionSend(tabID, message, profileID, model string, mode string) error {
 	a.sessMu.RLock()
 	session, ok := a.sessions[tabID]
 	a.sessMu.RUnlock()
@@ -53,7 +53,7 @@ func (a *App) SessionSend(tabID, message, profileID, model string) error {
 		// Stop the old process (it should already be done, but just in case)
 		a.stopSession(session)
 
-		return a.spawnClaude(tabID, workDir, sessionID, message, profileID, model)
+		return a.spawnClaude(tabID, workDir, sessionID, message, profileID, model, mode)
 	}
 
 	// Session not in Go's map — frontend must provide sessionId and workDir
@@ -63,8 +63,8 @@ func (a *App) SessionSend(tabID, message, profileID, model string) error {
 // SessionResume spawns a new Claude process resuming an existing session.
 // Used when the app restarts and the Go session map is empty but the
 // frontend still has the sessionId from config.
-func (a *App) SessionResume(tabID, workDir, sessionID, message, profileID, model string) error {
-	return a.spawnClaude(tabID, workDir, sessionID, message, profileID, model)
+func (a *App) SessionResume(tabID, workDir, sessionID, message, profileID, model string, mode string) error {
+	return a.spawnClaude(tabID, workDir, sessionID, message, profileID, model, mode)
 }
 
 func (a *App) RunGitDiff(workDir string) (string, error) {
@@ -80,7 +80,12 @@ func (a *App) RunGitDiff(workDir string) (string, error) {
 	return string(output), nil
 }
 
-func (a *App) spawnClaude(tabID, workDir, sessionID, prompt, profileID, model string) error {
+// claudeBrainstormPrompt scopes the Claude CLI during brainstorm mode. The CLI's
+// native plan permission mode would block doc writes entirely, so brainstorm
+// uses acceptEdits plus this instruction-level restriction to docs/.
+const claudeBrainstormPrompt = `Brainstorm mode: the user is exploring an idea with you — do not build anything yet. Ask focused questions, surface alternatives and trade-offs, and challenge weak assumptions. Do NOT create or modify any files except Markdown documents under the docs/ folder. Maintain a design doc at docs/design/<short-slug>.md capturing the concept (goal, users, core flows, decisions, open questions), updating it as decisions land. When the user asks how to build it, derive a tech spec at docs/specs/<short-slug>.md (architecture, data model, components, build steps).`
+
+func (a *App) spawnClaude(tabID, workDir, sessionID, prompt, profileID, model string, mode string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	args := []string{
@@ -89,11 +94,24 @@ func (a *App) spawnClaude(tabID, workDir, sessionID, prompt, profileID, model st
 		"--verbose",
 	}
 
-	// Apply permission mode from effective config
+	// Conversation mode maps onto the CLI's permission modes. Plan uses Claude
+	// Code's native read-only planning mode and takes precedence over the
+	// configured permission mode (it is stricter). Brainstorm needs doc writes,
+	// so it uses acceptEdits + an instruction-level restriction to docs/.
 	permMode := a.effectivePermissionMode()
-	if permMode == "bypassPermissions" {
+	switch {
+	case mode == "plan":
+		args = append(args, "--permission-mode", "plan")
+	case mode == "brainstorm":
+		if permMode == "bypassPermissions" {
+			args = append(args, "--dangerously-skip-permissions")
+		} else {
+			args = append(args, "--permission-mode", "acceptEdits")
+		}
+		args = append(args, "--append-system-prompt", claudeBrainstormPrompt)
+	case permMode == "bypassPermissions":
 		args = append(args, "--dangerously-skip-permissions")
-	} else if permMode == "acceptEdits" {
+	case permMode == "acceptEdits":
 		args = append(args, "--permission-mode", "acceptEdits")
 	}
 

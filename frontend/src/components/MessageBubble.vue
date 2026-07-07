@@ -37,6 +37,9 @@ const timeStr = computed(() => {
   <div v-else-if="isUser" class="chat chat-end">
     <div class="chat-header text-xs opacity-50 mb-1">
       You
+      <span v-if="message.queued" class="badge badge-ghost badge-xs ml-1 gap-1">
+        <span class="loading loading-dots loading-xs"></span>queued
+      </span>
       <time class="ml-1">{{ timeStr }}</time>
     </div>
     <div

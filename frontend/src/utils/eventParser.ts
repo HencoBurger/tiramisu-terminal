@@ -100,6 +100,15 @@ export function parseSessionEvent(tabId: string, rawLine: string) {
   // assistant — complete message (also sent alongside stream_events)
   // Skip if we already have a streaming message (avoid duplicates)
   if (type === 'assistant' && outer.message?.content) {
+    // Run telemetry: each assistant event carries its API turn's token usage.
+    // Cache reads/writes still count as tokens sent to the provider.
+    const usage = outer.message.usage
+    if (usage) {
+      tab.statsSent = (tab.statsSent || 0) + (usage.input_tokens || 0)
+        + (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0)
+      tab.statsRecv = (tab.statsRecv || 0) + (usage.output_tokens || 0)
+    }
+
     const msgs = tab.messages
     const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null
 
@@ -221,6 +230,8 @@ export function parseSessionEvent(tabId: string, rawLine: string) {
         }
       }
     }
+
+    if (tab.runStartedAt) tab.runElapsedMs = Date.now() - tab.runStartedAt
 
     setTabStatus(tabId, 'done')
 

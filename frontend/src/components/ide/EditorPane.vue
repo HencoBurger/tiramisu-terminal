@@ -111,12 +111,21 @@ function disposeModel(path: string) {
   }
 }
 
+// Replace a live model's content in place (used when the file changed on disk and
+// the in-editor buffer is clean). setValue fires onDidChangeContent, so the parent
+// must update originalContents to the new value first to keep the file from being
+// marked dirty by the resulting update:content emit.
+function setModelValue(path: string, content: string) {
+  const model = models.get(path)
+  if (model && model.getValue() !== content) model.setValue(content)
+}
+
 // Re-measure after becoming visible (Monaco mis-sizes if created/shown while hidden).
 function layout() {
   editor?.layout()
 }
 
-defineExpose({ disposeModel, layout })
+defineExpose({ disposeModel, setModelValue, layout })
 
 onUnmounted(() => {
   if (resizeObserver) resizeObserver.disconnect()
