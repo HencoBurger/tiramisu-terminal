@@ -31,6 +31,8 @@ type TabConfig struct {
 	Model         string `json:"model"`
 	Provider      string `json:"provider,omitempty"`
 	WorkerModel   string `json:"workerModel,omitempty"`
+	ImageModel    string `json:"imageModel,omitempty"`
+	Effort        string `json:"effort,omitempty"`
 	Type          string `json:"type"`
 	// IDE tabs: the open file paths and which one was active, for restore.
 	OpenFiles  []string `json:"openFiles,omitempty"`

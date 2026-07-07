@@ -21,6 +21,8 @@ func TestTabConfigRoundTrip(t *testing.T) {
 		Model:         "opus",
 		Provider:      "openrouter",
 		WorkerModel:   "haiku",
+		ImageModel:    "sdxl",
+		Effort:        "high",
 		Type:          "ide",
 		OpenFiles:     []string{"a.go", "b.go"},
 		ActiveFile:    "b.go",

@@ -154,7 +154,7 @@ func (u *UI) newTabState(typ TabType, workDir, name string) *TabState {
 	if workDir == "" && u.session != nil {
 		workDir = u.session.DefaultWorkDir
 	}
-	return &TabState{
+	st := &TabState{
 		ID:      generateTabID(u.tabCounter),
 		Name:    name,
 		WorkDir: workDir,
@@ -162,6 +162,19 @@ func (u *UI) newTabState(typ TabType, workDir, name string) *TabState {
 		Type:    typ,
 		Status:  StatusIdle,
 	}
+	// New chat tabs inherit the active chat tab's provider/model setup, so a
+	// picked model carries over instead of resetting to the claude default.
+	if typ == "chat" {
+		if t := u.activeTab(); t != nil && t.State.Type == "chat" {
+			s := t.State
+			s.mu.Lock()
+			st.Provider, st.Model = s.Provider, s.Model
+			st.WorkerModel, st.ImageModel = s.WorkerModel, s.ImageModel
+			st.Effort = s.Effort
+			s.mu.Unlock()
+		}
+	}
+	return st
 }
 
 // addTab creates, mounts, and activates a new tab of the given type.
