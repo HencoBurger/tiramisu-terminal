@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"encoding/json"
@@ -11,10 +11,10 @@ import (
 )
 
 type StoredSession struct {
-	SessionID  string `json:"sessionId"`
-	ProjectDir string `json:"projectDir"`
-	FirstPrompt string `json:"firstPrompt"`
-	MessageCount int   `json:"messageCount"`
+	SessionID    string `json:"sessionId"`
+	ProjectDir   string `json:"projectDir"`
+	FirstPrompt  string `json:"firstPrompt"`
+	MessageCount int    `json:"messageCount"`
 	LastModified int64  `json:"lastModified"`
 }
 
@@ -125,15 +125,15 @@ func parseSessionFile(path, projectsDir string) *StoredSession {
 		ProjectDir:   projectDir,
 		FirstPrompt:  firstPrompt,
 		MessageCount: messageCount,
-		LastModified:  lastMod,
+		LastModified: lastMod,
 	}
 }
 
 // HistoryMessage represents a message from a stored session for the frontend.
 type HistoryMessage struct {
-	Role    string          `json:"role"`    // "user" or "assistant"
-	Content string          `json:"content"` // text content
-	Tools   []HistoryTool   `json:"tools"`   // tool uses (assistant) or tool results (user)
+	Role    string        `json:"role"`    // "user" or "assistant"
+	Content string        `json:"content"` // text content
+	Tools   []HistoryTool `json:"tools"`   // tool uses (assistant) or tool results (user)
 }
 
 type HistoryTool struct {

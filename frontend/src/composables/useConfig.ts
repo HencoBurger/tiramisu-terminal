@@ -4,8 +4,8 @@ import {
   SaveGlobalConfig,
   SaveWindowSession,
   SetWindowTitle,
-} from '../../wailsjs/go/main/App'
-import { main } from '../../wailsjs/go/models'
+} from '../../wailsjs/go/app/App'
+import { app } from '../../wailsjs/go/models'
 import type { GlobalConfig, WindowSession, TabConfig, EffectiveConfig } from '../types/session'
 
 const globalConfig = ref<GlobalConfig>({
@@ -65,7 +65,7 @@ export function useConfig() {
   async function saveGlobalConfig(c: GlobalConfig) {
     globalConfig.value = c
     document.documentElement.setAttribute('data-theme', effectiveConfig.value.theme)
-    await SaveGlobalConfig(new main.GlobalConfig(c))
+    await SaveGlobalConfig(new app.GlobalConfig(c))
   }
 
   function setWindowSession(session: WindowSession) {
@@ -76,7 +76,7 @@ export function useConfig() {
   async function saveWindowSession() {
     if (!windowSession.value) return
     try {
-      await SaveWindowSession(new main.WindowSession(windowSession.value))
+      await SaveWindowSession(new app.WindowSession(windowSession.value))
     } catch (e) {
       console.error('Failed to save window session:', e)
     }

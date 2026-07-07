@@ -2,7 +2,7 @@
 import { ref, computed, watch, nextTick } from 'vue'
 import type { AskRequest } from '../composables/useAsks'
 import { useAsks } from '../composables/useAsks'
-import { AgentAskUserReply } from '../../wailsjs/go/main/App'
+import { AgentAskUserReply } from '../../wailsjs/go/app/App'
 
 // Renders the exact questions/options the model supplied via the ask_user tool.
 // The Go agent loop is blocked until we reply, so answering (or skipping)

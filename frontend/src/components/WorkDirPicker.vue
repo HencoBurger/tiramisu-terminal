@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { OpenDirectoryDialog } from '../../wailsjs/go/main/App'
+import { OpenDirectoryDialog } from '../../wailsjs/go/app/App'
 
 const props = defineProps<{
   open: boolean

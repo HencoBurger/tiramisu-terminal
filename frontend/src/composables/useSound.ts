@@ -1,4 +1,4 @@
-import { PlaySound } from '../../wailsjs/go/main/App'
+import { PlaySound } from '../../wailsjs/go/app/App'
 
 const SOUNDS = ['ding', 'chime', 'pop'] as const
 export type SoundName = typeof SOUNDS[number]

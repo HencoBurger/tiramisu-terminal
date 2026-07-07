@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { ListWindowSessions, DeleteWindowSession } from '../../wailsjs/go/main/App'
+import { ListWindowSessions, DeleteWindowSession } from '../../wailsjs/go/app/App'
 import type { WindowSessionSummary } from '../types/session'
 
 const props = defineProps<{

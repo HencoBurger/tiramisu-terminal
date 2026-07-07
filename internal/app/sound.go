@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"embed"
@@ -13,7 +13,7 @@ import (
 // WebKitGTK refuses to play media served over the Wails asset scheme
 // (NotSupportedError), so HTML5 <audio> is unreliable here.
 
-//go:embed frontend/public/sounds/*.wav
+//go:embed sounds/*.wav
 var soundFS embed.FS
 
 type soundPlayer struct {
@@ -23,17 +23,17 @@ type soundPlayer struct {
 
 // Tried in order; first one found on PATH wins. All take the file path last.
 var soundPlayerCandidates = []soundPlayer{
-	{"pw-play", nil},               // PipeWire (Ubuntu 24.04 default)
-	{"paplay", nil},                // PulseAudio
-	{"aplay", []string{"-q"}},      // ALSA
+	{"pw-play", nil},          // PipeWire (Ubuntu 24.04 default)
+	{"paplay", nil},           // PulseAudio
+	{"aplay", []string{"-q"}}, // ALSA
 	{"canberra-gtk-play", []string{"-f"}},
 }
 
 var (
-	soundOnce   sync.Once
-	soundDir    string
+	soundOnce        sync.Once
+	soundDir         string
 	soundPlayerFound *soundPlayer
-	soundSetupErr error
+	soundSetupErr    error
 )
 
 func soundSetup() {
@@ -69,7 +69,7 @@ func (a *App) PlaySound(name string) error {
 	// Materialize the embedded wav to a temp file once.
 	path := filepath.Join(soundDir, name+".wav")
 	if _, err := os.Stat(path); err != nil {
-		data, err := soundFS.ReadFile("frontend/public/sounds/" + name + ".wav")
+		data, err := soundFS.ReadFile("sounds/" + name + ".wav")
 		if err != nil {
 			return err
 		}

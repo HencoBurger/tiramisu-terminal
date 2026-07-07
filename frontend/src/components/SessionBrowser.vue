@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import type { StoredSession } from '../types/session'
-import { ListClaudeSessions } from '../../wailsjs/go/main/App'
+import { ListClaudeSessions } from '../../wailsjs/go/app/App'
 
 const props = defineProps<{
   open: boolean

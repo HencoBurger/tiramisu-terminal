@@ -10,7 +10,7 @@ import {
   LoadWindowSession,
   LoadAgentSessionHistory,
   Notify,
-} from '../wailsjs/go/main/App'
+} from '../wailsjs/go/app/App'
 import { useTabs } from './composables/useTabs'
 import { useConfig } from './composables/useConfig'
 import { useSound } from './composables/useSound'

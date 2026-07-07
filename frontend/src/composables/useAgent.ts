@@ -9,7 +9,7 @@ import {
   DeleteProviderKey,
   LoadAgentSessionHistory,
   DeleteAgentHistory,
-} from '../../wailsjs/go/main/App'
+} from '../../wailsjs/go/app/App'
 
 // Thin wrapper over the native chat runtime bindings (mirrors useSession.ts for the
 // Claude path). Responses arrive asynchronously via the 'agent:event' Wails event.

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick } from 'vue'
 import { slashCommands, type SlashCommand } from '../types/slashCommands'
-import { GetClipboardImage } from '../../wailsjs/go/main/App'
+import { GetClipboardImage } from '../../wailsjs/go/app/App'
 
 const props = defineProps<{
   disabled?: boolean

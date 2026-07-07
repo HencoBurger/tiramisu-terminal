@@ -18,7 +18,7 @@ function ensureFileChangeListener() {
 
 <script lang="ts" setup>
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { ReadFile, WriteFile, ListDirectory, WatchEditorFiles } from '../../../wailsjs/go/main/App'
+import { ReadFile, WriteFile, ListDirectory, WatchEditorFiles } from '../../../wailsjs/go/app/App'
 import { useTabs } from '../../composables/useTabs'
 import { useConfig } from '../../composables/useConfig'
 import type { TabState } from '../../types/session'

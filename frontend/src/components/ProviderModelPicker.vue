@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import type { TabState } from '../types/session'
-import type { main } from '../../wailsjs/go/models'
+import type { app } from '../../wailsjs/go/models'
 import { useTabs } from '../composables/useTabs'
 import { useConfig } from '../composables/useConfig'
 import { useAgent } from '../composables/useAgent'
@@ -25,7 +25,7 @@ const providers = computed(() =>
     : ['claude', 'ollama', 'openrouter'],
 )
 
-const nativeModels = ref<main.ModelInfo[]>([])
+const nativeModels = ref<app.ModelInfo[]>([])
 const loading = ref(false)
 const loadError = ref('')
 

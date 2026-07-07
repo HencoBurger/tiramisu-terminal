@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 type Profile struct {
@@ -104,7 +103,14 @@ type EffectiveConfig struct {
 }
 
 type App struct {
-	ctx              context.Context
+	ctx context.Context
+	// Bus carries all domain→UI events (an exported field, not a method, so
+	// Wails' binding generator ignores it). UI hosts subscribe to it.
+	Bus *Bus
+	// OpenDirDialog is the host UI's directory picker, injected by each entry
+	// point (Wails runtime dialog / Fyne dialog). May be nil in headless use.
+	OpenDirDialog func() (string, error)
+
 	sessions         map[string]*ClaudeSession
 	sessMu           sync.RWMutex
 	agentSessions    map[string]*AgentSession
@@ -132,6 +138,7 @@ type App struct {
 
 func NewApp() *App {
 	return &App{
+		Bus:             NewBus(),
 		sessions:        make(map[string]*ClaudeSession),
 		agentSessions:   make(map[string]*AgentSession),
 		pendingPerms:    make(map[string]chan bool),
@@ -149,6 +156,12 @@ func (a *App) startup(ctx context.Context) {
 	a.migrateOldConfig()
 	a.cleanupOrphanScrollback()
 }
+
+// Startup and Shutdown expose the lifecycle hooks as package functions rather
+// than methods so UI hosts can call them without Wails binding them to the
+// frontend (Bind reflects every exported method on App).
+func Startup(a *App, ctx context.Context) { a.startup(ctx) }
+func Shutdown(a *App)                     { a.shutdown(context.Background()) }
 
 // cleanupOrphanScrollback removes persisted terminal scrollback files for tabs
 // that are no longer referenced by any saved window session. This reclaims disk
@@ -228,7 +241,7 @@ func (a *App) safeEmit(eventName string, data ...interface{}) {
 	if a.closing {
 		return
 	}
-	runtime.EventsEmit(a.ctx, eventName, data...)
+	a.Bus.Emit(eventName, data...)
 }
 
 func (a *App) shutdown(ctx context.Context) {
@@ -485,7 +498,7 @@ func (a *App) CreateWindowSession(name string) (WindowSession, error) {
 		return WindowSession{}, err
 	}
 	a.windowSession = &ws
-	runtime.WindowSetTitle(a.ctx, name)
+	a.safeEmit("window:set-title", name)
 	return ws, nil
 }
 
@@ -507,7 +520,7 @@ func (a *App) LoadWindowSession(id string) (WindowSession, error) {
 		return WindowSession{}, err
 	}
 	a.windowSession = &ws
-	runtime.WindowSetTitle(a.ctx, ws.Name)
+	a.safeEmit("window:set-title", ws.Name)
 	return ws, nil
 }
 
@@ -553,13 +566,14 @@ func (a *App) effectivePermissionMode() string {
 }
 
 func (a *App) OpenDirectoryDialog() (string, error) {
-	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "Select Working Directory",
-	})
+	if a.OpenDirDialog == nil {
+		return "", nil
+	}
+	return a.OpenDirDialog()
 }
 
 func (a *App) SetWindowTitle(title string) {
-	runtime.WindowSetTitle(a.ctx, title)
+	a.safeEmit("window:set-title", title)
 }
 
 func (a *App) GetHomeDir() (string, error) {

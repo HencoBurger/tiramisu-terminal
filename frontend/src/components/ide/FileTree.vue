@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import { ref } from 'vue'
-import { ListDirectory } from '../../../wailsjs/go/main/App'
+import { ListDirectory } from '../../../wailsjs/go/app/App'
 import { getFileIconUrl, getFolderIconUrl } from './fileIcons'
 
 interface FileEntry {

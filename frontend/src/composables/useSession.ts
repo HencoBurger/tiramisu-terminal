@@ -1,4 +1,4 @@
-import { SessionStart, SessionSend, SessionStop, GetSessionID, SessionResume } from '../../wailsjs/go/main/App'
+import { SessionStart, SessionSend, SessionStop, GetSessionID, SessionResume } from '../../wailsjs/go/app/App'
 
 export function useSession() {
   async function startSession(tabID: string, workDir: string, prompt: string, profileId = '', model = '', mode = 'build') {

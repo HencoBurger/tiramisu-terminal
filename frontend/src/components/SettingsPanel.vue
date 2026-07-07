@@ -4,7 +4,7 @@ import { useConfig } from '../composables/useConfig'
 import { useSound } from '../composables/useSound'
 import { useAgent } from '../composables/useAgent'
 import type { Profile } from '../types/session'
-import { OpenDirectoryDialog } from '../../wailsjs/go/main/App'
+import { OpenDirectoryDialog } from '../../wailsjs/go/app/App'
 
 const props = defineProps<{
   open: boolean

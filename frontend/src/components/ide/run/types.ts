@@ -1,4 +1,4 @@
-import type { main } from '../../../../wailsjs/go/models'
+import type { app } from '../../../../wailsjs/go/models'
 
 // One runnable thing surfaced as a gutter "play" glyph.
 export interface RunAction {
@@ -20,7 +20,7 @@ export interface ProviderContext {
   content: string // current editor text
   language: string // monaco language id (from guessLanguage)
   workDir: string // the IDE tab's root working dir
-  listDir: (path: string) => Promise<main.FileEntry[]> // = ListDirectory
+  listDir: (path: string) => Promise<app.FileEntry[]> // = ListDirectory
 }
 
 export interface RunProvider {
