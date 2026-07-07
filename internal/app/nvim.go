@@ -65,6 +65,17 @@ func DialNvim(socket string, onBuf func(event, file string, modified bool)) (*Nv
 	}
 
 	c := &NvimClient{v: v}
+
+	// Bind Ctrl+S to save in normal/insert/visual modes. The terminal passes
+	// Ctrl+S through to nvim (raw mode), but nvim has no default mapping for it.
+	const keymaps = `
+pcall(function()
+  vim.keymap.set({'n','i','v'}, '<C-s>', '<cmd>write<cr>', {silent=true})
+end)
+return true`
+	var kok bool
+	_ = v.ExecLua(keymaps, &kok)
+
 	if onBuf != nil {
 		if err := v.RegisterHandler("tiramisu_buf", func(event, file string, modified bool) {
 			onBuf(event, file, modified)

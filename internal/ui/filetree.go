@@ -2,6 +2,8 @@ package ui
 
 import (
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -32,10 +34,18 @@ func (u *UI) newFileTree(root string, onOpen func(path string)) *widget.Tree {
 		return ids
 	}
 	create := func(branch bool) fyne.CanvasObject {
-		return widget.NewLabel("placeholder-name")
+		img := canvas.NewImageFromResource(nil)
+		img.FillMode = canvas.ImageFillContain
+		img.SetMinSize(fyne.NewSize(16, 16))
+		return container.NewHBox(img, widget.NewLabel("placeholder-name"))
 	}
 	update := func(id widget.TreeNodeID, branch bool, o fyne.CanvasObject) {
-		o.(*widget.Label).SetText(baseName(id))
+		row := o.(*fyne.Container)
+		img := row.Objects[0].(*canvas.Image)
+		lbl := row.Objects[1].(*widget.Label)
+		lbl.SetText(baseName(id))
+		img.Resource = nodeIcon(baseName(id), branch)
+		img.Refresh()
 	}
 	tree := widget.NewTree(childUIDs, isBranch, create, update)
 	tree.OnSelected = func(id widget.TreeNodeID) {
