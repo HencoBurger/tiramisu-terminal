@@ -55,6 +55,10 @@ type UI struct {
 
 	saveTimer *time.Timer
 
+	// installedShortcuts records what installShortcuts registered so
+	// reinstallShortcuts can remove exactly those objects on rebind.
+	installedShortcuts []fyne.Shortcut
+
 	// dirCache memoizes path→isDir for the IDE file tree.
 	dirCache map[string]bool
 

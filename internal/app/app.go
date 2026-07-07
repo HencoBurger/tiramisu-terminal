@@ -73,6 +73,9 @@ type GlobalConfig struct {
 	// Max model→tools rounds per native agent run before the harness asks the
 	// model to wrap up (0 = default).
 	MaxAgentRounds int `json:"maxAgentRounds"`
+	// Keybindings overrides app-level shortcuts per action name (e.g.
+	// "close-tab": "ctrl+shift+w"); absent actions use the built-in default.
+	Keybindings map[string]string `json:"keybindings,omitempty"`
 }
 
 // WindowSession holds per-window state.

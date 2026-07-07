@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"fmt"
 	"strconv"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -67,9 +69,25 @@ func (u *UI) showSettings() {
 	)
 	secrets := container.NewVBox(keyEntry, keyClear)
 
+	// Hotkeys: one entry per action, prefilled with the effective binding.
+	bindings := effectiveKeybindings(cfg.Keybindings)
+	keyEntries := map[string]*widget.Entry{}
+	hkRows := make([]formRow, 0, len(keybindActions))
+	for _, action := range keybindActions {
+		e := widget.NewEntry()
+		e.SetText(bindings[action])
+		keyEntries[action] = e
+		hkRows = append(hkRows, formRow{action, e})
+	}
+	hotkeys := labeledForm(hkRows...)
+	hkHint := widget.NewLabel("Prefer ctrl+shift+<key> — focused terminals eat plain ctrl chords.")
+	hkHint.Wrapping = fyne.TextWrapWord
+	hotkeys.Add(hkHint)
+
 	tabs := container.NewAppTabs(
 		container.NewTabItem("General", general),
 		container.NewTabItem("Limits", limits),
+		container.NewTabItem("Hotkeys", hotkeys),
 		container.NewTabItem("Providers", secrets),
 	)
 	if session := u.sessionOverridesTab(); session != nil {
@@ -79,6 +97,34 @@ func (u *UI) showSettings() {
 	d := dialog.NewCustomConfirm("Settings", "Save", "Cancel", tabs, func(ok bool) {
 		if !ok {
 			return
+		}
+		// Validate every hotkey (default applies when blank), reject clashes.
+		newBinds := map[string]string{}
+		seen := map[string]string{}
+		for _, action := range keybindActions {
+			spec := strings.TrimSpace(keyEntries[action].Text)
+			if spec == "" {
+				spec = defaultKeybindings[action]
+			}
+			chord, err := parseChord(spec)
+			if err != nil {
+				dialog.ShowError(fmt.Errorf("hotkey %s: %v", action, err), u.win)
+				return
+			}
+			canon := chordString(chord)
+			if other, dup := seen[canon]; dup {
+				dialog.ShowError(fmt.Errorf("hotkey clash: %s and %s are both %s", other, action, canon), u.win)
+				return
+			}
+			seen[canon] = action
+			if canon != defaultKeybindings[action] {
+				newBinds[action] = canon
+			}
+		}
+		if len(newBinds) > 0 {
+			cfg.Keybindings = newBinds
+		} else {
+			cfg.Keybindings = nil
 		}
 		cfg.DefaultSound = soundSel.Selected
 		cfg.PermissionMode = permSel.Selected
@@ -92,6 +138,7 @@ func (u *UI) showSettings() {
 			dialog.ShowError(err, u.win)
 			return
 		}
+		u.reinstallShortcuts()
 		if k := keyEntry.Text; k != "" {
 			_ = u.app.SetProviderKey("openrouter", k)
 		}

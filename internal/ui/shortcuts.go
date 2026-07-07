@@ -5,39 +5,76 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 )
 
+// actionHandlers maps keybinding action names (see defaultKeybindings) to
+// their implementations. Split-pane actions no-op on non-terminal tabs.
+func (u *UI) actionHandlers() map[string]func() {
+	return map[string]func(){
+		"new-tab": func() { u.addTab("chat", "", "") },
+		"close-tab": func() {
+			if t := u.activeTab(); t != nil {
+				u.closeActive()
+			}
+		},
+		"next-tab":       func() { u.cycleTab(1) },
+		"prev-tab":       func() { u.cycleTab(-1) },
+		"switch-session": func() { u.showSessionSwitcher() },
+		"split-right":    func() { u.splitActivePane(true) },
+		"split-down":     func() { u.splitActivePane(false) },
+		"close-pane":     func() { u.closeActivePane() },
+	}
+}
+
 // installShortcuts registers the app-level keyboard shortcuts on the window
-// canvas. When a terminal/nvim pane holds focus, plain Ctrl+W / Ctrl+Tab are
-// consumed by that widget (it needs them), so the app-level bindings use the
-// Ctrl+Shift variants; Ctrl+T and Ctrl+1..9 stay plain since no pane needs them.
+// canvas, from defaultKeybindings merged with the config's Keybindings. When a
+// terminal/nvim pane holds focus, plain Ctrl+W / Ctrl+Tab are consumed by that
+// widget (it needs them), so pane-adjacent bindings default to Ctrl+Shift.
 func (u *UI) installShortcuts() {
 	c := u.win.Canvas()
+	handlers := u.actionHandlers()
+	bindings := effectiveKeybindings(u.app.GetGlobalConfig().Keybindings)
 
-	add := func(key fyne.KeyName, mod fyne.KeyModifier, fn func()) {
-		c.AddShortcut(&desktop.CustomShortcut{KeyName: key, Modifier: mod},
-			func(fyne.Shortcut) { fn() })
+	for action, spec := range bindings {
+		fn, ok := handlers[action]
+		if !ok {
+			continue
+		}
+		chord, err := parseChord(spec)
+		if err != nil {
+			debugf("keybind %s = %q: %v", action, spec, err)
+			continue
+		}
+		sc := &desktop.CustomShortcut{KeyName: chord.Key, Modifier: chord.Mod}
+		f := fn
+		c.AddShortcut(sc, func(fyne.Shortcut) { f() })
+		u.installedShortcuts = append(u.installedShortcuts, sc)
 	}
 
-	ctrl := fyne.KeyModifierControl
-	ctrlShift := fyne.KeyModifierControl | fyne.KeyModifierShift
-
-	add(fyne.KeyT, ctrl, func() { u.addTab("chat", "", "") })
-	// Close: plain for chat tabs, Shift for panes that eat Ctrl+W.
-	add(fyne.KeyW, ctrlShift, func() {
-		if t := u.activeTab(); t != nil {
-			u.closeActive()
-		}
-	})
-	add(fyne.KeyTab, ctrl, func() { u.cycleTab(1) })
-	add(fyne.KeyTab, ctrlShift, func() { u.cycleTab(-1) })
-	add(fyne.KeyS, ctrlShift, func() { u.showSessionSwitcher() })
-
-	// Ctrl+1..9 jump to tab N.
+	// Ctrl+1..9 jump to tab N (fixed bindings).
 	keys := []fyne.KeyName{fyne.Key1, fyne.Key2, fyne.Key3, fyne.Key4, fyne.Key5, fyne.Key6, fyne.Key7, fyne.Key8, fyne.Key9}
 	for i, k := range keys {
 		idx := i
-		add(k, ctrl, func() { u.setActive(idx) })
+		sc := &desktop.CustomShortcut{KeyName: k, Modifier: fyne.KeyModifierControl}
+		c.AddShortcut(sc, func(fyne.Shortcut) { u.setActive(idx) })
+		u.installedShortcuts = append(u.installedShortcuts, sc)
 	}
 }
+
+// reinstallShortcuts swaps to the current config's bindings: it removes exactly
+// the shortcut objects recorded at install time (never re-derived chords), then
+// installs fresh. UI-goroutine only (settings save).
+func (u *UI) reinstallShortcuts() {
+	c := u.win.Canvas()
+	for _, sc := range u.installedShortcuts {
+		c.RemoveShortcut(sc)
+	}
+	u.installedShortcuts = nil
+	u.installShortcuts()
+}
+
+// splitActivePane / closeActivePane act on the focused terminal tab's panes.
+// Stubs until split panes land; bound to keys already so rebinding works.
+func (u *UI) splitActivePane(horizontal bool) {}
+func (u *UI) closeActivePane()                {}
 
 // closeActive closes the currently active tab.
 func (u *UI) closeActive() {
