@@ -55,6 +55,9 @@ func (u *UI) showSettings() {
 		keyEntry.SetPlaceHolder("OpenRouter API key (not set)")
 	})
 
+	plainChat := widget.NewCheck("Selectable chat text by default (plain rendering; per-message toggle flips to styled)", nil)
+	plainChat.SetChecked(cfg.PlainChatText)
+
 	pasteWarn := widget.NewCheck("Warn before multiline terminal pastes", nil)
 	pasteWarn.SetChecked(!cfg.DisablePasteWarning)
 	termNotify := widget.NewCheck("Notify when long terminal commands finish", nil)
@@ -67,6 +70,7 @@ func (u *UI) showSettings() {
 		formRow{"Custom instructions", customInstr},
 	)
 	general.Add(disableThinking)
+	general.Add(plainChat)
 	general.Add(pasteWarn)
 	general.Add(termNotify)
 
@@ -210,6 +214,7 @@ func (u *UI) showSettings() {
 		cfg.PermissionMode = permSel.Selected
 		cfg.OllamaBaseURL = ollama.Text
 		cfg.DisableThinking = disableThinking.Checked
+		cfg.PlainChatText = plainChat.Checked
 		cfg.DisablePasteWarning = !pasteWarn.Checked
 		cfg.DisableTermNotify = !termNotify.Checked
 		cfg.CustomInstructions = customInstr.Text

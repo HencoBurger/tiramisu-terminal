@@ -89,6 +89,10 @@ type GlobalConfig struct {
 	// .tiramisu toolset (manifests + scripts + instructions.md). App-level on
 	// purpose: trust must never travel inside the repo it vouches for.
 	TrustedProjectTools map[string]string `json:"trustedProjectTools,omitempty"`
+	// PlainChatText renders chat prose as selectable plain text by default
+	// (Fyne's styled RichText cannot be selected); the per-message toggle
+	// then flips into the styled view instead.
+	PlainChatText bool `json:"plainChatText,omitempty"`
 }
 
 // ShellProfile is a named terminal command, e.g. {"fish", "fish"} or

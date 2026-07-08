@@ -205,7 +205,7 @@ func (c *chatPanel) refresh() {
 	label := c.assistantLabel()
 	// Append views for new messages.
 	for i := len(c.views); i < len(msgs); i++ {
-		v := newMsgView(msgs[i], label)
+		v := newMsgView(msgs[i], label, c.ui.app.GetGlobalConfig().PlainChatText)
 		c.views = append(c.views, v)
 		c.list.Add(v.object())
 	}

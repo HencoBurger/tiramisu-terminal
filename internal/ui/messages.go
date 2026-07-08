@@ -31,8 +31,8 @@ type msgView struct {
 	plain bool // render prose as selectable plain text instead of RichText
 }
 
-func newMsgView(m *ChatMessage, assistantLabel string) *msgView {
-	v := &msgView{msg: m, label: assistantLabel}
+func newMsgView(m *ChatMessage, assistantLabel string, plainDefault bool) *msgView {
+	v := &msgView{msg: m, label: assistantLabel, plain: plainDefault}
 	v.body = container.NewVBox()
 
 	header := widget.NewLabelWithStyle(roleName(m, assistantLabel), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -45,17 +45,20 @@ func newMsgView(m *ChatMessage, assistantLabel string) *msgView {
 	})
 	copyBtn.Importance = widget.LowImportance
 	var selBtn *widget.Button
-	selBtn = widget.NewButtonWithIcon("", theme.DocumentIcon(), func() {
-		v.plain = !v.plain
+	styleBtn := func() {
 		if v.plain {
 			selBtn.Importance = widget.HighImportance
 		} else {
 			selBtn.Importance = widget.LowImportance
 		}
 		selBtn.Refresh()
+	}
+	selBtn = widget.NewButtonWithIcon("", theme.DocumentIcon(), func() {
+		v.plain = !v.plain
+		styleBtn()
 		v.update()
 	})
-	selBtn.Importance = widget.LowImportance
+	styleBtn()
 	headerRow := container.NewBorder(nil, nil, header, container.NewHBox(selBtn, copyBtn))
 	inner := container.NewPadded(container.NewVBox(headerRow, v.body))
 
