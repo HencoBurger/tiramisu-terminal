@@ -85,6 +85,10 @@ type GlobalConfig struct {
 	// Negative flags so the zero value keeps both features enabled.
 	DisablePasteWarning bool `json:"disablePasteWarning,omitempty"`
 	DisableTermNotify   bool `json:"disableTermNotify,omitempty"`
+	// TrustedProjectTools maps canonical workdir → sha256 of the approved
+	// .tiramisu toolset (manifests + scripts + instructions.md). App-level on
+	// purpose: trust must never travel inside the repo it vouches for.
+	TrustedProjectTools map[string]string `json:"trustedProjectTools,omitempty"`
 }
 
 // ShellProfile is a named terminal command, e.g. {"fish", "fish"} or
@@ -145,6 +149,14 @@ type App struct {
 	termMu           sync.RWMutex
 	globalConfig     GlobalConfig
 	globalConfigPath string
+	// configMu guards globalConfig writes from agent goroutines (the trust
+	// helpers in projecttools.go — UI writes stay on the UI thread).
+	configMu sync.Mutex
+	// declinedToolsets remembers denied project-tool trust prompts for this
+	// app run (key: canonicalWorkDir+"\x00"+hash) so a denial doesn't
+	// re-prompt on every message.
+	declinedToolsets map[string]bool
+	declinedMu       sync.Mutex
 	windowSession    *WindowSession
 	closing          bool
 	closingMu        sync.RWMutex

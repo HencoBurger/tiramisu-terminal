@@ -27,7 +27,10 @@ type Tool struct {
 	Parameters   map[string]interface{} // JSON schema
 	Mutating     bool
 	Summarizable bool // if true, oversized output is summarized (not truncated) before returning
-	Run          func(ctx context.Context, workDir string, args map[string]interface{}) (string, error)
+	// Exec marks tools that run arbitrary project-defined code (self-made
+	// project tools): permission-gated like bash even in acceptEdits mode.
+	Exec bool
+	Run  func(ctx context.Context, workDir string, args map[string]interface{}) (string, error)
 }
 
 var (
