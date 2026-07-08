@@ -83,6 +83,7 @@ type chanFX struct {
 }
 
 func (c *chanFX) permission(reqID, tool, input string) {}
+func (c *chanFX) trust(reqID, summary string)          {}
 func (c *chanFX) ask(reqID, payload string)            {}
 func (c *chanFX) clearPrompts()                        {}
 func (c *chanFX) finished(s SessionStatus) {

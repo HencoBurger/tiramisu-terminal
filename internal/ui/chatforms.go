@@ -32,6 +32,28 @@ func (c *chatPanel) showPermissionForm(reqID, tool, input string) {
 	c.formArea.Refresh()
 }
 
+// showTrustForm renders the project-tools trust gate — a one-time approval
+// for a repo's .tiramisu toolset, distinct from per-call permissions.
+func (c *chatPanel) showTrustForm(reqID, summary string) {
+	c.formArea.RemoveAll()
+
+	title := widget.NewLabelWithStyle("Trust project tools?", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	body := widget.NewLabel(summary)
+	body.Wrapping = fyne.TextWrapWord
+	trust := widget.NewButtonWithIcon("Trust", theme.ConfirmIcon(), func() {
+		c.ui.app.AgentPermissionDecision(reqID, true)
+		c.clearPrompts()
+	})
+	trust.Importance = widget.HighImportance
+	notNow := widget.NewButtonWithIcon("Not now", theme.CancelIcon(), func() {
+		c.ui.app.AgentPermissionDecision(reqID, false)
+		c.clearPrompts()
+	})
+	card := container.NewVBox(title, body, container.NewHBox(trust, notNow))
+	c.formArea.Add(framed(card, theme.Color(theme.ColorNamePrimary)))
+	c.formArea.Refresh()
+}
+
 type askQuestion struct {
 	Question string   `json:"question"`
 	Options  []string `json:"options"`

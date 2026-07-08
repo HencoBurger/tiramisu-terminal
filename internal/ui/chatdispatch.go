@@ -2,6 +2,7 @@ package ui
 
 import (
 	"strconv"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/dialog"
@@ -187,6 +188,25 @@ func (c *chatPanel) onCommand(action string) {
 		c.showStatus()
 	case "help":
 		c.showHelp()
+	case "tools":
+		infos := c.ui.app.ListProjectTools(c.tab.WorkDir)
+		if len(infos) == 0 {
+			c.systemNote("No project tools. The AI can create them with save_tool; they live in .tiramisu/tools/.")
+			return
+		}
+		var b strings.Builder
+		b.WriteString("Project tools (.tiramisu/tools):\n")
+		for _, ti := range infos {
+			switch {
+			case ti.Err != "":
+				b.WriteString("- ⚠ " + ti.Err + "\n")
+			case ti.Trusted:
+				b.WriteString("- `" + ti.Name + "` — " + ti.Description + "\n")
+			default:
+				b.WriteString("- `" + ti.Name + "` — " + ti.Description + " (untrusted)\n")
+			}
+		}
+		c.systemNote(strings.TrimRight(b.String(), "\n"))
 	case "compact":
 		if c.tab.Provider == "" || c.tab.Provider == "claude" {
 			c.systemNote("Claude tabs compact automatically; the CLI doesn't expose /compact in stream mode. Use /clear to reset.")

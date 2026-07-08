@@ -11,6 +11,7 @@ import (
 // tests use a recorder.
 type chatEffects interface {
 	permission(reqID, tool, input string)
+	trust(reqID, summary string) // project-tools trust prompt
 	ask(reqID, payload string)
 	finished(status SessionStatus) // "done" or "error"
 	clearPrompts()
@@ -143,6 +144,9 @@ func applyAgentEvent(t *TabState, ev app.AgentEvent, fx chatEffects) bool {
 
 	case "permission_request":
 		fx.permission(ev.ReqID, ev.ToolName, ev.ToolInput)
+
+	case "project_trust_request":
+		fx.trust(ev.ReqID, ev.Text)
 
 	case "ask_user":
 		// Only surface if it parses to at least one question.

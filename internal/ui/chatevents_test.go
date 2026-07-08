@@ -15,6 +15,7 @@ type recordFX struct {
 }
 
 func (r *recordFX) permission(reqID, tool, input string) { r.perms = append(r.perms, tool) }
+func (r *recordFX) trust(reqID, summary string)          {}
 func (r *recordFX) ask(reqID, payload string)            { r.asks = append(r.asks, payload) }
 func (r *recordFX) finished(s SessionStatus)             { r.done = append(r.done, s) }
 func (r *recordFX) clearPrompts()                        { r.cleared++ }

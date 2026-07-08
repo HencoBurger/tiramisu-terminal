@@ -357,6 +357,9 @@ func easeCount(disp, target float64) float64 {
 func (c *chatPanel) permission(reqID, tool, input string) {
 	c.ui.do(func() { c.showPermissionForm(reqID, tool, input) })
 }
+func (c *chatPanel) trust(reqID, summary string) {
+	c.ui.do(func() { c.showTrustForm(reqID, summary) })
+}
 func (c *chatPanel) ask(reqID, payload string) {
 	c.ui.do(func() { c.showAskForm(reqID, payload) })
 }

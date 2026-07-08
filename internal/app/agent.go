@@ -49,7 +49,25 @@ Reading web content:
 - To read a website or online docs, use fetch_url (it returns clean text), NOT curl/wget in bash (which dump raw HTML and overflow the context).
 - For any large read or open-ended research (a whole site, scanning many files), prefer delegate: it runs a worker agent that does the bulk reading in its own context and returns only the distilled findings, keeping your context lean. Don't pull large content into your own context just to skim it.
 
+Self-made tools:
+- When you need a repeatable capability the built-in tools lack, write a small script and register it with save_tool — it becomes a first-class tool call in this project's future runs. Prefer one well-described saved tool over re-pasting the same bash one-liners.
+- Use .tiramisu/scratch/ in the working directory for temp files and experiments; it is gitignored and yours to mess up.
+
 Answer in clear Markdown with fenced code blocks. When the task is complete, give a short summary of what you changed.`
+
+// projectPromptSection renders the per-run system-prompt addendum for a
+// trusted .tiramisu toolset. Tool names only — full descriptions already
+// travel in every request via the tool schemas.
+func projectPromptSection(ts *ProjectToolset, names []string) string {
+	var b strings.Builder
+	if len(names) > 0 {
+		b.WriteString("\n\n## Project tools\nThis project defines extra tools, available as normal tool calls: " + strings.Join(names, ", ") + ".")
+	}
+	if ts.Instructions != "" {
+		b.WriteString("\n\n## Project instructions\n" + ts.Instructions)
+	}
+	return b.String()
+}
 
 const subAgentSystemPrompt = `You are a focused worker agent. Complete the single task you are given using read_file, list_directory, glob, grep, write_file, edit_file, bash, and fetch_url (use fetch_url to read websites/docs, never curl; use grep/glob to locate code).
 
@@ -146,6 +164,9 @@ type AgentSession struct {
 	worker bool
 	// workerID identifies this sub-agent in worker_* events (see AgentEvent).
 	workerID string
+	// projectToolNames records which tools came from .tiramisu, for the
+	// plan/brainstorm refusal message (they're stripped there).
+	projectToolNames map[string]bool
 	// Mode is the conversation mode: "build" (default — full tools), "plan"
 	// (read-only) or "brainstorm" (read-only plus update_doc for docs/). The
 	// restriction applies to the whole run, workers included.
@@ -455,7 +476,7 @@ func (a *App) runAgent(ctx context.Context, session *AgentSession) {
 	// ask_user (workers get neither of the last two — they run autonomously).
 	// Plan mode strips every mutating tool; brainstorm mode does the same but
 	// keeps update_doc, which is hard-scoped to the docs/ folder.
-	tools := append(defaultTools(), updateDocTool(), a.delegateTool(session), a.askUserTool(session))
+	tools := append(defaultTools(), updateDocTool(), a.delegateTool(session), a.askUserTool(session), a.saveToolTool(session))
 	switch session.Mode {
 	case "plan":
 		tools = readOnlyTools(tools)
@@ -469,6 +490,33 @@ func (a *App) runAgent(ctx context.Context, session *AgentSession) {
 	}
 	if session.VideoModel != "" {
 		tools = append(tools, a.videoGenTool(session))
+	}
+	// Project tools (.tiramisu): trust-gated (may block on a prompt — we're
+	// in the run goroutine), registered in build mode only; the system turn
+	// is patched with the project section since it was built before trust
+	// resolved.
+	if ts := a.resolveProjectToolset(ctx, session); ts != nil {
+		names := make([]string, 0, len(ts.Tools))
+		session.projectToolNames = map[string]bool{}
+		for _, m := range ts.Tools {
+			names = append(names, m.Name)
+			session.projectToolNames[m.Name] = true
+			if session.Mode != "plan" && session.Mode != "brainstorm" {
+				tools = append(tools, projectTool(m))
+			}
+		}
+		session.mu.Lock()
+		if len(session.history) > 0 && session.history[0].Role == "system" {
+			session.history[0].Content += projectPromptSection(ts, names)
+		}
+		session.mu.Unlock()
+		if len(names) > 0 {
+			a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice",
+				Text: fmt.Sprintf("Loaded %d project tool(s) from .tiramisu/tools: %s", len(names), strings.Join(names, ", "))})
+		}
+		for _, e := range ts.Errors {
+			a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice", Text: "Project tool skipped — " + e})
+		}
 	}
 	err := a.agentLoop(ctx, session, session.Provider, session.Model, tools, true)
 
@@ -948,6 +996,11 @@ func (a *App) agentStreamCallbacks(tabID string, emittedTool map[int]string) (St
 func (a *App) executeTool(ctx context.Context, session *AgentSession, tools []Tool, tc ToolCall) string {
 	tool := findTool(tools, tc.Function.Name)
 	if tool == nil {
+		// Project tools are stripped in plan/brainstorm (they run project-
+		// defined scripts) — explain rather than "unknown tool".
+		if session.projectToolNames[tc.Function.Name] {
+			return "Refused: project tools are disabled in " + session.Mode + " mode (they run project-defined scripts). Available again in build mode."
+		}
 		// In plan/brainstorm mode the mutating tools aren't in the set at all —
 		// tell the model why, so it adapts instead of retrying the call.
 		if mutatingToolNames[tc.Function.Name] {
@@ -1552,7 +1605,9 @@ func (a *App) checkPermission(ctx context.Context, session *AgentSession, tool *
 	case "bypassPermissions":
 		return true
 	case "acceptEdits":
-		if tool.Name != "bash" {
+		// Exec tools run arbitrary project-defined code — they must prompt
+		// exactly like bash even when edits are auto-approved.
+		if tool.Name != "bash" && !tool.Exec {
 			return true
 		}
 	}
@@ -1569,6 +1624,32 @@ func (a *App) promptPermission(ctx context.Context, session *AgentSession, toolN
 
 	a.safeEmit("agent:event", session.TabID, AgentEvent{
 		Type: "permission_request", ReqID: reqID, ToolName: toolName, ToolInput: argsJSON,
+	})
+
+	select {
+	case ok := <-ch:
+		return ok
+	case <-ctx.Done():
+		a.permMu.Lock()
+		delete(a.pendingPerms, reqID)
+		a.permMu.Unlock()
+		return false
+	}
+}
+
+// promptProjectTrust blocks on a project-tool trust decision. Same pending-
+// channel plumbing as promptPermission (resolved by AgentPermissionDecision)
+// with a dedicated event type so the UI renders trust copy, not a per-call
+// permission card.
+func (a *App) promptProjectTrust(ctx context.Context, session *AgentSession, summary string) bool {
+	reqID := uuid.NewString()
+	ch := make(chan bool, 1)
+	a.permMu.Lock()
+	a.pendingPerms[reqID] = ch
+	a.permMu.Unlock()
+
+	a.safeEmit("agent:event", session.TabID, AgentEvent{
+		Type: "project_trust_request", ReqID: reqID, Text: summary,
 	})
 
 	select {
