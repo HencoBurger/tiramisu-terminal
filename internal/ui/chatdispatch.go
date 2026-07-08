@@ -345,7 +345,7 @@ func (c *chatPanel) restoreHistory() {
 	}
 	var prompts []string
 	for _, m := range msgs {
-		cm := &ChatMessage{Role: m.Role, Content: m.Content}
+		cm := &ChatMessage{Role: m.Role, Content: m.Content, Images: m.Images, Videos: m.Videos}
 		for _, tl := range m.Tools {
 			cm.Tools = append(cm.Tools, ToolUse{ID: tl.ID, Name: tl.Name, Input: tl.Input, Output: tl.Output, HasOut: tl.Output != ""})
 		}

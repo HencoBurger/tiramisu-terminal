@@ -134,6 +134,10 @@ type HistoryMessage struct {
 	Role    string        `json:"role"`    // "user" or "assistant"
 	Content string        `json:"content"` // text content
 	Tools   []HistoryTool `json:"tools"`   // tool uses (assistant) or tool results (user)
+	// Images: user attachments (data URLs) or generated-image file paths;
+	// Videos: generated-video file paths. Restored into the chat flow.
+	Images []string `json:"images,omitempty"`
+	Videos []string `json:"videos,omitempty"`
 }
 
 type HistoryTool struct {

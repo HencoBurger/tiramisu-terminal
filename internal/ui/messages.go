@@ -26,8 +26,9 @@ type msgView struct {
 	msg   *ChatMessage
 	label string
 
-	root *fyne.Container
-	body *fyne.Container
+	root  *fyne.Container
+	body  *fyne.Container
+	plain bool // render prose as selectable plain text instead of RichText
 }
 
 func newMsgView(m *ChatMessage, assistantLabel string) *msgView {
@@ -37,12 +38,25 @@ func newMsgView(m *ChatMessage, assistantLabel string) *msgView {
 	header := widget.NewLabelWithStyle(roleName(m, assistantLabel), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	header.Importance = roleImportance(m.Role)
 	// Formatted markdown (RichText) is not selectable, so every card carries a
-	// copy-message button instead.
+	// copy-message button plus a select-text toggle that re-renders the prose
+	// as selectable plain text (drag to select a word, Ctrl+C).
 	copyBtn := widget.NewButtonWithIcon("", theme.ContentCopyIcon(), func() {
 		fyne.CurrentApp().Clipboard().SetContent(v.msg.Content)
 	})
 	copyBtn.Importance = widget.LowImportance
-	headerRow := container.NewBorder(nil, nil, header, copyBtn)
+	var selBtn *widget.Button
+	selBtn = widget.NewButtonWithIcon("", theme.DocumentIcon(), func() {
+		v.plain = !v.plain
+		if v.plain {
+			selBtn.Importance = widget.HighImportance
+		} else {
+			selBtn.Importance = widget.LowImportance
+		}
+		selBtn.Refresh()
+		v.update()
+	})
+	selBtn.Importance = widget.LowImportance
+	headerRow := container.NewBorder(nil, nil, header, container.NewHBox(selBtn, copyBtn))
 	inner := container.NewPadded(container.NewVBox(headerRow, v.body))
 
 	accent := canvas.NewRectangle(roleAccent(m.Role))
@@ -83,9 +97,9 @@ func (v *msgView) update() {
 			case blk.code:
 				v.body.Add(codeBlock(blk.text))
 			case strings.TrimSpace(blk.text) == "":
-			case m.Role == "assistant" && blk.table:
+			case m.Role == "assistant" && !v.plain && blk.table:
 				v.body.Add(mdTable(blk.text))
-			case m.Role == "assistant":
+			case m.Role == "assistant" && !v.plain:
 				v.body.Add(mdRichText(blk.text))
 			default:
 				v.body.Add(selectableLabel(blk.text, false))

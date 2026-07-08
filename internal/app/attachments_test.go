@@ -43,3 +43,27 @@ func TestAnnotateAttachmentsNoImages(t *testing.T) {
 		t.Errorf("content must be untouched without images: %q", turn.Content)
 	}
 }
+
+func TestExtractSavedPaths(t *testing.T) {
+	dir := t.TempDir()
+	p1 := filepath.Join(dir, "img-1.png")
+	p2 := filepath.Join(dir, "img-2.png")
+	_ = os.WriteFile(p1, []byte("x"), 0644)
+	_ = os.WriteFile(p2, []byte("x"), 0644)
+
+	out := "Image saved to " + p1 + ", " + p2 + " and already displayed to the user.\nModel note: nice"
+	got := extractSavedPaths(out, "Image saved to ")
+	if len(got) != 2 || got[0] != p1 || got[1] != p2 {
+		t.Fatalf("got %v", got)
+	}
+	// Deleted files are dropped.
+	_ = os.Remove(p2)
+	got = extractSavedPaths(out, "Image saved to ")
+	if len(got) != 1 || got[0] != p1 {
+		t.Fatalf("deleted file should be dropped: %v", got)
+	}
+	// Non-matching output yields nothing.
+	if got := extractSavedPaths("Refused.", "Image saved to "); got != nil {
+		t.Fatalf("want nil, got %v", got)
+	}
+}

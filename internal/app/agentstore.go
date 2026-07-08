@@ -79,10 +79,11 @@ func (a *App) LoadAgentSessionHistory(tabID string) ([]HistoryMessage, error) {
 	}
 	var out []HistoryMessage
 	toolByID := map[string]*HistoryTool{}
+	toolMsg := map[string]*HistoryMessage{}
 	for _, turn := range history {
 		switch turn.Role {
 		case "user":
-			out = append(out, HistoryMessage{Role: "user", Content: turn.Content})
+			out = append(out, HistoryMessage{Role: "user", Content: turn.Content, Images: turn.Images})
 		case "assistant":
 			msg := HistoryMessage{Role: "assistant", Content: turn.Content}
 			for _, tc := range turn.ToolCalls {
@@ -92,12 +93,46 @@ func (a *App) LoadAgentSessionHistory(tabID string) ([]HistoryMessage, error) {
 			last := &out[len(out)-1]
 			for i := range last.Tools {
 				toolByID[last.Tools[i].ID] = &last.Tools[i]
+				toolMsg[last.Tools[i].ID] = last
 			}
 		case "tool":
 			if ht, ok := toolByID[turn.ToolCallID]; ok {
 				ht.Output = turn.Content
+				// Generated media lives only in the tool-result text; recover
+				// the file paths so restored chats show the images/videos.
+				if msg := toolMsg[turn.ToolCallID]; msg != nil {
+					switch ht.Name {
+					case "generate_image":
+						msg.Images = append(msg.Images, extractSavedPaths(turn.Content, "Image saved to ")...)
+					case "generate_video":
+						msg.Videos = append(msg.Videos, extractSavedPaths(turn.Content, "Video saved to ")...)
+					}
+				}
 			}
 		}
 	}
 	return out, nil
+}
+
+// extractSavedPaths parses "<prefix><p1>, <p2> and …" tool results back into
+// file paths, keeping only files that still exist on disk.
+func extractSavedPaths(output, prefix string) []string {
+	rest, ok := strings.CutPrefix(output, prefix)
+	if !ok {
+		return nil
+	}
+	if i := strings.Index(rest, " and "); i >= 0 {
+		rest = rest[:i]
+	}
+	var paths []string
+	for _, p := range strings.Split(rest, ", ") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			paths = append(paths, p)
+		}
+	}
+	return paths
 }
