@@ -156,17 +156,18 @@ func (p *idePanel) currentClient() *app.NvimClient {
 	return p.client
 }
 
-// openInEditor opens a tree-selected file in nvim.
+// openInEditor opens a tree-selected file in nvim. The RPC runs off the UI
+// goroutine so clicking a file never blocks the interface on nvim's response.
 func (p *idePanel) openInEditor(path string) {
 	if c := p.currentClient(); c != nil {
-		_ = c.OpenFile(path, 0)
+		go func() { _ = c.OpenFile(path, 0) }()
 	}
 }
 
 // OpenAt opens path at a 1-based line — the agent/chat entry point.
 func (p *idePanel) OpenAt(path string, line int) {
 	if c := p.currentClient(); c != nil {
-		_ = c.OpenFile(path, line)
+		go func() { _ = c.OpenFile(path, line) }()
 	}
 }
 

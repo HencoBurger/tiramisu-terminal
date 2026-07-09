@@ -173,14 +173,20 @@ func (c *NvimClient) escape(path string) string {
 	return esc
 }
 
-// OpenFile edits path in nvim, optionally jumping to a 1-based line (line<=0 skips).
+// OpenFile edits path in nvim, optionally jumping to a 1-based line (line<=0
+// skips). One RPC round-trip: escaping and the cursor jump happen server-side
+// in Lua (the old path did a separate fnameescape call before the edit). Call
+// off the UI goroutine — it blocks on the RPC.
 func (c *NvimClient) OpenFile(path string, line int) error {
-	esc := c.escape(path)
-	cmd := "edit " + esc
-	if line > 0 {
-		cmd = fmt.Sprintf("edit +%d %s", line, esc)
-	}
-	return c.call(func(v *nvim.Nvim) error { return v.Command(cmd) })
+	const lua = `
+local path, line = ...
+vim.cmd.edit(vim.fn.fnameescape(path))
+if line and line > 0 then
+  pcall(vim.api.nvim_win_set_cursor, 0, {line, 0})
+end
+return true`
+	var ok bool
+	return c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok, path, line) })
 }
 
 // RestoreBuffers re-opens a saved buffer list, activating active last.
