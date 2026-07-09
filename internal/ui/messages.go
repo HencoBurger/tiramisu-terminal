@@ -55,6 +55,9 @@ func newMsgView(m *ChatMessage, assistantLabel string, plainDefault bool) *msgVi
 	}
 	selBtn = widget.NewButtonWithIcon("", theme.DocumentIcon(), func() {
 		v.plain = !v.plain
+		// Persist onto the message so the choice survives window rebuilds.
+		v.msg.Plain = v.plain
+		v.msg.PlainSet = true
 		styleBtn()
 		v.update()
 	})

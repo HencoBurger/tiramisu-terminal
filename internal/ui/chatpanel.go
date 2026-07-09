@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -21,10 +22,17 @@ type chatPanel struct {
 	tab *TabState
 
 	root      *fyne.Container
-	list      *fyne.Container // VBox of msgView roots
+	list      *fyne.Container // VBox of msgView roots (the windowed slice)
 	scroll    *container.Scroll
 	center    *fyne.Container // stack: scroll, or scroll+agents drawer split
 	views     []*msgView
+
+	// Windowed rendering: only messages[windowStart:] are realized as views;
+	// a "Show earlier" button reveals older ones. Bounds realized widgets so
+	// restoring a long conversation stays fast. needsRebuild forces a full
+	// window re-render (after clear/restore or a windowStart change).
+	windowStart  int
+	needsRebuild bool
 	meterLbl  *widget.Label
 	statusLbl *widget.Label
 	formArea  *fyne.Container
@@ -198,6 +206,10 @@ func (c *chatPanel) markDirty() {
 }
 
 // refresh syncs the message widgets and meters. UI-goroutine only.
+// chatWindow is how many trailing messages are realized by default; "Show
+// earlier" reveals chatWindow more each click.
+const chatWindow = 40
+
 func (c *chatPanel) refresh() {
 	c.tab.mu.Lock()
 	msgs := append([]*ChatMessage{}, c.tab.Messages...)
@@ -207,11 +219,32 @@ func (c *chatPanel) refresh() {
 	// adding content, so scrolling up to read history isn't yanked back down.
 	stick := c.nearBottom()
 
+	// Clamp the window; a shrink (clear) or out-of-range start forces rebuild.
+	if c.windowStart > len(msgs) {
+		c.windowStart = maxInt(0, len(msgs)-chatWindow)
+		c.needsRebuild = true
+	}
+	if len(msgs) < c.windowStart+len(c.views) {
+		c.needsRebuild = true
+	}
+
+	if c.needsRebuild {
+		c.rebuildWindow(msgs)
+		c.needsRebuild = false
+		if stick {
+			c.scroll.ScrollToBottom()
+		}
+		c.updateMeters()
+		return
+	}
+
+	// Incremental: append views for new messages at the bottom (windowStart
+	// unchanged). container.Add lays out the list.
+	def := c.ui.app.GetGlobalConfig().PlainChatText
 	label := c.assistantLabel()
-	// Append views for new messages. container.Add lays out the list.
 	added := false
-	for i := len(c.views); i < len(msgs); i++ {
-		v := newMsgView(msgs[i], label, c.ui.app.GetGlobalConfig().PlainChatText)
+	for i := c.windowStart + len(c.views); i < len(msgs); i++ {
+		v := newMsgView(msgs[i], label, resolvePlain(msgs[i], def))
 		c.views = append(c.views, v)
 		c.list.Add(v.object())
 		added = true
@@ -234,6 +267,48 @@ func (c *chatPanel) refresh() {
 		c.scroll.ScrollToBottom()
 	}
 	c.updateMeters()
+}
+
+// rebuildWindow re-renders the visible window from scratch: an optional "Show
+// earlier" button, then a view per message in messages[windowStart:].
+func (c *chatPanel) rebuildWindow(msgs []*ChatMessage) {
+	c.list.RemoveAll()
+	c.views = c.views[:0]
+	if c.windowStart < 0 {
+		c.windowStart = 0
+	}
+	def := c.ui.app.GetGlobalConfig().PlainChatText
+	label := c.assistantLabel()
+	if c.windowStart > 0 {
+		c.list.Add(c.earlierButton(c.windowStart))
+	}
+	for i := c.windowStart; i < len(msgs); i++ {
+		v := newMsgView(msgs[i], label, resolvePlain(msgs[i], def))
+		c.views = append(c.views, v)
+		c.list.Add(v.object())
+	}
+}
+
+// earlierButton reveals the previous chatWindow messages when tapped.
+func (c *chatPanel) earlierButton(hidden int) fyne.CanvasObject {
+	b := widget.NewButton(fmt.Sprintf("Show earlier messages (%d)", hidden), func() {
+		c.windowStart = maxInt(0, c.windowStart-chatWindow)
+		c.needsRebuild = true
+		c.refresh()
+	})
+	b.Importance = widget.LowImportance
+	return container.NewCenter(b)
+}
+
+// resolvePlain returns a message's effective plain-text setting, seeding it
+// from the global default on first use so a per-message toggle survives the
+// window rebuilds.
+func resolvePlain(m *ChatMessage, def bool) bool {
+	if !m.PlainSet {
+		m.Plain = def
+		m.PlainSet = true
+	}
+	return m.Plain
 }
 
 // nearBottom reports whether the scroll is within a screen-edge threshold of
@@ -492,9 +567,13 @@ func (c *chatPanel) systemNote(text string) {
 }
 
 func (c *chatPanel) refreshFull() {
-	// Rebuild all views from scratch (used after history restore / clear).
-	c.list.RemoveAll()
-	c.views = nil
+	// Rebuild from scratch (after history restore / clear), windowed to the
+	// last chatWindow messages so a long restored conversation stays fast.
+	c.tab.mu.Lock()
+	n := len(c.tab.Messages)
+	c.tab.mu.Unlock()
+	c.windowStart = maxInt(0, n-chatWindow)
+	c.needsRebuild = true
 	c.refresh()
 }
 

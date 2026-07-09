@@ -35,6 +35,11 @@ type ChatMessage struct {
 	Timestamp   int64
 	IsStreaming bool
 	Queued      bool
+	// Plain renders this message as selectable plain text instead of styled
+	// markdown (the per-message toggle). PlainSet marks it seeded from the
+	// global default, so the choice survives window rebuilds. Transient.
+	Plain    bool
+	PlainSet bool
 }
 
 // SessionStatus mirrors the frontend union.

@@ -22,3 +22,21 @@ func TestNearBottomAt(t *testing.T) {
 		}
 	}
 }
+
+func TestResolvePlainSeeding(t *testing.T) {
+	// Unset message seeds from the default, then pins so a per-message toggle
+	// survives window rebuilds (which re-call resolvePlain).
+	m := &ChatMessage{}
+	if got := resolvePlain(m, true); got != true || !m.PlainSet || m.Plain != true {
+		t.Fatalf("seed from default=true: got=%v set=%v plain=%v", got, m.PlainSet, m.Plain)
+	}
+	// A later default flip must NOT override the seeded/toggled value.
+	if got := resolvePlain(m, false); got != true {
+		t.Errorf("seeded value must persist against new default: got %v", got)
+	}
+	// Simulate a toggle to false, then confirm it sticks across resolves.
+	m.Plain = false
+	if got := resolvePlain(m, true); got != false {
+		t.Errorf("toggled value must persist: got %v", got)
+	}
+}
