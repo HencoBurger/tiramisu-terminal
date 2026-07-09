@@ -203,20 +203,54 @@ func (c *chatPanel) refresh() {
 	msgs := append([]*ChatMessage{}, c.tab.Messages...)
 	c.tab.mu.Unlock()
 
+	// Autoscroll only when the user is already at the bottom — checked before
+	// adding content, so scrolling up to read history isn't yanked back down.
+	stick := c.nearBottom()
+
 	label := c.assistantLabel()
-	// Append views for new messages.
+	// Append views for new messages. container.Add lays out the list.
+	added := false
 	for i := len(c.views); i < len(msgs); i++ {
 		v := newMsgView(msgs[i], label, c.ui.app.GetGlobalConfig().PlainChatText)
 		c.views = append(c.views, v)
 		c.list.Add(v.object())
+		added = true
 	}
-	// Update the last couple of views (streaming content + tool outputs land there).
+	// Update only the last couple of views (streaming content + tool outputs
+	// land there); each refreshes its own body.
 	for i := maxInt(0, len(c.views)-2); i < len(c.views); i++ {
 		c.views[i].update()
 	}
-	c.list.Refresh()
-	c.scroll.ScrollToBottom()
+	// Reflow for the grown tail card WITHOUT c.list.Refresh(): Container.Refresh
+	// deep-refreshes every child, and RichText.Refresh re-wraps its text every
+	// time, so a full refresh re-wraps every message in the conversation on
+	// each ~30fps streaming frame. This is the scroller's own layout formula —
+	// it repositions items from their (mostly cached) MinSizes and skips the
+	// re-render. Adds already laid out via container.Add.
+	if !added {
+		c.list.Resize(c.list.MinSize().Max(c.scroll.Size()))
+	}
+	if stick {
+		c.scroll.ScrollToBottom()
+	}
 	c.updateMeters()
+}
+
+// nearBottom reports whether the scroll is within a screen-edge threshold of
+// the bottom (or the content fits without scrolling).
+func (c *chatPanel) nearBottom() bool {
+	return nearBottomAt(c.scroll.Content.Size().Height, c.scroll.Size().Height, c.scroll.Offset.Y)
+}
+
+// autoScrollSlack is how close to the bottom counts as "stuck to the bottom"
+// for autoscroll — roughly one short message.
+const autoScrollSlack = 120
+
+func nearBottomAt(contentH, viewH, offsetY float32) bool {
+	if contentH <= viewH {
+		return true
+	}
+	return contentH-(offsetY+viewH) < autoScrollSlack
 }
 
 func (c *chatPanel) updateMeters() {
