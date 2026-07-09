@@ -8,6 +8,8 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+
+	"tiramisu/internal/app"
 )
 
 // chatEntry is a multiline entry where Enter submits and Shift+Enter inserts a
@@ -108,6 +110,7 @@ type chatInputCallbacks struct {
 	attach     func() // attach button (announces if no image found)
 	pasteImage func() // Ctrl+V (silent if no image found)
 	stop       func() // cancel the in-flight run (send button while busy)
+	skills     func() []app.Skill
 }
 
 // chatInput is the entry + send button + slash-command autocomplete popup.
@@ -252,13 +255,30 @@ func (ci *chatInput) submit() {
 	ci.entry.SetText("")
 	if strings.HasPrefix(text, "/") {
 		word := text
+		rest := ""
 		if sp := strings.IndexAny(text, " \n"); sp > 0 {
 			word = text[:sp]
+			rest = strings.TrimSpace(text[sp:])
 		}
 		for _, cmd := range slashCommands {
 			if cmd.Name == word {
 				ci.cb.command(cmd.Action)
 				return
+			}
+		}
+		// Skill invocation: /<skill-name> [request] injects the skill's
+		// instructions plus the trailing request as the message.
+		if ci.cb.skills != nil {
+			name := strings.TrimPrefix(word, "/")
+			for _, s := range ci.cb.skills() {
+				if s.Name == name {
+					msg := "[Skill: " + s.Name + "]\n" + s.Content
+					if rest != "" {
+						msg += "\n\nRequest: " + rest
+					}
+					ci.cb.submit(msg)
+					return
+				}
 			}
 		}
 		// Unknown slash: fall through and send as a normal message.
@@ -277,10 +297,6 @@ func (ci *chatInput) onChanged(text string) {
 		return
 	}
 	matches := matchingCommands(text)
-	if len(matches) == 0 {
-		ci.hidePopup()
-		return
-	}
 	items := make([]*fyne.MenuItem, 0, len(matches))
 	for _, m := range matches {
 		cmd := m
@@ -289,6 +305,26 @@ func (ci *chatInput) onChanged(text string) {
 			ci.hidePopup()
 			ci.cb.command(cmd.Action)
 		}))
+	}
+	// Skills complete like commands; picking one pre-fills "/name " so a
+	// request can be typed after it before sending.
+	if ci.cb.skills != nil {
+		prefix := strings.ToLower(text)
+		for _, s := range ci.cb.skills() {
+			sk := s
+			if strings.HasPrefix("/"+strings.ToLower(sk.Name), prefix) {
+				items = append(items, fyne.NewMenuItem("/"+sk.Name+" — "+sk.Description+" (skill)", func() {
+					ci.hidePopup()
+					ci.entry.SetText("/" + sk.Name + " ")
+					ci.entry.CursorColumn = len(ci.entry.Text)
+					ci.entry.Refresh()
+				}))
+			}
+		}
+	}
+	if len(items) == 0 {
+		ci.hidePopup()
+		return
 	}
 	ci.hidePopup()
 	pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(ci.entry)

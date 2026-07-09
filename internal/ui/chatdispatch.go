@@ -207,6 +207,18 @@ func (c *chatPanel) onCommand(action string) {
 			}
 		}
 		c.systemNote(strings.TrimRight(b.String(), "\n"))
+	case "skills":
+		skills := c.ui.app.ListSkills(c.tab.WorkDir)
+		if len(skills) == 0 {
+			c.systemNote("No skills found. Drop markdown files into ~/.tiramisu/skills/ (global) or <project>/.tiramisu/skills/ (per project, trust-gated); invoke with /<name>.")
+			return
+		}
+		var b strings.Builder
+		b.WriteString("Available skills (invoke with /<name>, or the model loads them via the skill tool):\n")
+		for _, s := range skills {
+			b.WriteString("- `/" + s.Name + "` — " + s.Description + " (" + s.Source + ")\n")
+		}
+		c.systemNote(strings.TrimRight(b.String(), "\n"))
 	case "compact":
 		if c.tab.Provider == "" || c.tab.Provider == "claude" {
 			c.systemNote("Claude tabs compact automatically; the CLI doesn't expose /compact in stream mode. Use /clear to reset.")

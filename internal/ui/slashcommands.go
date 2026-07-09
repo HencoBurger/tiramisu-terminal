@@ -20,6 +20,7 @@ var slashCommands = []slashCommand{
 	{"/brainstorm", "Toggle brainstorm mode", "brainstorm"},
 	{"/compact", "Compact conversation into summary", "compact"},
 	{"/tools", "List project tools from .tiramisu", "tools"},
+	{"/skills", "List available skills", "skills"},
 	{"/diff", "Show git diff for working directory", "diff"},
 	{"/model", "Switch model", "model"},
 	{"/help", "Show all available commands", "help"},

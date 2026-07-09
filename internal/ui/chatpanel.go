@@ -93,6 +93,7 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 			c.onCommand("stop")
 			c.systemNote("Run cancelled.")
 		},
+		skills: func() []app.Skill { return c.ui.app.ListSkills(c.tab.WorkDir) },
 	})
 
 	bottom := container.NewVBox(c.statusLbl, c.formArea, c.input.object())
