@@ -17,10 +17,19 @@ func (u *UI) newFileTree(root string, onOpen func(path string)) *widget.Tree {
 		}
 		return u.isDir(id)
 	}
+	// Fyne's Tree calls ChildUIDs for every open branch on every layout and
+	// scroll frame (walkAll), so an un-memoized os.ReadDir here means repeated
+	// synchronous disk reads on the UI thread — the cause of slow folder opens
+	// and janky scrolling. Cache each directory's listing; a branch's cache is
+	// dropped when it's (re)opened so expanding always re-reads once.
+	childCache := map[string][]widget.TreeNodeID{}
 	childUIDs := func(id widget.TreeNodeID) []widget.TreeNodeID {
 		dir := id
 		if dir == "" {
 			dir = root
+		}
+		if ids, ok := childCache[dir]; ok {
+			return ids
 		}
 		entries, err := u.app.ListDirectory(dir)
 		if err != nil {
@@ -31,6 +40,7 @@ func (u *UI) newFileTree(root string, onOpen func(path string)) *widget.Tree {
 			ids = append(ids, e.Path)
 			u.cacheDir(e.Path, e.IsDir)
 		}
+		childCache[dir] = ids
 		return ids
 	}
 	create := func(branch bool) fyne.CanvasObject {
@@ -50,6 +60,14 @@ func (u *UI) newFileTree(root string, onOpen func(path string)) *widget.Tree {
 		img.Refresh()
 	}
 	tree = widget.NewTree(childUIDs, isBranch, create, update)
+	// Re-read a directory once each time it's expanded, so newly created files
+	// show up without a stale cache pinning the old listing forever.
+	tree.OnBranchOpened = func(id widget.TreeNodeID) {
+		delete(childCache, id)
+		if id == "" {
+			delete(childCache, root)
+		}
+	}
 	tree.OnSelected = func(id widget.TreeNodeID) {
 		if id == "" {
 			return
