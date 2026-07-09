@@ -73,7 +73,10 @@ func newIDEPanel(u *UI, st *TabState) *idePanel {
 	p.bridge.mouseCompat = true
 	p.editorArea = container.NewStack(p.wrappedTerm())
 	p.editor = container.NewBorder(p.buildToolbar(), nil, nil, nil, p.editorArea)
-	p.split = container.NewHSplit(container.NewScroll(p.tree), p.editor)
+	// widget.Tree scrolls itself (its renderer holds an internal scroller);
+	// don't wrap it in another container.Scroll — the nested layer just adds
+	// event/layout overhead and makes scrolling feel sluggish.
+	p.split = container.NewHSplit(p.tree, p.editor)
 	p.split.SetOffset(0.22)
 	p.root = container.NewStack(p.split)
 	return p
