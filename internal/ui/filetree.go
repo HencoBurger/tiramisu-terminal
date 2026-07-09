@@ -54,10 +54,20 @@ func (u *UI) newFileTree(root string, onOpen func(path string)) *widget.Tree {
 		row := o.(*fyne.Container)
 		img := row.Objects[0].(*canvas.Image)
 		lbl := row.Objects[1].(*widget.Label)
-		lbl.SetText(baseName(id))
+		// The tree re-runs update for every visible row on each refresh (and
+		// per-row on hover). widget.Label.SetText and canvas.Image.Refresh
+		// both re-render unconditionally, so guard them — skip re-shaping text
+		// and re-uploading the icon when the row's content is unchanged. This
+		// keeps refresh/hover cheap when rows are just rebound to the same node.
+		name := baseName(id)
+		if lbl.Text != name {
+			lbl.SetText(name)
+		}
 		open := branch && tree != nil && tree.IsBranchOpen(id)
-		img.Resource = nodeIcon(baseName(id), branch, open)
-		img.Refresh()
+		if res := nodeIcon(name, branch, open); img.Resource != res {
+			img.Resource = res
+			img.Refresh()
+		}
 	}
 	tree = widget.NewTree(childUIDs, isBranch, create, update)
 	// Re-read a directory once each time it's expanded, so newly created files
