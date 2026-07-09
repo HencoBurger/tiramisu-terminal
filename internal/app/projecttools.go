@@ -45,6 +45,7 @@ type ProjectToolManifest struct {
 // ProjectToolset is everything .tiramisu contributes to a run.
 type ProjectToolset struct {
 	Tools        []ProjectToolManifest
+	Skills       []Skill
 	Instructions string
 	Hash         string
 	Errors       []string
@@ -71,11 +72,12 @@ func loadProjectToolset(workDir string) (*ProjectToolset, error) {
 	sort.Strings(manifests)
 
 	instr, _ := os.ReadFile(instrPath)
-	if len(manifests) == 0 && len(instr) == 0 {
+	skills := loadSkillsDir(filepath.Join(workDir, tiramisuDir, "skills"), "project")
+	if len(manifests) == 0 && len(instr) == 0 && len(skills) == 0 {
 		return nil, nil
 	}
 
-	ts := &ProjectToolset{}
+	ts := &ProjectToolset{Skills: skills}
 	if len(instr) > maxInstructionBytes {
 		instr = append(instr[:maxInstructionBytes], []byte("\n…[instructions truncated]")...)
 	}
@@ -158,26 +160,29 @@ func reservedToolNames() map[string]bool {
 }
 
 // projectToolsetHash fingerprints everything .tiramisu contributes: raw bytes
-// of every file under tools/ plus instructions.md, sorted by name. Scripts are
-// included so editing one (or a git pull) re-prompts trust.
+// of every file under tools/ and skills/ plus instructions.md, sorted by
+// name. Scripts and skills are included so editing one (or a git pull)
+// re-prompts trust.
 func projectToolsetHash(workDir string) (string, error) {
 	h := sha256.New()
-	toolsDir := filepath.Join(workDir, tiramisuDir, "tools")
-	entries, _ := os.ReadDir(toolsDir)
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsDir() {
-			names = append(names, e.Name())
+	for _, sub := range []string{"tools", "skills"} {
+		dir := filepath.Join(workDir, tiramisuDir, sub)
+		entries, _ := os.ReadDir(dir)
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() {
+				names = append(names, e.Name())
+			}
 		}
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		data, err := os.ReadFile(filepath.Join(toolsDir, name))
-		if err != nil {
-			continue
+		sort.Strings(names)
+		for _, name := range names {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(h, "%s/%s\x00%d\x00", sub, name, len(data))
+			h.Write(data)
 		}
-		fmt.Fprintf(h, "tools/%s\x00%d\x00", name, len(data))
-		h.Write(data)
 	}
 	if data, err := os.ReadFile(filepath.Join(workDir, tiramisuDir, "instructions.md")); err == nil {
 		fmt.Fprintf(h, "instructions.md\x00%d\x00", len(data))
@@ -476,6 +481,9 @@ func trustSummary(workDir string, ts *ProjectToolset, changed bool) string {
 	}
 	for _, t := range ts.Tools {
 		fmt.Fprintf(&b, "• %s — %s\n", t.Name, clip(t.Description, 100))
+	}
+	for _, s := range ts.Skills {
+		fmt.Fprintf(&b, "• skill %s — %s\n", s.Name, clip(s.Description, 100))
 	}
 	if ts.Instructions != "" {
 		b.WriteString("• instructions.md — appended to the AI's system prompt\n")

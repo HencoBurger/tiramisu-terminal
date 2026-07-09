@@ -491,11 +491,14 @@ func (a *App) runAgent(ctx context.Context, session *AgentSession) {
 	if session.VideoModel != "" {
 		tools = append(tools, a.videoGenTool(session))
 	}
-	// Project tools (.tiramisu): trust-gated (may block on a prompt — we're
-	// in the run goroutine), registered in build mode only; the system turn
-	// is patched with the project section since it was built before trust
-	// resolved.
-	if ts := a.resolveProjectToolset(ctx, session); ts != nil {
+	// Project tools + skills (.tiramisu): trust-gated (may block on a prompt —
+	// we're in the run goroutine); tools register in build mode only, skills
+	// are read-only and available in every mode. The system turn is patched
+	// afterward since it was built before trust resolved.
+	ts := a.resolveProjectToolset(ctx, session)
+	skills := a.globalSkills()
+	sysAdd := ""
+	if ts != nil {
 		names := make([]string, 0, len(ts.Tools))
 		session.projectToolNames = map[string]bool{}
 		for _, m := range ts.Tools {
@@ -505,11 +508,8 @@ func (a *App) runAgent(ctx context.Context, session *AgentSession) {
 				tools = append(tools, projectTool(m))
 			}
 		}
-		session.mu.Lock()
-		if len(session.history) > 0 && session.history[0].Role == "system" {
-			session.history[0].Content += projectPromptSection(ts, names)
-		}
-		session.mu.Unlock()
+		skills = append(skills, ts.Skills...)
+		sysAdd += projectPromptSection(ts, names)
 		if len(names) > 0 {
 			a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice",
 				Text: fmt.Sprintf("Loaded %d project tool(s) from .tiramisu/tools: %s", len(names), strings.Join(names, ", "))})
@@ -517,6 +517,17 @@ func (a *App) runAgent(ctx context.Context, session *AgentSession) {
 		for _, e := range ts.Errors {
 			a.safeEmit("agent:event", session.TabID, AgentEvent{Type: "notice", Text: "Project tool skipped — " + e})
 		}
+	}
+	if len(skills) > 0 {
+		tools = append(tools, a.skillTool(skills))
+		sysAdd += skillPromptSection(skills)
+	}
+	if sysAdd != "" {
+		session.mu.Lock()
+		if len(session.history) > 0 && session.history[0].Role == "system" {
+			session.history[0].Content += sysAdd
+		}
+		session.mu.Unlock()
 	}
 	err := a.agentLoop(ctx, session, session.Provider, session.Model, tools, true)
 
