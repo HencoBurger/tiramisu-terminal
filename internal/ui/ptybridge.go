@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/fyne-io/terminal"
 )
@@ -106,6 +107,16 @@ func (b *ptyBridge) start(onBoot func(cols, rows int)) {
 
 	go func() {
 		booted := false
+		// Debounce PTY resizes: dragging the split fires a burst of sizes, and
+		// each one is a winsize change that makes the child (nvim especially)
+		// redraw its whole screen — so applying every intermediate size makes
+		// it flash. Coalesce to the last size after the drag settles.
+		var resizeTimer *time.Timer
+		defer func() {
+			if resizeTimer != nil {
+				resizeTimer.Stop()
+			}
+		}()
 		for cfg := range b.cfgCh {
 			if cfg.Columns == 0 || cfg.Rows == 0 {
 				continue
@@ -114,9 +125,15 @@ func (b *ptyBridge) start(onBoot func(cols, rows int)) {
 				booted = true
 				b.subscribeOutput()
 				onBoot(int(cfg.Columns), int(cfg.Rows))
-			} else {
-				_ = b.ui.app.TerminalResize(b.id, int(cfg.Columns), int(cfg.Rows))
+				continue
 			}
+			cols, rows := int(cfg.Columns), int(cfg.Rows)
+			if resizeTimer != nil {
+				resizeTimer.Stop()
+			}
+			resizeTimer = time.AfterFunc(60*time.Millisecond, func() {
+				_ = b.ui.app.TerminalResize(b.id, cols, rows)
+			})
 		}
 	}()
 }
