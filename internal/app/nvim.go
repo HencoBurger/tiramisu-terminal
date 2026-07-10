@@ -76,6 +76,7 @@ func DialNvim(socket string, onBuf func(event, file string, modified bool)) (*Nv
 	// the two in sync.
 	const setup2 = `
 pcall(function()
+  vim.o.termguicolors = true
   vim.o.number = true
   vim.o.cursorline = true
   vim.o.mouse = 'a'

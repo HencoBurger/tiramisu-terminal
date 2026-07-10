@@ -122,7 +122,11 @@ func (p *idePanel) boot(cols, rows int) {
 	// mis-parses — leaking a stray "q" on every mode change. The GUI terminal
 	// draws its own cursor, so nvim's cursor shaping has no visual effect here.
 	argv := []string{"nvim", "--cmd", "set guicursor=", "--listen", socket}
-	if err := p.ui.app.TerminalStartCmd(p.tab.ID, cols, rows, p.tab.WorkDir, argv, nil); err != nil {
+	// COLORTERM=truecolor lets nvim send exact 24-bit RGB (the widget renders
+	// it) instead of falling back to 256-color, which our ANSI palette
+	// override would otherwise shift — matching nvim's colorscheme faithfully.
+	env := []string{"COLORTERM=truecolor"}
+	if err := p.ui.app.TerminalStartCmd(p.tab.ID, cols, rows, p.tab.WorkDir, argv, env); err != nil {
 		p.bridge.writePipe([]byte("\r\n\x1b[31mfailed to start nvim: " + err.Error() + "\x1b[0m\r\n"))
 		return
 	}
