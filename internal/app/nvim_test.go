@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/neovim/go-client/nvim"
 )
 
 // TestNvimRPCIntegration boots a real headless nvim through the PTY layer, dials
@@ -87,4 +89,58 @@ func TestNvimRPCIntegration(t *testing.T) {
 	}
 
 	client.Quit(true) // best-effort; nvim closes the session as it exits
+}
+
+// TestApplyColorscheme verifies the bundled VSCode theme loads against a real
+// nvim, and that a user's own colorscheme is left untouched.
+func TestApplyColorscheme(t *testing.T) {
+	if _, err := exec.LookPath("nvim"); err != nil {
+		t.Skip("nvim not installed")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+
+	a := NewApp()
+	a.Bus.Subscribe("terminal:output", func([]any) {})
+	sock, err := NvimSocketPath("themetest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{"nvim", "--headless", "--listen", sock, "-n", "-u", "NONE"}
+	if err := a.TerminalStartCmd("themetest", 80, 24, t.TempDir(), argv, nil); err != nil {
+		t.Fatalf("start nvim: %v", err)
+	}
+	defer a.TerminalStop("themetest")
+
+	client, err := DialNvim(sock, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	rtp := a.EnsureEditorTheme()
+	if rtp == "" {
+		t.Fatal("EnsureEditorTheme wrote nothing")
+	}
+	if _, err := os.Stat(filepath.Join(rtp, "colors", EditorThemeName+".vim")); err != nil {
+		t.Fatalf("theme file missing: %v", err)
+	}
+
+	// No user colorscheme → ours applies.
+	client.ApplyColorscheme(rtp, EditorThemeName)
+	var name string
+	if err := client.call(func(v *nvim.Nvim) error { return v.Var("colors_name", &name) }); err != nil {
+		t.Fatalf("read colors_name: %v", err)
+	}
+	if name != EditorThemeName {
+		t.Fatalf("colors_name = %q, want %q", name, EditorThemeName)
+	}
+
+	// Simulate a user colorscheme, then confirm ApplyColorscheme leaves it.
+	_ = client.call(func(v *nvim.Nvim) error { return v.SetVar("colors_name", "someuser") })
+	client.ApplyColorscheme(rtp, EditorThemeName)
+	_ = client.call(func(v *nvim.Nvim) error { return v.Var("colors_name", &name) })
+	if name != "someuser" {
+		t.Errorf("user colorscheme clobbered: got %q", name)
+	}
 }

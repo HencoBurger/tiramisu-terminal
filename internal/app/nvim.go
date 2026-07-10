@@ -205,6 +205,26 @@ func (c *NvimClient) RestoreBuffers(openFiles []string, active string) error {
 	return nil
 }
 
+// ApplyColorscheme adds rtpDir to nvim's runtimepath and applies the named
+// colorscheme — but only when the user hasn't set their own (so anyone with a
+// colorscheme in their config is left untouched). Runs after the user config,
+// so g:colors_name reflects their choice by now.
+func (c *NvimClient) ApplyColorscheme(rtpDir, name string) {
+	if rtpDir == "" || name == "" {
+		return
+	}
+	const lua = `
+local rtp, name = ...
+vim.opt.runtimepath:prepend(rtp)
+local cur = vim.g.colors_name
+if cur == nil or cur == '' or cur == 'default' then
+  pcall(vim.cmd.colorscheme, name)
+end
+return true`
+	var ok bool
+	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok, rtpDir, name) })
+}
+
 // Input feeds keys (nvim key notation, e.g. "<ScrollWheelUp>") into nvim.
 func (c *NvimClient) Input(keys string) {
 	_ = c.call(func(v *nvim.Nvim) error { _, err := v.Input(keys); return err })

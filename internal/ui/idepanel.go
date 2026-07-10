@@ -141,6 +141,9 @@ func (p *idePanel) boot(cols, rows int) {
 		p.client = client
 		p.mu.Unlock()
 
+		// VSCode-like colors, unless the user's config sets a colorscheme.
+		client.ApplyColorscheme(p.ui.app.EnsureEditorTheme(), app.EditorThemeName)
+
 		if len(p.tab.OpenFiles) > 0 {
 			_ = client.RestoreBuffers(p.tab.OpenFiles, p.tab.ActiveFile)
 		}
