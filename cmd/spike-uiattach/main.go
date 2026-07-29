@@ -3,13 +3,15 @@
 // ANSI output through the fyne-io/terminal emulator, it runs `nvim --embed` and
 // attaches as a UI via nvim_ui_attach (ext_linegrid). nvim then streams
 // structured redraw events (grid_line/grid_scroll/hl_attr_define/flush) which we
-// apply to a grid model and render through a Fyne widget.TextGrid.
+// apply to a grid model and render.
 //
-// The point is to MEASURE: it prints per-flush render time so we can tell
-// whether TextGrid rendering itself is the wall (→ we need a custom draw path)
-// or whether the old slowness was just the emulator's redundant refreshes.
+// Renderer: a glyph-atlas rasterizer. Each glyph is rasterized once into a
+// cached coverage mask; every flush blits all cells into a single *image.RGBA
+// and hands Fyne ONE canvas.Image — not ~4,400 per-cell objects like the
+// TextGrid path (which capped at ~28fps). It prints per-flush render time so we
+// can see whether this clears 60fps (SPIKE_BENCH=1 auto-scrolls to measure).
 //
-// Run it from a real terminal (it opens a window):
+// Run from a real terminal (opens a window):
 //
 //	go run ./cmd/spike-uiattach
 //
@@ -18,6 +20,7 @@ package main
 
 import (
 	"fmt"
+	"image"
 	"image/color"
 	"log"
 	"os"
@@ -28,10 +31,15 @@ import (
 
 	"fyne.io/fyne/v2"
 	fyneapp "fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+
+	xfont "golang.org/x/image/font"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
 
 	"github.com/neovim/go-client/nvim"
 )
@@ -48,9 +56,60 @@ type cell struct {
 	hl int
 }
 
+// atlas rasterizes glyphs once into cached coverage masks (one byte of alpha per
+// pixel), sized to the fixed monospace cell.
+type atlas struct {
+	face         xfont.Face
+	cellW, cellH int
+	ascent       int
+	cache        map[rune]*image.Alpha
+}
+
+func newAtlas() (*atlas, error) {
+	res := theme.DefaultTheme().Font(fyne.TextStyle{Monospace: true})
+	ft, err := opentype.Parse(res.Content())
+	if err != nil {
+		return nil, err
+	}
+	face, err := opentype.NewFace(ft, &opentype.FaceOptions{Size: 15, DPI: 72, Hinting: xfont.HintingFull})
+	if err != nil {
+		return nil, err
+	}
+	m := face.Metrics()
+	adv, _ := face.GlyphAdvance('M')
+	a := &atlas{
+		face:   face,
+		cellW:  adv.Ceil(),
+		cellH:  m.Height.Ceil(),
+		ascent: m.Ascent.Ceil(),
+		cache:  map[rune]*image.Alpha{},
+	}
+	if a.cellW < 1 {
+		a.cellW = 8
+	}
+	if a.cellH < 1 {
+		a.cellH = 16
+	}
+	return a, nil
+}
+
+func (a *atlas) mask(r rune) *image.Alpha {
+	if m, ok := a.cache[r]; ok {
+		return m
+	}
+	m := image.NewAlpha(image.Rect(0, 0, a.cellW, a.cellH))
+	if r != ' ' && r != 0 {
+		d := &xfont.Drawer{Dst: m, Src: image.Opaque, Face: a.face, Dot: fixed.P(0, a.ascent)}
+		d.DrawString(string(r))
+	}
+	a.cache[r] = m
+	return m
+}
+
 type editor struct {
 	v   *nvim.Nvim
-	tg  *widget.TextGrid
+	at  *atlas
+	img *canvas.Image
 	win fyne.Window
 
 	// grid model, all mutated on the single redraw goroutine.
@@ -58,9 +117,7 @@ type editor struct {
 	cells          [][]cell
 	curRow, curCol int
 	hl             map[int]attr
-	defFg, defBg   color.Color
-
-	cellW, cellH float32
+	defFg, defBg   color.NRGBA
 
 	resizeMu    sync.Mutex
 	resizeTimer *time.Timer
@@ -77,8 +134,6 @@ func main() {
 	home, _ := os.UserHomeDir()
 	rtp := filepath.Join(home, ".tiramisu", "nvim") // where the app extracts plugins + theme
 
-	// --embed makes nvim speak msgpack-RPC over stdio (no PTY). Prepend the
-	// app's runtime dir so the bundled neo-tree/telescope + codedark load.
 	v, err := nvim.NewChildProcess(
 		nvim.ChildProcessArgs(
 			"--embed",
@@ -92,53 +147,47 @@ func main() {
 	}
 
 	a := fyneapp.New()
+	at, err := newAtlas()
+	if err != nil {
+		log.Fatalf("build glyph atlas: %v", err)
+	}
 	e := &editor{
 		v:     v,
-		tg:    widget.NewTextGrid(),
+		at:    at,
+		img:   canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 1, 1))),
 		hl:    map[int]attr{},
-		defFg: color.White,
-		defBg: color.Black,
+		defFg: color.NRGBA{200, 200, 200, 255},
+		defBg: color.NRGBA{30, 30, 30, 255},
 	}
-	// Cell metrics from the monospace font (approximate; good enough to size the
-	// grid we ask nvim for).
-	m := fyne.MeasureText("W", theme.TextSize(), fyne.TextStyle{Monospace: true})
-	e.cellW, e.cellH = m.Width, m.Height
-	if e.cellW < 1 {
-		e.cellW = 8
-	}
-	if e.cellH < 1 {
-		e.cellH = 16
-	}
+	e.img.ScaleMode = canvas.ImageScalePixels
+	e.img.FillMode = canvas.ImageFillStretch
 
-	// Register the redraw handler BEFORE attaching so no events are missed.
 	if err := v.RegisterHandler("redraw", func(updates ...[]interface{}) {
 		e.onRedraw(updates)
 	}); err != nil {
 		log.Fatalf("register redraw handler: %v", err)
 	}
 
-	win := a.NewWindow("spike: nvim --embed (ui_attach)")
+	win := a.NewWindow("spike: nvim --embed (ui_attach, atlas renderer)")
 	e.win = win
-	win.SetContent(container.New(&fitLayout{onResize: e.onResize}, e.tg))
+	// gridView shows the rendered image and forwards mouse (click/drag/wheel) to
+	// nvim, so selection/copy/paste work exactly as in the current editor —
+	// through nvim's Visual mode + the "+" register, not a terminal emulator.
+	win.SetContent(container.New(&fitLayout{onResize: e.onResize}, newGridView(e)))
 	win.Resize(fyne.NewSize(1000, 640))
 
-	// Initial grid size from the intended window size.
-	cols := int(1000 / e.cellW)
-	rows := int(640 / e.cellH)
+	cols := 1000 / e.at.cellW
+	rows := 640 / e.at.cellH
 	e.resizeModel(cols, rows)
 	if err := v.AttachUI(cols, rows, map[string]interface{}{"ext_linegrid": true}); err != nil {
 		log.Fatalf("ui_attach: %v", err)
 	}
 
-	// Best-effort: theme + bundled plugins (defaults; icons may be tofu here —
-	// this spike measures render speed, not polish).
 	go func() {
 		var ok bool
 		_ = v.ExecLua(setupLua, &ok)
 	}()
 
-	// SPIKE_BENCH=1 auto-drives a scroll storm over a big file so render timing
-	// can be measured without a human at the keyboard.
 	if os.Getenv("SPIKE_BENCH") != "" {
 		go e.bench()
 	}
@@ -168,10 +217,10 @@ func (e *editor) onRedraw(updates [][]interface{}) {
 			for _, t := range tuples {
 				a := t.([]interface{})
 				if fg := asInt(a[0]); fg >= 0 {
-					e.defFg = rgb(fg)
+					e.defFg = nrgb(fg)
 				}
 				if bg := asInt(a[1]); bg >= 0 {
-					e.defBg = rgb(bg)
+					e.defBg = nrgb(bg)
 				}
 			}
 		case "hl_attr_define":
@@ -209,8 +258,6 @@ func (e *editor) resizeModel(w, h int) {
 		}
 		cells[y] = row
 	}
-	// Preserve overlap so an in-place resize doesn't blank the screen before the
-	// follow-up grid_line events arrive.
 	for y := 0; y < h && y < e.h; y++ {
 		for x := 0; x < w && x < e.w; x++ {
 			cells[y][x] = e.cells[y][x]
@@ -300,50 +347,68 @@ func (e *editor) gridScroll(a []interface{}) {
 	}
 }
 
-func (e *editor) colors(hl int) (fg, bg color.Color) {
+func (e *editor) rgba(hl int) (fg, bg color.NRGBA) {
 	fg, bg = e.defFg, e.defBg
 	if a, ok := e.hl[hl]; ok {
 		if a.fg >= 0 {
-			fg = rgb(a.fg)
+			fg = nrgb(a.fg)
 		}
 		if a.bg >= 0 {
-			bg = rgb(a.bg)
+			bg = nrgb(a.bg)
 		}
 		if a.reverse {
 			fg, bg = bg, fg
 		}
 	}
-	return fg, bg
+	return
 }
 
-// render rebuilds the TextGrid rows off-thread, then swaps + refreshes on the
-// Fyne main thread, timing the (blocking) refresh so we can report the real
-// per-frame render cost.
+// render draws the whole grid into a fresh RGBA (bg fill + alpha-blended glyph
+// per cell) and hands Fyne one image, timing the blocking refresh.
 func (e *editor) render() {
-	rows := make([]widget.TextGridRow, e.h)
+	start := time.Now() // time the full frame: CPU rasterization + refresh dispatch
+	cw, ch := e.at.cellW, e.at.cellH
+	buf := image.NewRGBA(image.Rect(0, 0, e.w*cw, e.h*ch))
+	pix, stride := buf.Pix, buf.Stride
+
 	for y := 0; y < e.h; y++ {
-		cs := make([]widget.TextGridCell, e.w)
 		for x := 0; x < e.w; x++ {
 			c := e.cells[y][x]
-			fg, bg := e.colors(c.hl)
+			fg, bg := e.rgba(c.hl)
 			if y == e.curRow && x == e.curCol { // block cursor: invert
 				fg, bg = bg, fg
 			}
-			style := &widget.CustomTextGridStyle{FGColor: fg, BGColor: bg}
-			if a, ok := e.hl[c.hl]; ok {
-				style.TextStyle = fyne.TextStyle{Monospace: true, Bold: a.bold, Italic: a.italic}
-			} else {
-				style.TextStyle = fyne.TextStyle{Monospace: true}
+			ox, oy := x*cw, y*ch
+			// background fill
+			for py := 0; py < ch; py++ {
+				o := (oy+py)*stride + ox*4
+				for px := 0; px < cw; px++ {
+					pix[o], pix[o+1], pix[o+2], pix[o+3] = bg.R, bg.G, bg.B, 255
+					o += 4
+				}
 			}
-			cs[x] = widget.TextGridCell{Rune: c.r, Style: style}
+			// glyph, alpha-blended over the background
+			m := e.at.mask(c.r)
+			for py := 0; py < ch; py++ {
+				mo := py * m.Stride
+				o := (oy+py)*stride + ox*4
+				for px := 0; px < cw; px++ {
+					if a := uint32(m.Pix[mo]); a != 0 {
+						inv := 255 - a
+						pix[o] = uint8((uint32(fg.R)*a + uint32(pix[o])*inv) / 255)
+						pix[o+1] = uint8((uint32(fg.G)*a + uint32(pix[o+1])*inv) / 255)
+						pix[o+2] = uint8((uint32(fg.B)*a + uint32(pix[o+2])*inv) / 255)
+					}
+					mo++
+					o += 4
+				}
+			}
 		}
-		rows[y] = widget.TextGridRow{Cells: cs}
 	}
 
-	start := time.Now()
 	fyne.DoAndWait(func() {
-		e.tg.Rows = rows
-		e.tg.Refresh()
+		e.img.Image = buf
+		e.img.Refresh()
 	})
 	e.recordRender(time.Since(start))
 }
@@ -383,7 +448,6 @@ func (e *editor) wireInput(win fyne.Window) {
 			e.input(s)
 		}
 	})
-	// Ctrl+letter → <C-x> so mappings like Ctrl+B / Ctrl+P reach nvim.
 	for r := 'a'; r <= 'z'; r++ {
 		key := fyne.KeyName(strings.ToUpper(string(r)))
 		ch := r
@@ -396,8 +460,48 @@ func (e *editor) input(keys string) {
 	go func() { _, _ = e.v.Input(keys) }()
 }
 
+// mouse forwards a mouse action to nvim at the grid cell under pos, so drag-
+// select, click-to-position, and wheel-scroll behave like the real editor.
+func (e *editor) mouse(button, action string, pos fyne.Position) {
+	col := int(pos.X) / e.at.cellW
+	row := int(pos.Y) / e.at.cellH
+	if col < 0 {
+		col = 0
+	}
+	if row < 0 {
+		row = 0
+	}
+	go func() { _ = e.v.InputMouse(button, action, "", 0, row, col) }()
+}
+
+// gridView renders the atlas image and routes mouse events to nvim.
+type gridView struct {
+	widget.BaseWidget
+	e *editor
+}
+
+func newGridView(e *editor) *gridView {
+	g := &gridView{e: e}
+	g.ExtendBaseWidget(g)
+	return g
+}
+
+func (g *gridView) CreateRenderer() fyne.WidgetRenderer { return widget.NewSimpleRenderer(g.e.img) }
+
+func (g *gridView) MouseDown(ev *desktop.MouseEvent) { g.e.mouse("left", "press", ev.Position) }
+func (g *gridView) MouseUp(ev *desktop.MouseEvent)   { g.e.mouse("left", "release", ev.Position) }
+func (g *gridView) Dragged(ev *fyne.DragEvent)       { g.e.mouse("left", "drag", ev.Position) }
+func (g *gridView) DragEnd()                         {}
+func (g *gridView) Scrolled(ev *fyne.ScrollEvent) {
+	action := "up"
+	if ev.Scrolled.DY < 0 {
+		action = "down"
+	}
+	g.e.mouse("wheel", action, ev.Position)
+}
+
 // bench auto-drives a scroll storm so per-flush render time can be measured
-// headlessly (SPIKE_BENCH=1). It opens a large source file and pages up/down.
+// headlessly (SPIKE_BENCH=1).
 func (e *editor) bench() {
 	time.Sleep(1500 * time.Millisecond)
 	_, _ = e.v.Input("<Esc>:edit internal/app/agent.go<CR>")
@@ -412,11 +516,9 @@ func (e *editor) bench() {
 	log.Printf("bench: scroll storm done")
 }
 
-// onResize recomputes the grid size from the pixel size and asks nvim to resize,
-// debounced so a drag doesn't spam try_resize.
 func (e *editor) onResize(size fyne.Size) {
-	cols := int(size.Width / e.cellW)
-	rows := int(size.Height / e.cellH)
+	cols := int(size.Width) / e.at.cellW
+	rows := int(size.Height) / e.at.cellH
 	if cols < 1 || rows < 1 {
 		return
 	}
@@ -432,7 +534,7 @@ func (e *editor) onResize(size fyne.Size) {
 
 // ---- helpers ----
 
-func rgb(n int) color.Color {
+func nrgb(n int) color.NRGBA {
 	return color.NRGBA{R: uint8(n >> 16), G: uint8(n >> 8), B: uint8(n), A: 255}
 }
 
@@ -502,7 +604,20 @@ func (l *fitLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 func (l *fitLayout) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.NewSize(300, 200) }
 
 const setupLua = `
-pcall(vim.cmd.colorscheme, 'codedark')
+pcall(function()
+  vim.o.mouse = 'a'          -- mouse-drag -> nvim Visual selection
+  vim.o.termguicolors = true
+  vim.o.number = true
+  pcall(vim.cmd.colorscheme, 'codedark')
+  local map = vim.keymap.set
+  -- Copy/paste through the system clipboard (needs xclip / wl-clipboard),
+  -- identical to the real editor so selection+copy+paste is testable here.
+  map('v', '<C-c>', '"+y', {silent=true})
+  map('v', '<C-x>', '"+d', {silent=true})
+  map('n', '<C-v>', function() if vim.bo.modifiable then vim.cmd('normal! "+p') end end, {silent=true})
+  map('i', '<C-v>', '<C-r><C-o>+', {silent=true})
+  map({'n','i'}, '<C-a>', '<Esc>ggVG')
+end)
 pcall(function() require('neo-tree').setup({}) end)
 pcall(function()
   local map = vim.keymap.set
