@@ -11,7 +11,6 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"github.com/fyne-io/terminal"
 
 	"tiramisu/internal/app"
 )
@@ -50,13 +49,69 @@ type terminalPanel struct {
 // command-notification state. The primary pane keeps the tab's ID (and with
 // it scrollback persistence and InitialCommand); splits get "<tabID>/p<n>".
 type termPane struct {
-	panel  *terminalPanel
-	id     string
+	panel *terminalPanel
+	id    string
+	// Display backend: bridge (PTY + fyne-io/terminal widget) by default, or
+	// view (nvim-style atlas renderer driven by a headless VT emulator) when
+	// TIRAMISU_ATLAS_TERM is set. Exactly one is non-nil. The atlas path is MVP:
+	// no scrollback viewer / OSC-133 / paste guard yet.
 	bridge *ptyBridge
+	view   *termView
 
 	mu         sync.Mutex
 	cmdStarted time.Time
 	scanTail   []byte
+}
+
+// displayObject is the pane's on-screen widget for the layout tree.
+func (p *termPane) displayObject() fyne.CanvasObject {
+	if p.view != nil {
+		return p.view
+	}
+	return newTermScrollProxy(p.bridge.term, p.onWheel)
+}
+
+func (p *termPane) startDisplay(boot func(cols, rows int)) {
+	if p.view != nil {
+		p.view.start(boot)
+		return
+	}
+	p.bridge.start(boot)
+}
+
+func (p *termPane) focusDisplay() {
+	if p.view != nil {
+		p.panel.ui.win.Canvas().Focus(p.view)
+		return
+	}
+	p.panel.ui.win.Canvas().Focus(p.bridge.term)
+}
+
+func (p *termPane) isFocused(foc fyne.Focusable) bool {
+	if p.view != nil {
+		return foc == fyne.Focusable(p.view)
+	}
+	return foc == fyne.Focusable(p.bridge.term)
+}
+
+func (p *termPane) closeDisplay() {
+	if p.view != nil {
+		p.view.close()
+		return
+	}
+	p.bridge.close()
+}
+
+// writeDisplay injects bytes into the display (banners, scrollback replay):
+// straight into the emulator on the atlas path, or the widget pipe on the PTY
+// path.
+func (p *termPane) writeDisplay(b []byte) {
+	if p.view != nil {
+		_, _ = p.view.em.Write(b)
+		p.view.scheduleRender()
+		return
+	}
+	p.bridge.writePipe(b)
 }
 
 // paneNode is the split layout tree: a leaf (pane != nil) or a split node.
@@ -89,6 +144,14 @@ func newTerminalPanel(u *UI, st *TabState) *terminalPanel {
 
 func (t *terminalPanel) newPane(id string) *termPane {
 	p := &termPane{panel: t, id: id}
+	if os.Getenv("TIRAMISU_ATLAS_TERM") != "" {
+		if v, err := newTermView(t.ui, id); err == nil {
+			p.view = v
+			return p
+		} else {
+			debugf("term %s: atlas view init failed, using PTY widget: %v", id, err)
+		}
+	}
 	p.bridge = newPTYBridge(t.ui, id, scrollbackEnabled)
 	p.bridge.input.onIntercept = p.intercept
 	p.bridge.input.onEnter = p.noteCommandStart
@@ -100,8 +163,7 @@ func (t *terminalPanel) newPane(id string) *termPane {
 // a scroll proxy (the widget drops wheel events) so wheel-up opens scrollback.
 func (t *terminalPanel) renderNode(n *paneNode) fyne.CanvasObject {
 	if n.pane != nil {
-		p := n.pane
-		return newTermScrollProxy(p.bridge.term, p.onWheel)
+		return n.pane.displayObject()
 	}
 	var sp *container.Split
 	if n.horizontal {
@@ -133,25 +195,25 @@ func (t *terminalPanel) onShow() {
 	panes := append([]*termPane{}, t.panes...)
 	t.mu.Unlock()
 	for _, p := range panes {
-		p.bridge.start(p.boot)
+		p.startDisplay(p.boot)
 	}
 }
 
 func (t *terminalPanel) focus() {
 	if p := t.activePane(); p != nil {
-		t.ui.win.Canvas().Focus(p.bridge.term)
+		p.focusDisplay()
 	}
 }
 
 // activePane resolves which pane user actions target: the focused terminal,
 // else the last pane that received input, else the first.
 func (t *terminalPanel) activePane() *termPane {
-	foc, _ := t.ui.win.Canvas().Focused().(*terminal.Terminal)
+	foc := t.ui.win.Canvas().Focused()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if foc != nil {
 		for _, p := range t.panes {
-			if p.bridge.term == foc {
+			if p.isFocused(foc) {
 				return p
 			}
 		}
@@ -195,8 +257,8 @@ func (t *terminalPanel) split(horizontal bool) {
 	leaf.pane = nil
 	leaf.horizontal = horizontal
 	t.rerender()
-	np.bridge.start(np.boot)
-	t.ui.win.Canvas().Focus(np.bridge.term)
+	np.startDisplay(np.boot)
+	np.focusDisplay()
 }
 
 // closePane closes one pane and collapses its split; the last pane falls
@@ -213,7 +275,7 @@ func (t *terminalPanel) closePane(target *termPane) {
 		return
 	}
 	t.removePane(target)
-	target.bridge.close()
+	target.closeDisplay()
 	t.rerender()
 	t.focus()
 }
@@ -236,7 +298,7 @@ func (t *terminalPanel) paneExited(sid string) {
 		return
 	}
 	t.removePane(target)
-	target.bridge.close()
+	target.closeDisplay()
 	t.rerender()
 	t.focus()
 }
@@ -300,10 +362,10 @@ func (t *terminalPanel) onClose() {
 	t.mu.Unlock()
 	var ring []byte
 	for _, p := range panes {
-		if p.id == t.tab.ID {
+		if p.id == t.tab.ID && p.bridge != nil {
 			ring = p.bridge.snapshotRing() // only the primary pane persists
 		}
-		p.bridge.close()
+		p.closeDisplay()
 	}
 	if scrollbackEnabled && len(ring) > 0 {
 		_ = t.ui.app.TerminalSaveScrollback(t.tab.ID, base64.StdEncoding.EncodeToString(ring))
@@ -317,7 +379,7 @@ func (t *terminalPanel) onClose() {
 func (p *termPane) boot(cols, rows int) {
 	t := p.panel
 	primary := p.id == t.tab.ID
-	if primary && scrollbackEnabled {
+	if primary && scrollbackEnabled && p.bridge != nil { // scrollback replay is PTY-path only for now
 		if b64, err := t.ui.app.TerminalLoadScrollback(p.id); err == nil && b64 != "" {
 			if data, err := base64.StdEncoding.DecodeString(b64); err == nil && len(data) > 0 {
 				p.bridge.writePipe(data)
@@ -334,7 +396,7 @@ func (p *termPane) boot(cols, rows int) {
 	}
 	debugf("term %s boot cols=%d rows=%d argv=%v", p.id, cols, rows, argv)
 	if err := t.ui.app.TerminalStartCmd(p.id, cols, rows, t.tab.WorkDir, argv, extraEnv); err != nil {
-		p.bridge.writePipe([]byte("\r\n\x1b[31mfailed to start shell: " + err.Error() + "\x1b[0m\r\n"))
+		p.writeDisplay([]byte("\r\n\x1b[31mfailed to start shell: " + err.Error() + "\x1b[0m\r\n"))
 		return
 	}
 	if cmd := t.tab.InitialCommand; primary && cmd != "" {
@@ -360,12 +422,12 @@ func (p *termPane) resolveArgv() []string {
 		}
 	}
 	if found == nil {
-		p.bridge.writePipe([]byte("\x1b[2mshell profile \"" + name + "\" no longer exists — using default shell\x1b[0m\r\n"))
+		p.writeDisplay([]byte("\x1b[2mshell profile \"" + name + "\" no longer exists — using default shell\x1b[0m\r\n"))
 		return fallback
 	}
 	argv, err := app.SplitCommand(found.Command)
 	if err != nil {
-		p.bridge.writePipe([]byte("\x1b[2mshell profile \"" + name + "\": " + err.Error() + " — using default shell\x1b[0m\r\n"))
+		p.writeDisplay([]byte("\x1b[2mshell profile \"" + name + "\": " + err.Error() + " — using default shell\x1b[0m\r\n"))
 		return fallback
 	}
 	return argv
@@ -374,7 +436,7 @@ func (p *termPane) resolveArgv() []string {
 // onWheel opens the scrollback viewer for this pane's ring on wheel-up.
 func (p *termPane) onWheel(up bool) {
 	t := p.panel
-	if !up || t.overlay.Visible() {
+	if !up || t.overlay.Visible() || p.bridge == nil {
 		return
 	}
 	t.overlay.Objects = []fyne.CanvasObject{
@@ -403,7 +465,7 @@ func (p *termPane) intercept(b []byte) bool {
 					_ = t.ui.app.TerminalInput(p.id, base64.StdEncoding.EncodeToString(data))
 					p.noteCommandStart()
 				}
-				t.ui.win.Canvas().Focus(p.bridge.term)
+				p.focusDisplay()
 			}, t.ui.win).Show()
 	})
 	return true
