@@ -51,10 +51,11 @@ type terminalPanel struct {
 type termPane struct {
 	panel *terminalPanel
 	id    string
-	// Display backend: bridge (PTY + fyne-io/terminal widget) by default, or
-	// view (nvim-style atlas renderer driven by a headless VT emulator) when
-	// TIRAMISU_ATLAS_TERM is set. Exactly one is non-nil. The atlas path is MVP:
-	// no scrollback viewer / OSC-133 / paste guard yet.
+	// Display backend: view (atlas renderer over a headless VT emulator) by
+	// default, or bridge (PTY + fyne-io/terminal widget) when TIRAMISU_PTY is
+	// set. Exactly one is non-nil. The atlas path handles scrollback (wheel),
+	// selection/copy, guarded paste, and OSC-133; the separate scrollback-viewer
+	// overlay remains PTY-only.
 	bridge *ptyBridge
 	view   *termView
 
@@ -144,8 +145,14 @@ func newTerminalPanel(u *UI, st *TabState) *terminalPanel {
 
 func (t *terminalPanel) newPane(id string) *termPane {
 	p := &termPane{panel: t, id: id}
-	if os.Getenv("TIRAMISU_ATLAS_TERM") != "" {
+	// The atlas renderer (VT emulator + glyph atlas) is the default; set
+	// TIRAMISU_PTY=1 to fall back to the fyne-io/terminal widget (same flag the
+	// editor uses).
+	if os.Getenv("TIRAMISU_PTY") == "" {
 		if v, err := newTermView(t.ui, id); err == nil {
+			v.outputHook = p.scanOutput       // OSC-133 command markers
+			v.onCmdStart = p.noteCommandStart // Enter / paste starts a command
+			v.onInput = func() { t.setLastInput(p) }
 			p.view = v
 			return p
 		} else {
