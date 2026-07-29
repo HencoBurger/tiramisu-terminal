@@ -39,6 +39,13 @@ type idePanel struct {
 	fullBtn       *widget.Button
 	modeBox       *fyne.Container // view switcher; visible only for .md buffers
 
+	// Display backend. The default path hosts nvim in a PTY + fyne-io/terminal
+	// widget (bridge). With TIRAMISU_UIATTACH set, the editor instead runs
+	// nvim --embed and renders it directly via grideditor (nvim_ui_attach) —
+	// much faster, no emulator hacks. Exactly one of bridge/embed is non-nil.
+	useEmbed bool
+	embed    *grideditor
+
 	bridge     *ptyBridge
 	socket     string
 	client     *app.NvimClient
@@ -62,14 +69,23 @@ func newIDEPanel(u *UI, st *TabState) *idePanel {
 		return p
 	}
 
-	p.bridge = newPTYBridge(u, st.ID, false)
-	p.bridge.mouseCompat = true
-	p.editorArea = container.NewStack(p.wrappedTerm())
+	// Editor is nvim-only: file navigation lives inside nvim via neo-tree +
+	// telescope. No Fyne file tree / HSplit — one file UI, same process as code.
+	if os.Getenv("TIRAMISU_UIATTACH") != "" {
+		if ge, err := newGridEditor(); err == nil {
+			p.useEmbed = true
+			p.embed = ge
+			p.editorArea = container.NewStack(ge)
+		} else {
+			debugf("ide %s: grid editor init failed, falling back to PTY: %v", st.ID, err)
+		}
+	}
+	if !p.useEmbed {
+		p.bridge = newPTYBridge(u, st.ID, false)
+		p.bridge.mouseCompat = true
+		p.editorArea = container.NewStack(p.wrappedTerm())
+	}
 	p.editor = container.NewBorder(p.buildToolbar(), nil, nil, nil, p.editorArea)
-	// The editor is nvim-only now: file navigation lives inside nvim via
-	// neo-tree (sidebar + file ops) and telescope (fuzzy find), bootstrapped in
-	// boot(). No Fyne file tree / HSplit — one file UI, in the same process as
-	// the code.
 	p.root = container.NewStack(p.editor)
 	return p
 }
@@ -77,6 +93,10 @@ func newIDEPanel(u *UI, st *TabState) *idePanel {
 func (p *idePanel) Object() fyne.CanvasObject { return p.root }
 
 func (p *idePanel) onShow() {
+	if p.useEmbed {
+		p.startEmbed()
+		return
+	}
 	if p.bridge != nil {
 		p.bridge.start(p.boot)
 	}
@@ -84,9 +104,57 @@ func (p *idePanel) onShow() {
 func (p *idePanel) onHide() {}
 
 func (p *idePanel) focus() {
+	if p.useEmbed {
+		if p.embed != nil {
+			p.ui.win.Canvas().Focus(p.embed)
+		}
+		return
+	}
 	if p.bridge != nil {
 		p.ui.win.Canvas().Focus(p.bridge.term)
 	}
+}
+
+// startEmbed launches nvim --embed once and renders it via grideditor
+// (nvim_ui_attach). Mirrors boot() for the embedded backend: the same RPC layer
+// drives colorscheme, buffer restore, plugin bootstrap, and change reloads.
+func (p *idePanel) startEmbed() {
+	p.mu.Lock()
+	if p.started || p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.started = true
+	p.mu.Unlock()
+
+	go func() {
+		rtp := p.ui.app.EnsureEditorTheme() // ~/.tiramisu/nvim — theme + plugins live here
+		client, err := app.StartEmbeddedNvim(p.tab.WorkDir, rtp, p.embed.onRedraw, p.onBufEvent, p.onNvimExit)
+		if err != nil {
+			debugf("ide %s: embed nvim start failed: %v", p.tab.ID, err)
+			return
+		}
+		p.mu.Lock()
+		p.client = client
+		p.mu.Unlock()
+		p.embed.attach(client)
+
+		// VSCode-like colors, unless the user's config sets a colorscheme.
+		client.ApplyColorscheme(rtp, app.EditorThemeName)
+
+		if len(p.tab.OpenFiles) > 0 {
+			_ = client.RestoreBuffers(p.tab.OpenFiles, p.tab.ActiveFile)
+		}
+		p.enableEditorPlugins(client)
+
+		p.unsubWatch = p.ui.app.Bus.Subscribe("editor:file-changed", func(args []any) {
+			if c := p.currentClient(); c != nil {
+				c.Checktime()
+			}
+			p.refreshPreview()
+		})
+		_ = p.ui.app.WatchEditorFiles(p.tab.ID, p.tab.OpenFiles)
+	}()
 }
 
 // boot launches nvim in the PTY with an RPC socket, then dials it to restore
@@ -296,9 +364,12 @@ func (p *idePanel) onNvimExit() {
 	})
 }
 
-// restart rebuilds the PTY bridge and nvim after an exit, reopening the last
-// known buffer list.
+// restart rebuilds nvim after an exit, reopening the last known buffer list.
 func (p *idePanel) restart() {
+	if p.useEmbed {
+		p.restartEmbed()
+		return
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -329,6 +400,35 @@ func (p *idePanel) restart() {
 		p.bridge.mouseCompat = true
 		p.applyViewMode() // rebuild the editor area around the new terminal
 		p.bridge.start(p.boot)
+		p.focus()
+	})
+}
+
+// restartEmbed rebuilds the grid editor + embedded nvim after an exit.
+func (p *idePanel) restartEmbed() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	if p.unsubWatch != nil {
+		p.unsubWatch()
+		p.unsubWatch = nil
+	}
+	p.nvimGone = false
+	p.started = false
+	p.mu.Unlock()
+
+	p.ui.do(func() {
+		if p.overlay != nil {
+			p.root.Remove(p.overlay)
+			p.overlay = nil
+		}
+		if ge, err := newGridEditor(); err == nil { // fresh widget clears the old grid
+			p.embed = ge
+		}
+		p.applyViewMode() // rebuild the editor area around the new grid editor
+		p.startEmbed()
 		p.focus()
 	})
 }

@@ -67,16 +67,25 @@ func (p *idePanel) applyViewMode() {
 	var content fyne.CanvasObject
 	switch p.viewMode {
 	case viewSplit:
-		sp := container.NewHSplit(p.wrappedTerm(), p.previewPane())
+		sp := container.NewHSplit(p.editorDisplay(), p.previewPane())
 		sp.SetOffset(0.5)
 		content = sp
 	case viewFull:
 		content = p.previewPane()
 	default:
-		content = p.wrappedTerm()
+		content = p.editorDisplay()
 	}
 	p.editorArea.Objects = []fyne.CanvasObject{content}
 	p.editorArea.Refresh()
+}
+
+// editorDisplay is the code-view widget: the grid editor (nvim --embed) or the
+// PTY terminal wrapped in a wheel-scroll proxy.
+func (p *idePanel) editorDisplay() fyne.CanvasObject {
+	if p.useEmbed {
+		return p.embed
+	}
+	return p.wrappedTerm()
 }
 
 // previewPane lazily builds the rendered-markdown pane shared by split and

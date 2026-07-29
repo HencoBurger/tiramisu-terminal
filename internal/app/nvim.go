@@ -65,16 +65,21 @@ func DialNvim(socket string, onBuf func(event, file string, modified bool)) (*Nv
 	}
 
 	c := &NvimClient{v: v}
+	if err := configureClient(v, onBuf); err != nil {
+		_ = v.Close()
+		return nil, err
+	}
+	return c, nil
+}
 
-	// IDE presentation defaults and VS Code-style keymaps, applied after the
-	// user's config so the editor tab behaves like an IDE pane even with a
-	// vanilla nvim. guicursor is forced off because the terminal widget
-	// mis-parses nvim's cursor-shape sequence and leaks a stray "q" (cursor
-	// shaping has no visual effect in this GUI terminal anyway). The clipboard
-	// maps use the "+" register, which needs a provider (xclip/wl-clipboard).
-	// The maps are documented in the editor toolbar's Shortcuts popup — keep
-	// the two in sync.
-	const setup2 = `
+// editorSetupLua installs IDE presentation defaults and VS Code-style keymaps,
+// applied after the user's config so the editor tab behaves like an IDE pane
+// even with a vanilla nvim. guicursor is forced off because the (PTY) terminal
+// widget mis-parses nvim's cursor-shape sequence and leaks a stray "q"; it is
+// harmless under the ui_attach renderer, which draws its own cursor. The
+// clipboard maps use the "+" register (needs xclip/wl-clipboard). Documented in
+// the editor toolbar's Shortcuts popup — keep the two in sync.
+const editorSetupLua = `
 pcall(function()
   vim.o.termguicolors = true
   vim.o.number = true
@@ -99,9 +104,9 @@ pcall(function()
   map('i', '<C-v>', '<C-r><C-o>+', {silent=true})
   map('n', '<C-_>', 'gcc', {remap=true, silent=true})
   map('v', '<C-_>', 'gc', {remap=true, silent=true})
-  -- Same guard for the terminal's own paste (bracketed paste / middle-click),
-  -- which nvim routes through vim.paste -> nvim_put. Return false on a
-  -- non-modifiable buffer so the paste is dropped instead of erroring.
+  -- Same guard for a terminal/bracketed paste, which nvim routes through
+  -- vim.paste -> nvim_put. Return false on a non-modifiable buffer so the
+  -- paste is dropped instead of erroring.
   local orig_paste = vim.paste
   vim.paste = function(lines, phase)
     if not vim.bo.modifiable then return false end
@@ -109,23 +114,14 @@ pcall(function()
   end
 end)
 return true`
-	var kok bool
-	_ = v.ExecLua(setup2, &kok)
 
-	if onBuf != nil {
-		if err := v.RegisterHandler("tiramisu_buf", func(event, file string, modified bool) {
-			onBuf(event, file, modified)
-		}); err != nil {
-			_ = v.Close()
-			return nil, err
-		}
-		const setup = `
+// bufAutocmdLua notifies the Go side of buffer-list changes for real file
+// buffers only (buftype ” — skips neo-tree/telescope/help/terminal scratch
+// buffers so their names never land in the persisted open-file list).
+const bufAutocmdLua = `
 local chan = ...
 vim.api.nvim_create_autocmd({'BufAdd','BufEnter','BufDelete','BufModifiedSet','BufWritePost'}, {
   callback = function(ev)
-    -- Only track real file buffers. neo-tree, telescope, help and terminal
-    -- buffers all have a non-empty 'buftype', so skipping those keeps their
-    -- scratch names out of the persisted open-file list.
     local bt = ''
     pcall(function() bt = vim.bo[ev.buf].buftype end)
     if bt ~= '' then return end
@@ -134,13 +130,26 @@ vim.api.nvim_create_autocmd({'BufAdd','BufEnter','BufDelete','BufModifiedSet','B
   end,
 })
 return true`
+
+// configureClient applies the IDE keymaps/options and installs the buffer-list
+// autocmds on a freshly-connected nvim. Shared by the PTY (DialNvim) and the
+// embedded (StartEmbeddedNvim) editor paths.
+func configureClient(v *nvim.Nvim, onBuf func(event, file string, modified bool)) error {
+	var kok bool
+	_ = v.ExecLua(editorSetupLua, &kok)
+
+	if onBuf != nil {
+		if err := v.RegisterHandler("tiramisu_buf", func(event, file string, modified bool) {
+			onBuf(event, file, modified)
+		}); err != nil {
+			return err
+		}
 		var ok bool
-		if err := v.ExecLua(setup, &ok, v.ChannelID()); err != nil {
-			_ = v.Close()
-			return nil, err
+		if err := v.ExecLua(bufAutocmdLua, &ok, v.ChannelID()); err != nil {
+			return err
 		}
 	}
-	return c, nil
+	return nil
 }
 
 // call runs fn against the connection with a timeout, marking the client dead on
@@ -361,6 +370,27 @@ func (c *NvimClient) Notify(msg string) {
 // Input feeds keys (nvim key notation, e.g. "<ScrollWheelUp>") into nvim.
 func (c *NvimClient) Input(keys string) {
 	_ = c.call(func(v *nvim.Nvim) error { _, err := v.Input(keys); return err })
+}
+
+// AttachUI attaches this connection as a UI (ext_linegrid) at the given grid
+// size, so nvim streams "redraw" events to the handler registered on the
+// connection. Used by the embedded (ui_attach) editor renderer.
+func (c *NvimClient) AttachUI(cols, rows int) error {
+	return c.call(func(v *nvim.Nvim) error {
+		return v.AttachUI(cols, rows, map[string]interface{}{"ext_linegrid": true})
+	})
+}
+
+// ResizeUI tells nvim the attached grid changed size.
+func (c *NvimClient) ResizeUI(cols, rows int) error {
+	return c.call(func(v *nvim.Nvim) error { return v.TryResizeUI(cols, rows) })
+}
+
+// InputMouse forwards a mouse action to the attached UI: button "left"/"right"/
+// "middle"/"wheel" with action "press"/"drag"/"release" (or "up"/"down" for the
+// wheel) at grid cell (row,col).
+func (c *NvimClient) InputMouse(button, action, modifier string, row, col int) {
+	_ = c.call(func(v *nvim.Nvim) error { return v.InputMouse(button, action, modifier, 0, row, col) })
 }
 
 // GotoLine jumps the current window to a 1-based line and centers the view.
