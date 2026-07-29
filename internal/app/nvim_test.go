@@ -88,6 +88,23 @@ func TestNvimRPCIntegration(t *testing.T) {
 		t.Fatalf("unexpected dirty buffers: %v", dirty)
 	}
 
+	// Pasting into a non-modifiable buffer (e.g. the neo-tree sidebar) must not
+	// raise the blocking E21 "Cannot make changes" prompt — DialNvim's setup2
+	// installs a modifiable guard on vim.paste and the <C-v> map.
+	pasteGuard := `
+local ok, err = pcall(function()
+  vim.cmd('enew'); vim.bo.modifiable = false
+  vim.api.nvim_paste('NOPE', true, -1)
+end)
+return (ok and '' or tostring(err))`
+	var pasteErr string
+	if err := client.v.ExecLua(pasteGuard, &pasteErr); err != nil {
+		t.Fatalf("paste-guard exec: %v", err)
+	}
+	if pasteErr != "" {
+		t.Fatalf("paste into non-modifiable buffer errored (guard missing): %s", pasteErr)
+	}
+
 	client.Quit(true) // best-effort; nvim closes the session as it exits
 }
 

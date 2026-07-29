@@ -93,10 +93,20 @@ pcall(function()
   map({'n','i'}, '<C-a>', '<Esc>ggVG')
   map('v', '<C-c>', '"+y', {silent=true})
   map('v', '<C-x>', '"+d', {silent=true})
-  map('n', '<C-v>', '"+p', {silent=true})
+  -- Guard paste on non-modifiable buffers (neo-tree, help): pasting there
+  -- otherwise raises a blocking E21 "Cannot make changes" hit-enter prompt.
+  map('n', '<C-v>', function() if vim.bo.modifiable then vim.cmd('normal! "+p') end end, {silent=true})
   map('i', '<C-v>', '<C-r><C-o>+', {silent=true})
   map('n', '<C-_>', 'gcc', {remap=true, silent=true})
   map('v', '<C-_>', 'gc', {remap=true, silent=true})
+  -- Same guard for the terminal's own paste (bracketed paste / middle-click),
+  -- which nvim routes through vim.paste -> nvim_put. Return false on a
+  -- non-modifiable buffer so the paste is dropped instead of erroring.
+  local orig_paste = vim.paste
+  vim.paste = function(lines, phase)
+    if not vim.bo.modifiable then return false end
+    return orig_paste(lines, phase)
+  end
 end)
 return true`
 	var kok bool
