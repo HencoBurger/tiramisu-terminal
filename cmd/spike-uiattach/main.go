@@ -448,29 +448,33 @@ func (e *editor) wireInput(win fyne.Window) {
 			e.input(s)
 		}
 	})
+	// Fyne's glfw driver turns Ctrl+C/V/X/A/Z/Y into standard shortcut types,
+	// so they never arrive as CustomShortcut — skip them here.
+	std := map[rune]bool{'a': true, 'c': true, 'v': true, 'x': true, 'z': true, 'y': true}
 	for r := 'a'; r <= 'z'; r++ {
+		if std[r] {
+			continue
+		}
 		key := fyne.KeyName(strings.ToUpper(string(r)))
 		ch := r
 		c.AddShortcut(&desktop.CustomShortcut{KeyName: key, Modifier: fyne.KeyModifierControl},
 			func(fyne.Shortcut) { e.input(fmt.Sprintf("<C-%c>", ch)) })
 	}
+	// Register the standard shortcuts and forward the matching Ctrl-key to nvim,
+	// where <C-c>/<C-x> yank/delete to "+ and <C-v>/<C-a> paste/select-all.
+	c.AddShortcut(&fyne.ShortcutCopy{}, func(fyne.Shortcut) { e.input("<C-c>") })
+	c.AddShortcut(&fyne.ShortcutCut{}, func(fyne.Shortcut) { e.input("<C-x>") })
+	c.AddShortcut(&fyne.ShortcutPaste{}, func(fyne.Shortcut) { e.input("<C-v>") })
+	c.AddShortcut(&fyne.ShortcutSelectAll{}, func(fyne.Shortcut) { e.input("<C-a>") })
 }
 
 func (e *editor) input(keys string) {
 	go func() { _, _ = e.v.Input(keys) }()
 }
 
-// mouse forwards a mouse action to nvim at the grid cell under pos, so drag-
-// select, click-to-position, and wheel-scroll behave like the real editor.
-func (e *editor) mouse(button, action string, pos fyne.Position) {
-	col := int(pos.X) / e.at.cellW
-	row := int(pos.Y) / e.at.cellH
-	if col < 0 {
-		col = 0
-	}
-	if row < 0 {
-		row = 0
-	}
+// mouse forwards a mouse action to nvim at grid cell (col,row), so drag-select,
+// click-to-position, and wheel-scroll behave like the real editor.
+func (e *editor) mouse(button, action string, col, row int) {
 	go func() { _ = e.v.InputMouse(button, action, "", 0, row, col) }()
 }
 
@@ -488,16 +492,48 @@ func newGridView(e *editor) *gridView {
 
 func (g *gridView) CreateRenderer() fyne.WidgetRenderer { return widget.NewSimpleRenderer(g.e.img) }
 
-func (g *gridView) MouseDown(ev *desktop.MouseEvent) { g.e.mouse("left", "press", ev.Position) }
-func (g *gridView) MouseUp(ev *desktop.MouseEvent)   { g.e.mouse("left", "release", ev.Position) }
-func (g *gridView) Dragged(ev *fyne.DragEvent)       { g.e.mouse("left", "drag", ev.Position) }
-func (g *gridView) DragEnd()                         {}
+// cellAt maps a pointer position to a grid cell using the widget's actual size,
+// so it stays correct when the image is stretched or on a HiDPI display.
+func (g *gridView) cellAt(pos fyne.Position) (col, row int) {
+	sz := g.Size()
+	if sz.Width <= 0 || sz.Height <= 0 || g.e.w == 0 || g.e.h == 0 {
+		return 0, 0
+	}
+	col = int(pos.X / sz.Width * float32(g.e.w))
+	row = int(pos.Y / sz.Height * float32(g.e.h))
+	if col < 0 {
+		col = 0
+	}
+	if row < 0 {
+		row = 0
+	}
+	return col, row
+}
+
+func (g *gridView) MouseDown(ev *desktop.MouseEvent) {
+	col, row := g.cellAt(ev.Position)
+	g.e.mouse("left", "press", col, row)
+}
+
+func (g *gridView) MouseUp(ev *desktop.MouseEvent) {
+	col, row := g.cellAt(ev.Position)
+	g.e.mouse("left", "release", col, row)
+}
+
+func (g *gridView) Dragged(ev *fyne.DragEvent) {
+	col, row := g.cellAt(ev.Position)
+	g.e.mouse("left", "drag", col, row)
+}
+
+func (g *gridView) DragEnd() {}
+
 func (g *gridView) Scrolled(ev *fyne.ScrollEvent) {
 	action := "up"
 	if ev.Scrolled.DY < 0 {
 		action = "down"
 	}
-	g.e.mouse("wheel", action, ev.Position)
+	col, row := g.cellAt(ev.Position)
+	g.e.mouse("wheel", action, col, row)
 }
 
 // bench auto-drives a scroll storm so per-flush render time can be measured
