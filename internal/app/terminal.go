@@ -234,7 +234,13 @@ func (a *App) readTerminalOutput(session *PTYSession) {
 	defer close(session.done)
 	defer a.safeEmit("terminal:exit", session.id)
 
-	buf := make([]byte, 4096)
+	// Read in 32KB blocks to match the terminal widget's own read buffer.
+	// The widget refreshes once per read that ends on a clean parse boundary,
+	// and each refresh is a blocking main-thread render — so slicing nvim's
+	// full-screen redraws (neo-tree/telescope especially) into 4KB chunks
+	// forced ~8x more refreshes than necessary, the main cause of sluggish
+	// redraws. One PTY read now maps to ~one widget refresh.
+	buf := make([]byte, 32768)
 	for {
 		n, err := session.pty.Read(buf)
 		if n > 0 {
