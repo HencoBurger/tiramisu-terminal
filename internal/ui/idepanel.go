@@ -39,10 +39,10 @@ type idePanel struct {
 	fullBtn       *widget.Button
 	modeBox       *fyne.Container // view switcher; visible only for .md buffers
 
-	// Display backend. The default path hosts nvim in a PTY + fyne-io/terminal
-	// widget (bridge). With TIRAMISU_UIATTACH set, the editor instead runs
-	// nvim --embed and renders it directly via grideditor (nvim_ui_attach) —
-	// much faster, no emulator hacks. Exactly one of bridge/embed is non-nil.
+	// Display backend. By default the editor runs nvim --embed and renders it
+	// directly via grideditor (nvim_ui_attach) — much faster, no emulator hacks.
+	// TIRAMISU_PTY=1 falls back to hosting nvim in a PTY + fyne-io/terminal
+	// widget (bridge). Exactly one of bridge/embed is non-nil.
 	useEmbed bool
 	embed    *grideditor
 
@@ -71,7 +71,9 @@ func newIDEPanel(u *UI, st *TabState) *idePanel {
 
 	// Editor is nvim-only: file navigation lives inside nvim via neo-tree +
 	// telescope. No Fyne file tree / HSplit — one file UI, same process as code.
-	if os.Getenv("TIRAMISU_UIATTACH") != "" {
+	// The embedded (nvim --embed + ui_attach) renderer is the default; set
+	// TIRAMISU_PTY=1 to fall back to the legacy PTY + terminal-widget editor.
+	if os.Getenv("TIRAMISU_PTY") == "" {
 		if ge, err := newGridEditor(); err == nil {
 			p.useEmbed = true
 			p.embed = ge
