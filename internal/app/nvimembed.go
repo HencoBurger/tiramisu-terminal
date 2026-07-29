@@ -29,7 +29,13 @@ func StartEmbeddedNvim(workDir, rtp string,
 
 	args := []string{"--embed"}
 	if rtp != "" {
-		args = append(args, "--cmd", "set packpath^="+rtp, "--cmd", "set runtimepath^="+rtp)
+		// runtimepath (NOT packpath) so the bundled colorscheme under rtp/colors
+		// loads, WITHOUT auto-loading rtp/pack/*/start plugins at startup.
+		// EnableEditorPlugins packadds those at runtime, and its "did the user
+		// already configure neo-tree?" guard depends on the bundled plugins not
+		// being loadable before it runs — otherwise our setup() (ASCII icons) is
+		// skipped and neo-tree falls back to its Nerd-Font defaults (tofu).
+		args = append(args, "--cmd", "set runtimepath^="+rtp)
 	}
 	cmd := exec.Command("nvim", args...)
 	cmd.Dir = workDir
