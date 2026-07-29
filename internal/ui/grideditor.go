@@ -417,15 +417,38 @@ func (g *grideditor) TypedShortcut(s fyne.Shortcut) {
 	}
 }
 
+// mouseButton maps a Fyne mouse button to nvim's button name. Middle/other are
+// dropped: nvim's middle-click pastes the primary selection, which raises a
+// blocking E21 on a non-modifiable buffer (the file tree).
+func mouseButton(b desktop.MouseButton) string {
+	switch b {
+	case desktop.MouseButtonPrimary:
+		return "left"
+	case desktop.MouseButtonSecondary:
+		return "right"
+	}
+	return ""
+}
+
 // Mouseable + Draggable + Scrollable
 func (g *grideditor) MouseDown(ev *desktop.MouseEvent) {
-	fyne.CurrentApp().Driver().CanvasForObject(g).Focus(g)
+	if c := fyne.CurrentApp().Driver().CanvasForObject(g); c != nil {
+		c.Focus(g)
+	}
+	btn := mouseButton(ev.Button)
+	if btn == "" {
+		return
+	}
 	col, row := g.cellAt(ev.Position)
-	g.mouse("left", "press", col, row)
+	g.mouse(btn, "press", col, row)
 }
 func (g *grideditor) MouseUp(ev *desktop.MouseEvent) {
+	btn := mouseButton(ev.Button)
+	if btn == "" {
+		return
+	}
 	col, row := g.cellAt(ev.Position)
-	g.mouse("left", "release", col, row)
+	g.mouse(btn, "release", col, row)
 }
 func (g *grideditor) Dragged(ev *fyne.DragEvent) {
 	col, row := g.cellAt(ev.Position)

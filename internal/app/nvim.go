@@ -112,6 +112,14 @@ pcall(function()
     if not vim.bo.modifiable then return false end
     return orig_paste(lines, phase)
   end
+  -- Put on a non-modifiable buffer (neo-tree, help) raises a blocking E21.
+  -- Guard the put operators, and drop nvim's built-in right-click PopUp menu
+  -- (its Paste/Cut/Delete items edit and would E21 when right-clicking the
+  -- file tree; those items bypass keymaps because they use noremenu).
+  for _, op in ipairs({'p', 'P', 'gp', 'gP'}) do
+    map('n', op, function() return vim.bo.modifiable and op or '' end, {expr=true, silent=true})
+  end
+  pcall(vim.cmd, 'silent! aunmenu PopUp')
 end)
 return true`
 
