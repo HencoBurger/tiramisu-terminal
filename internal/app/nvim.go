@@ -113,6 +113,12 @@ return true`
 local chan = ...
 vim.api.nvim_create_autocmd({'BufAdd','BufEnter','BufDelete','BufModifiedSet','BufWritePost'}, {
   callback = function(ev)
+    -- Only track real file buffers. neo-tree, telescope, help and terminal
+    -- buffers all have a non-empty 'buftype', so skipping those keeps their
+    -- scratch names out of the persisted open-file list.
+    local bt = ''
+    pcall(function() bt = vim.bo[ev.buf].buftype end)
+    if bt ~= '' then return end
     local ok, mod = pcall(function() return vim.bo[ev.buf].modified end)
     vim.rpcnotify(chan, 'tiramisu_buf', ev.event, ev.file or '', ok and mod or false)
   end,
@@ -223,6 +229,123 @@ end
 return true`
 	var ok bool
 	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok, rtpDir, name) })
+}
+
+// editorPluginSetup loads the bundled neo-tree/telescope stack and configures
+// it for the GUI terminal. It measures the user's baseline BEFORE touching
+// packpath: prepending packpath alone makes our copies require-able, so checking
+// afterwards would falsely look like the user already had the plugins and skip
+// our setup() — leaving neo-tree on its Nerd-Font defaults (tofu in this font).
+//
+// If the user's own config already provides neo-tree/telescope we leave their
+// setup untouched (same courtesy as ApplyColorscheme) and only add the keymaps,
+// so <C-b>/<C-p> work either way. Icons are ASCII/box-drawing because the GUI
+// terminal renders Fyne's default font, which has no Nerd Font glyphs.
+const editorPluginSetup = `
+local root, names = ...
+local had_nt = pcall(require, 'neo-tree')
+local had_ts = pcall(require, 'telescope')
+vim.opt.packpath:prepend(root)
+for _, n in ipairs(names) do
+  -- Add our bundled copy unless the user already had that plugin; deps
+  -- (plenary/nui) are always added and packadd of a loaded package is a no-op.
+  local user = ({['neo-tree.nvim']=had_nt, ['telescope.nvim']=had_ts})[n]
+  if user ~= true then pcall(vim.cmd.packadd, n) end
+end
+if not had_nt and pcall(require, 'neo-tree') then
+  require('neo-tree').setup({
+    close_if_last_window = true,
+    popup_border_style = 'rounded',
+    enable_git_status = true,
+    enable_diagnostics = false,
+    default_component_configs = {
+      indent = { with_markers = true, indent_marker = '│', last_indent_marker = '└',
+                 with_expanders = true, expander_collapsed = '▸', expander_expanded = '▾' },
+      icon = { folder_closed = '▸', folder_open = '▾', folder_empty = '·', default = '' },
+      modified = { symbol = '●' },
+      git_status = { symbols = { added='+', modified='~', deleted='-', renamed='>',
+                     untracked='?', ignored='.', unstaged='*', staged='+', conflict='!' } },
+    },
+    window = { width = 30 },
+    filesystem = {
+      follow_current_file = { enabled = true },
+      use_libuv_file_watcher = true,
+      filtered_items = { visible = true, hide_dotfiles = false, hide_gitignored = false },
+    },
+  })
+end
+if not had_ts and pcall(require, 'telescope') then
+  require('telescope').setup({
+    defaults = {
+      sorting_strategy = 'ascending',
+      layout_strategy = 'flex',
+      layout_config = { prompt_position = 'top' },
+      prompt_prefix = '> ',
+      selection_caret = '> ',
+      entry_prefix = '  ',
+      borderchars = { '─','│','─','│','┌','┐','┘','└' },
+      file_ignore_patterns = { '%.git/', 'node_modules/' },
+    },
+    pickers = { find_files = { hidden = true } },
+  })
+end
+pcall(function()
+  local map = vim.keymap.set
+  if pcall(require, 'neo-tree.command') then
+    map('n', '<C-b>', function()
+      require('neo-tree.command').execute({toggle=true, source='filesystem', position='left', reveal=true})
+    end, {silent=true, desc='Toggle file tree'})
+  end
+  if pcall(require, 'telescope.builtin') then
+    -- Normal mode only: leaving insert-mode <C-p> alone keeps keyword completion.
+    map('n', '<C-p>', function() require('telescope.builtin').find_files() end,
+      {silent=true, desc='Find files'})
+  end
+end)
+return true`
+
+// EnableEditorPlugins adds the app's nvim runtime root to packpath, loads the
+// bundled neo-tree/telescope stack, configures it, and installs the file-tree /
+// fuzzy-find keymaps. root/names come from App.EnsureEditorPlugins; a nil or
+// empty set is a no-op (e.g. when the plugins failed to install).
+func (c *NvimClient) EnableEditorPlugins(root string, names []string) error {
+	if root == "" || len(names) == 0 {
+		return nil
+	}
+	var ok bool
+	return c.call(func(v *nvim.Nvim) error { return v.ExecLua(editorPluginSetup, &ok, root, names) })
+}
+
+// ToggleFileTree toggles the neo-tree filesystem sidebar (same as <C-b>). Used
+// by the editor toolbar; a no-op if neo-tree isn't installed.
+func (c *NvimClient) ToggleFileTree() {
+	const lua = `pcall(function() require('neo-tree.command').execute({toggle=true, source='filesystem', position='left', reveal=true}) end) return true`
+	var ok bool
+	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok) })
+}
+
+// FindFiles opens the telescope file picker (same as <C-p>). No-op without
+// telescope. stopinsert first so it opens cleanly if nvim was in insert mode.
+func (c *NvimClient) FindFiles() {
+	const lua = `pcall(function() vim.cmd('stopinsert'); require('telescope.builtin').find_files() end) return true`
+	var ok bool
+	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok) })
+}
+
+// LiveGrep opens telescope's project-wide live grep (ripgrep-backed). No-op
+// without telescope.
+func (c *NvimClient) LiveGrep() {
+	const lua = `pcall(function() vim.cmd('stopinsert'); require('telescope.builtin').live_grep() end) return true`
+	var ok bool
+	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok) })
+}
+
+// Notify shows a short message in nvim's message area (used for first-run plugin
+// install progress). Best-effort.
+func (c *NvimClient) Notify(msg string) {
+	const lua = `local m = ... ; pcall(vim.api.nvim_echo, {{m, 'Comment'}}, false, {}) return true`
+	var ok bool
+	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok, msg) })
 }
 
 // Input feeds keys (nvim key notation, e.g. "<ScrollWheelUp>") into nvim.

@@ -24,10 +24,8 @@ type idePanel struct {
 	ui  *UI
 	tab *TabState
 
-	tree     *widget.Tree
 	editor   *fyne.Container // border: toolbar + editorArea
-	split    *container.Split
-	root     *fyne.Container // stack: split + optional crash overlay
+	root     *fyne.Container // stack: editor + optional crash overlay
 	overlay  fyne.CanvasObject
 	nvimGone bool
 
@@ -64,21 +62,15 @@ func newIDEPanel(u *UI, st *TabState) *idePanel {
 		return p
 	}
 
-	root := st.WorkDir
-	if root == "" {
-		root = "."
-	}
-	p.tree = u.newFileTree(root, p.openInEditor)
 	p.bridge = newPTYBridge(u, st.ID, false)
 	p.bridge.mouseCompat = true
 	p.editorArea = container.NewStack(p.wrappedTerm())
 	p.editor = container.NewBorder(p.buildToolbar(), nil, nil, nil, p.editorArea)
-	// widget.Tree scrolls itself (its renderer holds an internal scroller);
-	// don't wrap it in another container.Scroll — the nested layer just adds
-	// event/layout overhead and makes scrolling feel sluggish.
-	p.split = container.NewHSplit(p.tree, p.editor)
-	p.split.SetOffset(0.22)
-	p.root = container.NewStack(p.split)
+	// The editor is nvim-only now: file navigation lives inside nvim via
+	// neo-tree (sidebar + file ops) and telescope (fuzzy find), bootstrapped in
+	// boot(). No Fyne file tree / HSplit — one file UI, in the same process as
+	// the code.
+	p.root = container.NewStack(p.editor)
 	return p
 }
 
@@ -144,9 +136,18 @@ func (p *idePanel) boot(cols, rows int) {
 		// VSCode-like colors, unless the user's config sets a colorscheme.
 		client.ApplyColorscheme(p.ui.app.EnsureEditorTheme(), app.EditorThemeName)
 
+		// Restore the user's open files first so they reappear promptly — the
+		// plugin bootstrap below can block on a network clone on the very first
+		// launch, and buffers shouldn't wait on that.
 		if len(p.tab.OpenFiles) > 0 {
 			_ = client.RestoreBuffers(p.tab.OpenFiles, p.tab.ActiveFile)
 		}
+
+		// Bootstrap the in-nvim file navigation (neo-tree + telescope). The
+		// plugins ship inside the binary and are extracted on the first editor
+		// launch — a fast local unpack, no network, no download wait. Runs here
+		// (already off the UI goroutine) so nvim stays interactive meanwhile.
+		p.enableEditorPlugins(client)
 		p.unsubWatch = p.ui.app.Bus.Subscribe("editor:file-changed", func(args []any) {
 			if c := p.currentClient(); c != nil {
 				c.Checktime()
@@ -163,11 +164,21 @@ func (p *idePanel) currentClient() *app.NvimClient {
 	return p.client
 }
 
-// openInEditor opens a tree-selected file in nvim. The RPC runs off the UI
-// goroutine so clicking a file never blocks the interface on nvim's response.
-func (p *idePanel) openInEditor(path string) {
-	if c := p.currentClient(); c != nil {
-		go func() { _ = c.OpenFile(path, 0) }()
+// enableEditorPlugins extracts (first run only) and loads the bundled neo-tree /
+// telescope stack into the connected nvim, surfacing first-run progress in
+// nvim's message line. Best-effort: if extraction fails (e.g. disk full) the
+// editor still works, just without the tree/finder, and the reason is shown in
+// nvim rather than failing the tab.
+func (p *idePanel) enableEditorPlugins(client *app.NvimClient) {
+	root, names, err := p.ui.app.EnsureEditorPlugins(func(msg string) { client.Notify(msg) })
+	if err != nil {
+		debugf("ide %s: editor plugins: %v", p.tab.ID, err)
+		client.Notify("File tree unavailable: " + err.Error())
+	}
+	if root != "" && len(names) > 0 {
+		if eerr := client.EnableEditorPlugins(root, names); eerr != nil {
+			debugf("ide %s: enable editor plugins: %v", p.tab.ID, eerr)
+		}
 	}
 }
 
@@ -326,9 +337,15 @@ func (p *idePanel) restart() {
 // shortcuts popup, and the markdown view switcher (Code / Split / Preview;
 // the active mode is highlighted).
 func (p *idePanel) buildToolbar() *fyne.Container {
+	filesBtn := widget.NewButtonWithIcon("Files", theme.FolderOpenIcon(), func() { p.pluginAction((*app.NvimClient).ToggleFileTree) })
+	filesBtn.Importance = widget.LowImportance
+	findBtn := widget.NewButtonWithIcon("Find file", theme.FileIcon(), func() { p.pluginAction((*app.NvimClient).FindFiles) })
+	findBtn.Importance = widget.LowImportance
+	searchBtn := widget.NewButtonWithIcon("Search", theme.SearchIcon(), func() { p.pluginAction((*app.NvimClient).LiveGrep) })
+	searchBtn.Importance = widget.LowImportance
 	runBtn := widget.NewButtonWithIcon("Run", theme.MediaPlayIcon(), p.showRunMenu)
 	runBtn.Importance = widget.LowImportance
-	gotoBtn := widget.NewButtonWithIcon("Go to line", theme.SearchIcon(), p.promptGotoLine)
+	gotoBtn := widget.NewButtonWithIcon("Go to line", theme.MenuExpandIcon(), p.promptGotoLine)
 	gotoBtn.Importance = widget.LowImportance
 	helpBtn := widget.NewButtonWithIcon("", theme.HelpIcon(), p.showShortcutsPopup)
 	helpBtn.Importance = widget.LowImportance
@@ -338,7 +355,20 @@ func (p *idePanel) buildToolbar() *fyne.Container {
 	p.styleModeButtons()
 	p.modeBox = container.NewHBox(p.codeBtn, p.splitBtn, p.fullBtn)
 	p.modeBox.Hide() // shown by syncModeUI once an .md buffer is active
-	return container.NewHBox(runBtn, gotoBtn, helpBtn, p.modeBox)
+	return container.NewHBox(filesBtn, findBtn, searchBtn, runBtn, gotoBtn, helpBtn, p.modeBox)
+}
+
+// pluginAction runs an in-nvim navigation action (neo-tree/telescope) from a
+// toolbar button. It focuses the terminal first so the tree/picker that opens
+// takes keyboard input, then fires the RPC off the UI goroutine so the click
+// never blocks on nvim.
+func (p *idePanel) pluginAction(action func(*app.NvimClient)) {
+	c := p.currentClient()
+	if c == nil {
+		return
+	}
+	p.focus()
+	go action(c)
 }
 
 // promptGotoLine asks for a line number and jumps the editor there.
@@ -372,9 +402,12 @@ const editorShortcutsMD = `## Editing
 - **Ctrl+V** — paste
 - **Ctrl+/** — toggle comment
 
-## Navigation
+## Files & navigation
 
-- **Ctrl+F** — find (type pattern, Enter; then n / N for next / previous)
+- **Ctrl+B** — toggle the file tree (neo-tree): create / rename / delete with **a** / **r** / **d**
+- **Ctrl+P** — fuzzy-find files (telescope)
+- **Search** (toolbar) — grep across the project (telescope live grep)
+- **Ctrl+F** — find in file (type pattern, Enter; then n / N for next / previous)
 - **Ctrl+G** — go to line (type the number, Enter)
 - **Mouse** — click to place the cursor, wheel to scroll
 

@@ -166,6 +166,9 @@ type App struct {
 	closingMu        sync.RWMutex
 	watcher          *fileWatcher
 	watcherMu        sync.Mutex
+	// pluginMu serializes the one-time editor plugin bootstrap so two editor
+	// tabs opening at once don't race the clone (see EnsureEditorPlugins).
+	pluginMu sync.Mutex
 	// Cache of per-model metadata (key "provider/model"), fetched lazily from
 	// each provider's model list at most once per app run.
 	modelCtxLens    map[string]int

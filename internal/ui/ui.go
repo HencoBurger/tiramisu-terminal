@@ -59,11 +59,18 @@ type UI struct {
 	// reinstallShortcuts can remove exactly those objects on rebind.
 	installedShortcuts []fyne.Shortcut
 
-	// dirCache memoizes path→isDir for the IDE file tree.
-	dirCache map[string]bool
-
 	// unsub collects bus unsubscribe funcs, released on shutdown.
 	unsub []func()
+}
+
+// baseName returns the final path element (the file/dir name) of p.
+func baseName(p string) string {
+	for i := len(p) - 1; i >= 0; i-- {
+		if p[i] == '/' {
+			return p[i+1:]
+		}
+	}
+	return p
 }
 
 // New builds the UI shell around an already-started app.App.
