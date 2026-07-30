@@ -37,10 +37,13 @@ type termView struct {
 	defFg, defBg color.NRGBA
 
 	// hooks wired by termPane: raw PTY output (OSC-133 scan), command start
-	// (Enter/paste), and input activity (which pane is active).
+	// (Enter/paste), input activity (which pane is active), and a one-shot
+	// first-frame-painted signal (hides the restore spinner).
 	outputHook func([]byte)
 	onCmdStart func()
 	onInput    func()
+	onReady    func()
+	readyFired bool
 
 	mu              sync.Mutex
 	started         bool
@@ -49,6 +52,9 @@ type termView struct {
 	unsub           func()
 	resizeTimer     *time.Timer
 	renderScheduled bool
+
+	ringMu sync.Mutex
+	ring   []byte // raw PTY output captured for scrollback persistence
 
 	scrollOff int // lines scrolled up from the live bottom (0 = bottom)
 
@@ -88,8 +94,18 @@ func newTermView(u *UI, id string) (*termView, error) {
 func (v *termView) CreateRenderer() fyne.WidgetRenderer { return widget.NewSimpleRenderer(v.img) }
 
 // start subscribes to PTY output and launches the shell at the best-known grid
-// size. Called from onShow; Resize afterward just adjusts the PTY/emulator size.
+// size. Called from onShow (every activation) — idempotent, so revisiting the
+// tab doesn't try to start the shell again. Resize afterward just adjusts size.
 func (v *termView) start(boot func(cols, rows int)) {
+	v.mu.Lock()
+	if v.started {
+		v.mu.Unlock()
+		return
+	}
+	v.started = true
+	cols, rows := v.lastCols, v.lastRows
+	v.mu.Unlock()
+
 	v.unsub = v.ui.app.Bus.Subscribe("terminal:output", func(args []any) {
 		if len(args) != 2 {
 			return
@@ -105,14 +121,11 @@ func (v *termView) start(boot func(cols, rows int)) {
 		if v.outputHook != nil {
 			v.outputHook(data)
 		}
+		v.captureRing(data)
 		_, _ = v.em.Write(data)
 		v.scheduleRender()
 	})
 
-	v.mu.Lock()
-	cols, rows := v.lastCols, v.lastRows
-	v.started = true
-	v.mu.Unlock()
 	if boot != nil {
 		go boot(cols, rows)
 	}
@@ -123,6 +136,22 @@ func (v *termView) close() {
 		v.unsub()
 	}
 	_ = v.ui.app.TerminalStop(v.id)
+}
+
+// captureRing tees raw PTY output into a bounded ring for scrollback persistence.
+func (v *termView) captureRing(data []byte) {
+	v.ringMu.Lock()
+	v.ring = append(v.ring, data...)
+	if len(v.ring) > maxRingBytes {
+		v.ring = v.ring[len(v.ring)-maxRingBytes:]
+	}
+	v.ringMu.Unlock()
+}
+
+func (v *termView) snapshotRing() []byte {
+	v.ringMu.Lock()
+	defer v.ringMu.Unlock()
+	return append([]byte{}, v.ring...)
 }
 
 // ---- rendering ----
@@ -227,6 +256,16 @@ func (v *termView) render() {
 	fyne.Do(func() {
 		v.img.Image = buf
 		v.img.Refresh()
+		v.mu.Lock()
+		fire := !v.readyFired && v.onReady != nil
+		if fire {
+			v.readyFired = true
+		}
+		cb := v.onReady
+		v.mu.Unlock()
+		if fire {
+			cb()
+		}
 	})
 }
 

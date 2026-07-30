@@ -43,6 +43,12 @@ type terminalPanel struct {
 	paneSeq   int
 	lastInput *termPane
 	unsubExit func()
+
+	// restore spinner (atlas panes): shown if the first frame takes a beat.
+	loading      fyne.CanvasObject
+	loadStop     func()
+	loadTimer    *time.Timer
+	loadingArmed bool
 }
 
 // termPane is one shell inside a terminal tab, with per-pane paste-guard and
@@ -113,6 +119,14 @@ func (p *termPane) writeDisplay(b []byte) {
 		return
 	}
 	p.bridge.writePipe(b)
+}
+
+// snapshotRing returns the captured scrollback bytes for persistence.
+func (p *termPane) snapshotRing() []byte {
+	if p.view != nil {
+		return p.view.snapshotRing()
+	}
+	return p.bridge.snapshotRing()
 }
 
 // paneNode is the split layout tree: a leaf (pane != nil) or a split node.
@@ -200,10 +214,58 @@ func (t *terminalPanel) onShow() {
 	}
 	t.mu.Lock()
 	panes := append([]*termPane{}, t.panes...)
+	arm := !t.loadingArmed
+	t.loadingArmed = true
 	t.mu.Unlock()
+
+	// On the first show, arm a restore spinner over the primary atlas pane —
+	// shown only if the first frame (shell prompt / restored scrollback) takes
+	// more than a beat, hidden when it paints. Set onReady before startDisplay
+	// so the first frame can't be missed.
+	if arm {
+		for _, p := range panes {
+			if p.id == t.tab.ID && p.view != nil {
+				p.view.onReady = t.finishLoading
+				t.loadTimer = time.AfterFunc(150*time.Millisecond, func() { t.ui.do(t.showLoading) })
+				break
+			}
+		}
+	}
 	for _, p := range panes {
 		p.startDisplay(p.boot)
 	}
+}
+
+// showLoading overlays a restore spinner on the terminal (UI goroutine).
+func (t *terminalPanel) showLoading() {
+	if t.loading != nil {
+		return
+	}
+	t.loading, t.loadStop = newLoadingOverlay("Restoring terminal…")
+	t.root.Add(t.loading)
+	t.root.Refresh()
+}
+
+// finishLoading stops the delay timer and removes the spinner. Safe from any
+// goroutine (onReady fires on the UI goroutine).
+func (t *terminalPanel) finishLoading() {
+	t.mu.Lock()
+	if t.loadTimer != nil {
+		t.loadTimer.Stop()
+		t.loadTimer = nil
+	}
+	t.mu.Unlock()
+	t.ui.do(func() {
+		if t.loading != nil {
+			if t.loadStop != nil {
+				t.loadStop()
+				t.loadStop = nil
+			}
+			t.root.Remove(t.loading)
+			t.loading = nil
+			t.root.Refresh()
+		}
+	})
 }
 
 func (t *terminalPanel) focus() {
@@ -369,8 +431,8 @@ func (t *terminalPanel) onClose() {
 	t.mu.Unlock()
 	var ring []byte
 	for _, p := range panes {
-		if p.id == t.tab.ID && p.bridge != nil {
-			ring = p.bridge.snapshotRing() // only the primary pane persists
+		if p.id == t.tab.ID {
+			ring = p.snapshotRing() // only the primary pane persists
 		}
 		p.closeDisplay()
 	}
@@ -386,11 +448,11 @@ func (t *terminalPanel) onClose() {
 func (p *termPane) boot(cols, rows int) {
 	t := p.panel
 	primary := p.id == t.tab.ID
-	if primary && scrollbackEnabled && p.bridge != nil { // scrollback replay is PTY-path only for now
+	if primary && scrollbackEnabled {
 		if b64, err := t.ui.app.TerminalLoadScrollback(p.id); err == nil && b64 != "" {
 			if data, err := base64.StdEncoding.DecodeString(b64); err == nil && len(data) > 0 {
-				p.bridge.writePipe(data)
-				p.bridge.writePipe([]byte("\r\n\x1b[2m— restored —\x1b[0m\r\n"))
+				p.writeDisplay(data)
+				p.writeDisplay([]byte("\r\n\x1b[2m— restored —\x1b[0m\r\n"))
 			}
 		}
 	}
