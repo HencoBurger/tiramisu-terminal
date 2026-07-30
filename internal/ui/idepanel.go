@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -25,8 +26,10 @@ type idePanel struct {
 	tab *TabState
 
 	editor   *fyne.Container // border: toolbar + editorArea
-	root     *fyne.Container // stack: editor + optional crash overlay
+	root     *fyne.Container // stack: editor + optional crash/loading overlay
 	overlay  fyne.CanvasObject
+	loading  fyne.CanvasObject // restore spinner (shown if boot takes a beat)
+	loadStop func()            // stops the spinner animation
 	nvimGone bool
 
 	// Markdown view state: editorArea holds the terminal, a source/preview
@@ -129,11 +132,21 @@ func (p *idePanel) startEmbed() {
 	p.started = true
 	p.mu.Unlock()
 
+	// Show a restore spinner if bringing nvim up + reopening files takes more
+	// than a beat; fast loads never flash it. finish stops it once the previous
+	// state is back (files reopened), before the background plugin bootstrap.
+	loadTimer := time.AfterFunc(150*time.Millisecond, func() { p.ui.do(p.showLoading) })
+	finish := func() {
+		loadTimer.Stop()
+		p.hideLoading()
+	}
+
 	go func() {
 		rtp := p.ui.app.EnsureEditorTheme() // ~/.tiramisu/nvim — theme + plugins live here
 		client, err := app.StartEmbeddedNvim(p.tab.WorkDir, rtp, p.embed.onRedraw, p.onBufEvent, p.onNvimExit)
 		if err != nil {
 			debugf("ide %s: embed nvim start failed: %v", p.tab.ID, err)
+			finish()
 			return
 		}
 		p.mu.Lock()
@@ -147,6 +160,7 @@ func (p *idePanel) startEmbed() {
 		if len(p.tab.OpenFiles) > 0 {
 			_ = client.RestoreBuffers(p.tab.OpenFiles, p.tab.ActiveFile)
 		}
+		finish()
 		p.enableEditorPlugins(client)
 
 		p.unsubWatch = p.ui.app.Bus.Subscribe("editor:file-changed", func(args []any) {
@@ -232,6 +246,35 @@ func (p *idePanel) currentClient() *app.NvimClient {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.client
+}
+
+// showLoading overlays a restore spinner on the editor. UI goroutine only
+// (invoked via ui.do from the delay timer).
+func (p *idePanel) showLoading() {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed || p.loading != nil {
+		return
+	}
+	p.loading, p.loadStop = newLoadingOverlay("Restoring editor…")
+	p.root.Add(p.loading)
+	p.root.Refresh()
+}
+
+// hideLoading removes the restore spinner if present. Safe from any goroutine.
+func (p *idePanel) hideLoading() {
+	p.ui.do(func() {
+		if p.loading != nil {
+			if p.loadStop != nil {
+				p.loadStop()
+				p.loadStop = nil
+			}
+			p.root.Remove(p.loading)
+			p.loading = nil
+			p.root.Refresh()
+		}
+	})
 }
 
 // enableEditorPlugins extracts (first run only) and loads the bundled neo-tree /
