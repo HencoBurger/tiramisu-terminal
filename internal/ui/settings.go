@@ -258,9 +258,8 @@ func (u *UI) sessionOverridesTab() *container.TabItem {
 		u.saveSession()
 	})
 	perm.SetSelected(ws.PermModeOverride)
-	workdir := widget.NewEntry()
-	workdir.SetText(ws.DefaultWorkDir)
-	workdir.OnChanged = func(v string) { ws.DefaultWorkDir = v; u.saveSession() }
+	workdir, workdirEntry := u.newFolderField(ws.DefaultWorkDir, "Folder new tabs open in")
+	workdirEntry.OnChanged = func(v string) { ws.DefaultWorkDir = expandHome(v); u.saveSession() }
 
 	form := labeledForm(
 		formRow{"Theme override", theme},

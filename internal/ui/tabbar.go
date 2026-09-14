@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"image/color"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
@@ -40,10 +42,13 @@ func newTabBar(u *UI) *tabBar {
 	settingsBtn.Importance = widget.LowImportance
 
 	scroll := container.NewHScroll(tb.row)
-	tb.root = container.NewBorder(nil, nil, nil,
+	strip := container.NewBorder(nil, widget.NewSeparator(), nil,
 		container.NewHBox(add, sessionBtn, settingsBtn),
 		scroll,
 	)
+	// The strip sits on its own darker ground so it reads as the window's
+	// chrome, distinct from the panel below (see colorNameTabStrip).
+	tb.root = container.NewStack(canvas.NewRectangle(theme.Color(colorNameTabStrip)), strip)
 	return tb
 }
 
@@ -123,7 +128,12 @@ func (it *tabItem) typeGlyph() string {
 }
 
 func (it *tabItem) CreateRenderer() fyne.WidgetRenderer {
-	bg := canvas.NewRectangle(theme.Color(theme.ColorNameBackground))
+	// Inactive tabs are flat on the strip; the active one is filled with the
+	// content colour and carries an accent bar along its top, so it looks
+	// attached to the panel it selects.
+	bg := canvas.NewRectangle(color.Transparent)
+	accent := canvas.NewRectangle(theme.Color(theme.ColorNamePrimary))
+	accent.Hide()
 	name := widget.NewLabel(it.typeGlyph() + it.tab.State.Name)
 	status := canvas.NewCircle(statusColor(it.tab.State.Status))
 	status.Resize(fyne.NewSize(8, 8))
@@ -138,11 +148,14 @@ func (it *tabItem) CreateRenderer() fyne.WidgetRenderer {
 		closeBtn,
 	)
 	if it.isActive {
-		bg.FillColor = theme.Color(theme.ColorNameInputBackground)
-		bg.StrokeColor = theme.Color(theme.ColorNamePrimary)
-		bg.StrokeWidth = 2
+		bg.FillColor = theme.Color(theme.ColorNameBackground)
+		accent.Show()
 	}
-	return &tabItemRenderer{item: it, bg: bg, content: content, status: status, objects: []fyne.CanvasObject{bg, content}}
+	if it.ui.dragging == it.tab { // lifted: show it's the one moving
+		bg.FillColor = theme.Color(theme.ColorNameHover)
+	}
+	return &tabItemRenderer{item: it, bg: bg, accent: accent, content: content, status: status,
+		objects: []fyne.CanvasObject{bg, accent, content}}
 }
 
 func (it *tabItem) Tapped(_ *fyne.PointEvent) { it.ui.setActive(it.index) }
@@ -163,6 +176,7 @@ func (it *tabItem) TappedSecondary(e *fyne.PointEvent) {
 type tabItemRenderer struct {
 	item    *tabItem
 	bg      *canvas.Rectangle
+	accent  *canvas.Rectangle // active-tab bar along the top edge
 	content *fyne.Container
 	status  *canvas.Circle
 	objects []fyne.CanvasObject
@@ -170,6 +184,7 @@ type tabItemRenderer struct {
 
 func (r *tabItemRenderer) Layout(size fyne.Size) {
 	r.bg.Resize(size)
+	r.accent.Resize(fyne.NewSize(size.Width, 2))
 	r.content.Resize(size)
 }
 func (r *tabItemRenderer) MinSize() fyne.Size {
@@ -203,6 +218,117 @@ func (u *UI) promptRename(idx int) {
 }
 
 var _ desktop.Mouseable = (*tabItem)(nil)
+var _ fyne.Draggable = (*tabItem)(nil)
+
+// Dragged reorders live: the tab follows the pointer along the strip, swapping
+// with a neighbour once the pointer passes that neighbour's middle. The strip
+// is rebuilt on every move (new item widgets), but Fyne keeps delivering the
+// drag to this item with canvas coordinates, so it stays the handle.
+func (it *tabItem) Dragged(e *fyne.DragEvent) { it.ui.dragTab(it.tab, e.AbsolutePosition.X) }
+func (it *tabItem) DragEnd()                  { it.ui.endTabDrag(it.tab) }
+
+// dragTab moves t to the slot the pointer (canvas x) is over. The target is
+// worked out on the current item widths — see dragTarget — and applied as one
+// move, so a fast drag across several tabs lands in one step.
+func (u *UI) dragTab(t *Tab, x float32) {
+	tb := u.tabBar
+	if tb == nil {
+		return
+	}
+	if u.dragging != t {
+		u.dragging = t
+		tb.rebuild() // lift styling
+	}
+	items := tb.row.Objects
+	u.mu.Lock()
+	idx := u.indexOfLocked(t)
+	n := len(u.tabs)
+	u.mu.Unlock()
+	if idx < 0 || n != len(items) || n < 2 {
+		return
+	}
+	widths := make([]float32, n)
+	for i, o := range items {
+		widths[i] = o.Size().Width
+	}
+	start := fyne.CurrentApp().Driver().AbsolutePositionForObject(items[0]).X
+	if to := dragTarget(widths, theme.Padding(), start, idx, x); to != idx {
+		u.moveTabTo(idx, to)
+	}
+}
+
+func (u *UI) endTabDrag(t *Tab) {
+	if u.dragging == t {
+		u.dragging = nil
+		if u.tabBar != nil {
+			u.tabBar.rebuild()
+		}
+	}
+}
+
+// indexOfLocked returns t's position in u.tabs (caller holds u.mu), or -1.
+func (u *UI) indexOfLocked(t *Tab) int {
+	for i, x := range u.tabs {
+		if x == t {
+			return i
+		}
+	}
+	return -1
+}
+
+// dragTarget picks the slot the tab at idx should occupy for a pointer at x,
+// given the strip's item widths (current order), the gap between items and
+// the strip's left edge. It walks: while x is past the middle of the tab
+// that would be to the right, go right; while before the middle of the one
+// to the left, go left. Each hop re-lays the row with the dragged tab in its
+// new slot, and the dragged tab then spans the pointer, so the answer is
+// stable — no flapping between two slots on tabs of different widths.
+func dragTarget(widths []float32, pad, start float32, idx int, x float32) int {
+	n := len(widths)
+	if idx < 0 || idx >= n {
+		return idx
+	}
+	to := idx
+	// mid returns the centre of the tab at slot k when the dragged tab sits
+	// at slot to (the other tabs keep their relative order).
+	mid := func(k int) float32 {
+		pos := start
+		for s := 0; s <= k; s++ {
+			// original index of the tab at slot s
+			var i int
+			switch {
+			case s == to:
+				i = idx
+			case s < to:
+				i = s
+				if i >= idx {
+					i++
+				}
+			default: // s > to
+				i = s
+				if i <= idx {
+					i--
+				}
+			}
+			if s == k {
+				return pos + widths[i]/2
+			}
+			pos += widths[i] + pad
+		}
+		return pos
+	}
+	for hops := 0; hops < n; hops++ {
+		switch {
+		case to+1 < n && x > mid(to+1):
+			to++
+		case to > 0 && x < mid(to-1):
+			to--
+		default:
+			return to
+		}
+	}
+	return to
+}
 
 // MouseDown/MouseUp satisfy desktop.Mouseable so middle-click could close later;
 // currently no-ops beyond enabling secondary-tap detection reliability.

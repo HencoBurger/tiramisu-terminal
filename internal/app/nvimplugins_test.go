@@ -84,9 +84,20 @@ func TestEnsureEditorPluginsExtracts(t *testing.T) {
 	lua := `
 local root = os.getenv('TIRAMISU_TEST_ROOT')
 vim.opt.packpath:prepend(root)
-for _, n in ipairs({'plenary.nvim','nui.nvim','neo-tree.nvim','telescope.nvim'}) do pcall(vim.cmd.packadd, n) end
+for _, n in ipairs({'plenary.nvim','nui.nvim','nvim-web-devicons','neo-tree.nvim','telescope.nvim'}) do pcall(vim.cmd.packadd, n) end
 assert(pcall(require, 'neo-tree'), 'neo-tree failed to load')
+local di = require('nvim-web-devicons')
+local icon = di.get_icon('main.go', 'go', { default = true })
+assert(icon and #icon > 0, 'devicons returned no icon for main.go')
 assert(require('telescope.builtin').find_files, 'telescope.builtin missing')
+assert(require('telescope.builtin').buffers, 'telescope buffers picker missing')
+-- The open-files switcher passes sort_mru; make sure this pin honours it
+-- rather than silently ignoring the option.
+local internal = io.open(root .. '/pack/tiramisu/start/telescope.nvim/lua/telescope/builtin/__internal.lua')
+assert(internal, 'telescope __internal.lua not found')
+local src = internal:read('a')
+internal:close()
+assert(src:find('opts.sort_mru', 1, true), 'telescope pin does not support sort_mru')
 os.exit(0)`
 	script := filepath.Join(home, "load.lua")
 	if err := os.WriteFile(script, []byte(lua), 0644); err != nil {

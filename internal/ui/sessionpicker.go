@@ -54,23 +54,7 @@ func (u *UI) showSessionPicker() {
 	}
 
 	createBtn := widget.NewButtonWithIcon("New session", theme.ContentAddIcon(), func() {
-		entry := widget.NewEntry()
-		entry.SetPlaceHolder("Session name")
-		showFormDialog(u.win, "New session", entry, func(ok bool) {
-			if !ok {
-				return
-			}
-			name := entry.Text
-			if name == "" {
-				name = "Session"
-			}
-			ws, err := u.app.CreateWindowSession(name)
-			if err != nil {
-				dialog.ShowError(err, u.win)
-				return
-			}
-			u.enterSession(&ws)
-		})
+		u.promptNewSession("", "")
 	})
 
 	// Present the picker as a compact centered card, styled like the
@@ -85,6 +69,45 @@ func (u *UI) showSessionPicker() {
 	bg.CornerRadius = 8
 	card := container.NewStack(bg, container.New(layout.NewCustomPaddedLayout(12, 12, 16, 16), content))
 	u.win.SetContent(container.NewCenter(card))
+}
+
+// promptNewSession asks for a session name and the folder its tabs open in,
+// then creates and enters the session. name/folder pre-fill the form so a
+// failed folder check can re-open it with what the user typed.
+func (u *UI) promptNewSession(name, folder string) {
+	nameEntry := widget.NewEntry()
+	nameEntry.SetPlaceHolder("Session name")
+	nameEntry.SetText(name)
+	folderRow, folderEntry := u.newFolderField(folder, "Folder new tabs open in (optional)")
+	form := labeledForm(formRow{"Name", nameEntry}, formRow{"Folder", folderRow})
+
+	d := dialog.NewCustomConfirm("New session", "Create", "Cancel", form, func(ok bool) {
+		if !ok {
+			return
+		}
+		name := nameEntry.Text
+		if name == "" {
+			name = "Session"
+		}
+		dir := ""
+		if folderEntry.Text != "" {
+			var err error
+			if dir, err = checkDir(folderEntry.Text); err != nil {
+				dialog.ShowError(err, u.win)
+				u.promptNewSession(nameEntry.Text, folderEntry.Text)
+				return
+			}
+		}
+		ws, err := u.app.CreateWindowSession(name, dir)
+		if err != nil {
+			dialog.ShowError(err, u.win)
+			return
+		}
+		u.enterSession(&ws)
+	}, u.win)
+	d.Resize(fyne.NewSize(560, 200))
+	d.Show()
+	u.win.Canvas().Focus(nameEntry)
 }
 
 // promptRenameSession renames a saved window session, updating the live

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"sort"
@@ -35,7 +36,7 @@ type idePanel struct {
 	// Markdown view state: editorArea holds the terminal, a source/preview
 	// split, or the preview alone depending on viewMode (see mdpreview.go).
 	editorArea    *fyne.Container
-	previewRich   *widget.RichText
+	previewBox    *fyne.Container // mdDocument blocks; rebuilt by refreshPreview
 	previewScroll *container.Scroll
 	codeBtn       *widget.Button
 	splitBtn      *widget.Button
@@ -90,7 +91,7 @@ func newIDEPanel(u *UI, st *TabState) *idePanel {
 		p.bridge.mouseCompat = true
 		p.editorArea = container.NewStack(p.wrappedTerm())
 	}
-	p.editor = container.NewBorder(p.buildToolbar(), nil, nil, nil, p.editorArea)
+	p.editor = container.NewBorder(headerBar(p.buildToolbar()), nil, nil, nil, p.editorArea)
 	p.root = container.NewStack(p.editor)
 	return p
 }
@@ -382,6 +383,9 @@ func (p *idePanel) onClose() {
 	if p.bridge != nil {
 		p.bridge.close()
 	}
+	if p.embed != nil {
+		p.embed.close()
+	}
 	if p.socket != "" {
 		_ = os.Remove(p.socket)
 	}
@@ -470,6 +474,9 @@ func (p *idePanel) restartEmbed() {
 			p.overlay = nil
 		}
 		if ge, err := newGridEditor(); err == nil { // fresh widget clears the old grid
+			if p.embed != nil {
+				p.embed.close()
+			}
 			p.embed = ge
 		}
 		p.applyViewMode() // rebuild the editor area around the new grid editor
@@ -486,7 +493,9 @@ func (p *idePanel) buildToolbar() *fyne.Container {
 	filesBtn.Importance = widget.LowImportance
 	findBtn := widget.NewButtonWithIcon("Find file", theme.FileIcon(), func() { p.pluginAction((*app.NvimClient).FindFiles) })
 	findBtn.Importance = widget.LowImportance
-	searchBtn := widget.NewButtonWithIcon("Search", theme.SearchIcon(), func() { p.pluginAction((*app.NvimClient).LiveGrep) })
+	openBtn := widget.NewButtonWithIcon("Open files", theme.ListIcon(), func() { p.pluginAction((*app.NvimClient).Buffers) })
+	openBtn.Importance = widget.LowImportance
+	searchBtn := widget.NewButtonWithIcon("Search", theme.SearchIcon(), p.startSearch)
 	searchBtn.Importance = widget.LowImportance
 	runBtn := widget.NewButtonWithIcon("Run", theme.MediaPlayIcon(), p.showRunMenu)
 	runBtn.Importance = widget.LowImportance
@@ -500,7 +509,7 @@ func (p *idePanel) buildToolbar() *fyne.Container {
 	p.styleModeButtons()
 	p.modeBox = container.NewHBox(p.codeBtn, p.splitBtn, p.fullBtn)
 	p.modeBox.Hide() // shown by syncModeUI once an .md buffer is active
-	return container.NewHBox(filesBtn, findBtn, searchBtn, runBtn, gotoBtn, helpBtn, p.modeBox)
+	return container.NewHBox(filesBtn, findBtn, openBtn, searchBtn, runBtn, gotoBtn, helpBtn, p.modeBox)
 }
 
 // pluginAction runs an in-nvim navigation action (neo-tree/telescope) from a
@@ -517,6 +526,55 @@ func (p *idePanel) pluginAction(action func(*app.NvimClient)) {
 }
 
 // promptGotoLine asks for a line number and jumps the editor there.
+// startSearch runs project-wide search. With ripgrep installed that is
+// telescope's live grep (incremental, fuzzy); without it telescope's live_grep
+// aborts on a blocking "ripgrep is a required dependency" prompt, so we ask for
+// the pattern up front and grep with git/grep instead.
+func (p *idePanel) startSearch() {
+	if app.HaveRipgrep() {
+		p.pluginAction((*app.NvimClient).LiveGrep)
+		return
+	}
+	p.promptGrep()
+}
+
+// promptGrep is the no-ripgrep search: one pattern, results in the same
+// telescope picker. Not incremental — that is what rg buys.
+func (p *idePanel) promptGrep() {
+	entry := widget.NewEntry()
+	entry.SetPlaceHolder("Search text")
+	showFormDialog(p.ui.win, "Search project", entry, func(ok bool) {
+		if !ok {
+			return
+		}
+		pattern := strings.TrimSpace(entry.Text)
+		if pattern == "" {
+			return
+		}
+		c := p.currentClient()
+		if c == nil {
+			return
+		}
+		p.focus()
+		// Off the UI goroutine: the grep runs inside nvim and can take a moment
+		// on a big tree.
+		go func() {
+			res, err := c.GrepProject(pattern)
+			if err != nil {
+				return
+			}
+			if res == "empty" {
+				p.ui.do(func() {
+					dialog.ShowInformation("Search",
+						fmt.Sprintf("No matches for %q.\n\nInstall ripgrep for faster, incremental search.", pattern),
+						p.ui.win)
+				})
+			}
+		}()
+	})
+	p.ui.win.Canvas().Focus(entry)
+}
+
 func (p *idePanel) promptGotoLine() {
 	entry := widget.NewEntry()
 	entry.SetPlaceHolder("Line number")
@@ -538,32 +596,72 @@ func (p *idePanel) promptGotoLine() {
 
 // editorShortcutsMD documents the VS Code-style keymaps installed by DialNvim
 // plus the app-level bindings — keep in sync with the lua setup in nvim.go.
-const editorShortcutsMD = `## Editing
+const editorShortcutsMD = `This is real Neovim, so every vim key works. These are the
+ones the app adds or rebinds, plus the vim keys worth knowing if you're new.
+
+## Editing
 
 - **Ctrl+S** — save
 - **Ctrl+Z / Ctrl+Y** — undo / redo
-- **Ctrl+A** — select all
-- **Ctrl+C / Ctrl+X** — copy / cut selection
-- **Ctrl+V** — paste
 - **Ctrl+/** — toggle comment
+- **i** — start typing (insert mode), **Esc** — back to normal mode
+- **Esc** first — normal mode is where all the keys below work
 
-## Files & navigation
+## Selecting text
 
-- **Ctrl+B** — toggle the file tree (neo-tree): create / rename / delete with **a** / **r** / **d**
+- **v** then a motion — select characters: **h j k l** (left/down/up/right),
+  **w** (word), **0** / **$** (start / end of line)
+- **V** — select whole lines, then **j** / **k** to extend
+- **Ctrl+A** — select the whole file
+- **Mouse** — click to place the cursor, drag to select
+- **Ctrl+C / Ctrl+X** — copy / cut the selection to the system clipboard
+- **Ctrl+V** — paste. Note this replaces vim's visual-block, so **Ctrl+V**
+  does not start a block selection here
+- **y / d / p** — vim's own yank / delete / put still work
+
+## Moving between the file tree and the code
+
+- **Ctrl+B** — toggle the file tree; focus lands in the tree
+- **Ctrl+W** then **l** — jump right, tree → code
+- **Ctrl+W** then **h** — jump left, code → tree
+- **Ctrl+W** then **j** / **k** — move down / up between split windows
+- **Ctrl+W** then **v** / **s** — split the editor vertically / horizontally
+
+## In the file tree
+
+- **j / k** or click — move, **Enter** — open, **q** — close the tree
+- **a** — new file next to the highlighted item (type the name, Enter).
+  End it with **/** for a folder; ` + "`docs/notes.md`" + ` creates both
+- **A** — new folder
+- **r** rename, **d** delete, **c** copy, **m** move
+- **y / x / p** — copy / cut / paste files between folders
+- **R** — refresh, **?** — every tree key
+
+## Files & search
+
+- **Run** (toolbar) — package.json scripts for the project the file tree is
+  on (the folder under its cursor, or the open file's), so in a workspace of
+  several projects, move the tree onto one to run its scripts. The menu is
+  headed by which package.json it found
 - **Ctrl+P** — fuzzy-find files (telescope)
-- **Search** (toolbar) — grep across the project (telescope live grep)
-- **Ctrl+F** — find in file (type pattern, Enter; then n / N for next / previous)
-- **Ctrl+G** — go to line (type the number, Enter)
-- **Mouse** — click to place the cursor, wheel to scroll
+- **Ctrl+E** — switch between open files, most recent first
+- **Search** (toolbar) — grep across the project. With ripgrep installed this is
+  telescope's incremental live grep; without it you get a one-shot prompt backed
+  by git/grep, with the hits in the same picker
+- **Ctrl+F** — find in file (type pattern, Enter; then **n** / **N** for
+  next / previous)
+- **Ctrl+G** — open the command line (type a line number + Enter to jump there)
+- **gg** / **G** — top / bottom of the file
+- In any telescope picker: **Ctrl+N / Ctrl+P** or the arrows to move,
+  **Enter** to open, **Esc** to close
 
 ## App
 
 - **Ctrl+T** — new tab, **Ctrl+Shift+W** — close tab
+- **Drag a tab** along the strip to reorder (or right-click → Move Left / Right)
 - **Ctrl+Tab / Ctrl+Shift+Tab** — next / previous tab
 - **Ctrl+1…9** — jump to tab
-- **Ctrl+Shift+S** — switch session
-
-All of nvim's own keys still work underneath.`
+- **Ctrl+Shift+S** — switch session`
 
 // showShortcutsPopup shows the editor shortcut cheat sheet.
 func (p *idePanel) showShortcutsPopup() {

@@ -4,9 +4,6 @@ import (
 	"strconv"
 	"strings"
 
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/dialog"
-
 	"tiramisu/internal/app"
 )
 
@@ -329,13 +326,21 @@ func (c *chatPanel) clearQueue() {
 	c.queue = nil
 }
 
-// pickWorkDirThen prompts for a working directory, then runs then().
+// pickWorkDirThen prompts for a working directory, then runs then(). The
+// first folder picked in a session also becomes its default work dir, so
+// later tabs open there instead of asking again.
 func (c *chatPanel) pickWorkDirThen(then func()) {
-	c.ui.pickFolder(func(path string) {
+	c.ui.pickFolder(c.tab.WorkDir, func(path string) {
 		if path == "" {
 			return
 		}
 		c.tab.WorkDir = path
+		if c.wdLabel != nil {
+			c.wdLabel.SetText(shortPath(path))
+		}
+		if s := c.ui.session; s != nil && s.DefaultWorkDir == "" {
+			s.DefaultWorkDir = path
+		}
 		c.ui.scheduleSave()
 		if then != nil {
 			then()
@@ -376,17 +381,4 @@ func (u *UI) promptRenameActive() {
 	idx := u.active
 	u.mu.Unlock()
 	u.promptRename(idx)
-}
-
-// pickFolder shows the native directory chooser and returns the selected path.
-func (u *UI) pickFolder(onPick func(path string)) {
-	d := dialog.NewFolderOpen(func(list fyne.ListableURI, err error) {
-		if err != nil || list == nil {
-			onPick("")
-			return
-		}
-		onPick(list.Path())
-	}, u.win)
-	d.Resize(fyne.NewSize(700, 500))
-	d.Show()
 }

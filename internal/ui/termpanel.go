@@ -114,7 +114,7 @@ func (p *termPane) closeDisplay() {
 // path.
 func (p *termPane) writeDisplay(b []byte) {
 	if p.view != nil {
-		_, _ = p.view.em.Write(b)
+		p.view.emWrite(b)
 		p.view.scheduleRender()
 		return
 	}

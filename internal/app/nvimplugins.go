@@ -29,8 +29,8 @@ var pluginArchives embed.FS
 // pinned commit each tarball was built from); the runtime reads Name to find
 // nvimplugins/<Name>.tar.gz. Pins target Neovim 0.9.x — telescope dropped 0.9
 // after v0.1.9, so newer tags would break the 0.9.5 baseline. nvim-web-devicons
-// is intentionally absent: the GUI terminal uses Fyne's default font (no Nerd
-// Font), so glyph icons would be tofu; neo-tree/telescope fall back to text.
+// supplies the per-file-type Nerd Font icons neo-tree/telescope show; the GUI
+// renders them via the Symbols Nerd Font bundled in internal/ui/fonts.
 type editorPlugin struct {
 	Name string // directory name under pack/tiramisu/start (and archive stem)
 	URL  string
@@ -40,6 +40,7 @@ type editorPlugin struct {
 var editorPlugins = []editorPlugin{
 	{"plenary.nvim", "https://github.com/nvim-lua/plenary.nvim", "74b06c6c75e4eeb3108ec01852001636d85a932b"},
 	{"nui.nvim", "https://github.com/MunifTanjim/nui.nvim", "f535005e6ad1016383f24e39559833759453564e"},
+	{"nvim-web-devicons", "https://github.com/nvim-tree/nvim-web-devicons", "5f032a85be210cd1c6ac98861eb3b187ff3bd5eb"},
 	{"neo-tree.nvim", "https://github.com/nvim-neo-tree/neo-tree.nvim", "83e7a2982fd12b9c3d35bc39dd5877cd91a02a61"},
 	{"telescope.nvim", "https://github.com/nvim-telescope/telescope.nvim", "84b9ba066d1860f7a586ce9cd732fd6c4f77d1d9"},
 }

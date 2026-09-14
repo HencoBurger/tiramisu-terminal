@@ -526,14 +526,17 @@ func (a *App) ListWindowSessions() ([]WindowSessionSummary, error) {
 	return summaries, nil
 }
 
-func (a *App) CreateWindowSession(name string) (WindowSession, error) {
+// CreateWindowSession makes and persists a new window session. workDir (may
+// be empty) becomes its default work dir — the folder new tabs open in.
+func (a *App) CreateWindowSession(name, workDir string) (WindowSession, error) {
 	now := time.Now().Unix()
 	ws := WindowSession{
-		ID:           uuid.New().String(),
-		Name:         name,
-		Tabs:         []TabConfig{},
-		CreatedAt:    now,
-		LastOpenedAt: now,
+		ID:             uuid.New().String(),
+		Name:           name,
+		DefaultWorkDir: workDir,
+		Tabs:           []TabConfig{},
+		CreatedAt:      now,
+		LastOpenedAt:   now,
 	}
 	if err := a.saveWindowSessionFile(&ws); err != nil {
 		return WindowSession{}, err

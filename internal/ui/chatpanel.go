@@ -21,11 +21,11 @@ type chatPanel struct {
 	ui  *UI
 	tab *TabState
 
-	root      *fyne.Container
-	list      *fyne.Container // VBox of msgView roots (the windowed slice)
-	scroll    *container.Scroll
-	center    *fyne.Container // stack: scroll, or scroll+agents drawer split
-	views     []*msgView
+	root   *fyne.Container
+	list   *fyne.Container // VBox of msgView roots (the windowed slice)
+	scroll *container.Scroll
+	center *fyne.Container // stack: scroll, or scroll+agents drawer split
+	views  []*msgView
 
 	// Windowed rendering: only messages[windowStart:] are realized as views;
 	// a "Show earlier" button reveals older ones. Bounds realized widgets so
@@ -33,10 +33,11 @@ type chatPanel struct {
 	// window re-render (after clear/restore or a windowStart change).
 	windowStart  int
 	needsRebuild bool
-	meterLbl  *widget.Label
-	statusLbl *widget.Label
-	formArea  *fyne.Container
-	input     *chatInput
+	meterLbl     *widget.Label
+	statusLbl    *widget.Label
+	wdLabel      *widget.Label // header work dir; updated when /workdir picks a new one
+	formArea     *fyne.Container
+	input        *chatInput
 
 	// agents drawer (see subagents.go)
 	agentsBtn     *widget.Button
@@ -89,8 +90,8 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 	c.agentsBtn.Importance = widget.LowImportance
 	c.agentsBtn.Hide()
 
-	header := container.NewBorder(nil, nil,
-		c.buildHeaderLeft(), container.NewHBox(c.meterLbl, c.agentsBtn), widget.NewLabel(""))
+	header := headerBar(container.NewBorder(nil, nil,
+		c.buildHeaderLeft(), container.NewHBox(c.meterLbl, c.agentsBtn), widget.NewLabel("")))
 
 	c.input = newChatInput(u, chatInputCallbacks{
 		submit:     c.onSubmit,
@@ -143,8 +144,8 @@ func (c *chatPanel) buildHeaderLeft() fyne.CanvasObject {
 	modeSel.SetSelected(orDefault(c.tab.Mode, "build"))
 
 	picker := newProviderModelButton(c.ui, c.tab)
-	wd := widget.NewLabel(shortPath(c.tab.WorkDir))
-	return container.NewHBox(picker, modeSel, wd)
+	c.wdLabel = widget.NewLabel(shortPath(c.tab.WorkDir))
+	return container.NewHBox(picker, modeSel, c.wdLabel)
 }
 
 // --- event subscription + throttled refresh ---

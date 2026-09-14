@@ -1,6 +1,7 @@
 package ui
 
 import (
+	_ "embed"
 	"image"
 	"image/color"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	xfont "golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
 
 	"tiramisu/internal/app"
@@ -38,16 +40,104 @@ type gridCell struct {
 	hl int
 }
 
+// nerdSymbolsTTF is the Nerd Fonts "Symbols Only" mono face (see fonts/README.md),
+// the atlas's fallback for code points the UI font lacks: the private-use-area
+// icons nvim-web-devicons and neo-tree print in the editor, and starship/eza
+// style prompts print in the terminal. Without it those cells render as tofu.
+//
+//go:embed fonts/SymbolsNerdFontMono-Regular.ttf
+var nerdSymbolsTTF []byte
+
 // glyphAtlas rasterizes each glyph once into a cached coverage mask sized to the
 // fixed monospace cell.
+// Both the cache map and the font face are mutable state: xfont.Face keeps
+// internal rasterizer buffers, so concurrent DrawString calls corrupt each
+// other. mu makes the atlas safe to share across render goroutines.
 type glyphAtlas struct {
 	face         xfont.Face
+	font         *sfnt.Font
 	cellW, cellH int
 	ascent       int
-	cache        map[rune]*image.Alpha
+
+	// Fallback faces for glyphs the primary font lacks (nil if the bundled
+	// symbols font failed to parse): symFace fits one cell, wideFace fits
+	// two (see atlasGlyph.wide).
+	symFace  xfont.Face
+	wideFace xfont.Face
+	symFont  *sfnt.Font
+
+	mu    sync.Mutex
+	buf   sfnt.Buffer
+	cache map[rune]*atlasGlyph
 }
 
-func newGlyphAtlas() (*glyphAtlas, error) {
+// atlasGlyph is one rasterized code point. narrow is the one-cell mask every
+// glyph has. wide (two cells) exists only for symbols-font icons: a Nerd Font
+// icon is meant to be about a line tall — the "non-Mono" fonts give it a
+// double-width advance for that — and the programs that print icons follow
+// them with a space, so blitRow draws the wide mask over that blank neighbour
+// when it can and the cramped narrow one only when it can't.
+type atlasGlyph struct {
+	narrow *image.Alpha
+	wide   *image.Alpha
+}
+
+// atlasCache holds one atlas per rasterization scale. Atlases are immutable
+// once built and internally locked, so views on the same scale share one —
+// which also means a monitor switch builds a second atlas rather than
+// re-rasterizing the first.
+var (
+	atlasMu    sync.Mutex
+	atlasCache = map[int]*glyphAtlas{}
+)
+
+// atlasForScale returns the atlas rasterized for a device-pixel ratio, building
+// it on first use. Scale is quantized to 1/100 so it can key the cache.
+func atlasForScale(scale float32) (*glyphAtlas, error) {
+	if scale < 0.1 {
+		scale = 1
+	}
+	key := int(scale*100 + 0.5)
+	atlasMu.Lock()
+	defer atlasMu.Unlock()
+	if a, ok := atlasCache[key]; ok {
+		return a, nil
+	}
+	a, err := newGlyphAtlas(float64(key) / 100)
+	if err != nil {
+		return nil, err
+	}
+	atlasCache[key] = a
+	return a, nil
+}
+
+// canvasScaleOf reports the device pixels per logical unit for the canvas an
+// object is on — 1 before it is attached to one. Glyphs are rasterized at this
+// scale so the blitted image maps 1:1 onto physical pixels; rasterizing at 1x
+// and letting the toolkit upscale is what makes text look soft.
+func canvasScaleOf(obj fyne.CanvasObject) float32 {
+	a := fyne.CurrentApp()
+	if a == nil {
+		return 1
+	}
+	d := a.Driver()
+	if d == nil {
+		return 1
+	}
+	c := d.CanvasForObject(obj)
+	if c == nil {
+		return 1
+	}
+	if s := c.Scale(); s > 0.1 {
+		return s
+	}
+	return 1
+}
+
+// newGlyphAtlas rasterizes the monospace face at scale device pixels per
+// logical pixel. cellW/cellH are therefore in device pixels, and every geometry
+// calculation downstream is too.
+func newGlyphAtlas(scale float64) (*glyphAtlas, error) {
 	res := theme.DefaultTheme().Font(fyne.TextStyle{Monospace: true})
 	ft, err := opentype.Parse(res.Content())
 	if err != nil {
@@ -57,6 +147,10 @@ func newGlyphAtlas() (*glyphAtlas, error) {
 	if size < 8 {
 		size = 14
 	}
+	if scale < 0.1 {
+		scale = 1
+	}
+	size *= scale
 	face, err := opentype.NewFace(ft, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: xfont.HintingFull})
 	if err != nil {
 		return nil, err
@@ -65,10 +159,11 @@ func newGlyphAtlas() (*glyphAtlas, error) {
 	adv, _ := face.GlyphAdvance('M')
 	a := &glyphAtlas{
 		face:   face,
+		font:   ft,
 		cellW:  adv.Ceil(),
 		cellH:  m.Height.Ceil(),
 		ascent: m.Ascent.Ceil(),
-		cache:  map[rune]*image.Alpha{},
+		cache:  map[rune]*atlasGlyph{},
 	}
 	if a.cellW < 1 {
 		a.cellW = 8
@@ -76,20 +171,156 @@ func newGlyphAtlas() (*glyphAtlas, error) {
 	if a.cellH < 1 {
 		a.cellH = 16
 	}
+	// The symbols fallback is best-effort: a parse failure just leaves icons
+	// as tofu, as before. Its glyphs advance exactly 1 em and are drawn to
+	// fill it (the font is meant to be scaled to the host cell), so the faces
+	// are sized by the box they must fit — at DPI 72 the em is the point size
+	// — not by the text size: narrow fits the cell width; wide fits 1.5
+	// cells, so even a full-em icon leaves a gap before the text after it,
+	// and stays within the line height.
+	if sym, err := opentype.Parse(nerdSymbolsTTF); err == nil {
+		narrow := float64(a.cellW)
+		wide := float64(minInt(2*a.cellW-a.cellW/2, a.cellH-3))
+		if wide < narrow {
+			wide = narrow
+		}
+		nf, err1 := opentype.NewFace(sym, &opentype.FaceOptions{Size: narrow, DPI: 72, Hinting: xfont.HintingNone})
+		wf, err2 := opentype.NewFace(sym, &opentype.FaceOptions{Size: wide, DPI: 72, Hinting: xfont.HintingNone})
+		if err1 == nil && err2 == nil {
+			a.symFace, a.wideFace, a.symFont = nf, wf, sym
+		}
+	}
 	return a, nil
 }
 
-func (a *glyphAtlas) mask(r rune) *image.Alpha {
-	if m, ok := a.cache[r]; ok {
-		return m
+func minInt(a, b int) int {
+	if a < b {
+		return a
 	}
-	m := image.NewAlpha(image.Rect(0, 0, a.cellW, a.cellH))
+	return b
+}
+
+// hasGlyph reports whether f maps r to a real glyph (index 0 is .notdef).
+// Caller holds a.mu (the sfnt buffer is shared).
+func (a *glyphAtlas) hasGlyph(f *sfnt.Font, r rune) bool {
+	if f == nil {
+		return false
+	}
+	idx, err := f.GlyphIndex(&a.buf, r)
+	return err == nil && idx != 0
+}
+
+// fillRect paints the half-open device-pixel rect [x0,x1) x [y0,y1) in an RGBA
+// buffer. Used for the strip left over when the widget isn't an exact multiple
+// of the cell size — the image must cover the whole widget so the toolkit never
+// has to stretch it.
+func fillRect(pix []uint8, stride, x0, y0, x1, y1 int, c color.NRGBA) {
+	if x1 <= x0 || y1 <= y0 {
+		return
+	}
+	for y := y0; y < y1; y++ {
+		o := y*stride + x0*4
+		for x := x0; x < x1; x++ {
+			pix[o], pix[o+1], pix[o+2], pix[o+3] = c.R, c.G, c.B, 255
+			o += 4
+		}
+	}
+}
+
+// mask returns the one-cell coverage mask for r.
+func (a *glyphAtlas) mask(r rune) *image.Alpha { return a.glyph(r).narrow }
+
+// glyph rasterizes r on first use and returns its cached masks.
+func (a *glyphAtlas) glyph(r rune) *atlasGlyph {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if g, ok := a.cache[r]; ok {
+		return g
+	}
+	g := &atlasGlyph{narrow: image.NewAlpha(image.Rect(0, 0, a.cellW, a.cellH))}
 	if r != ' ' && r != 0 {
-		d := &xfont.Drawer{Dst: m, Src: image.Opaque, Face: a.face, Dot: fixed.P(0, a.ascent)}
-		d.DrawString(string(r))
+		if a.symFace != nil && !a.hasGlyph(a.font, r) && a.hasGlyph(a.symFont, r) {
+			a.drawSymbol(g.narrow, a.symFace, r, true)
+			g.wide = image.NewAlpha(image.Rect(0, 0, 2*a.cellW, a.cellH))
+			a.drawSymbol(g.wide, a.wideFace, r, false)
+		} else {
+			d := &xfont.Drawer{Dst: g.narrow, Src: image.Opaque, Face: a.face, Dot: fixed.P(0, a.ascent)}
+			d.DrawString(string(r))
+		}
 	}
-	a.cache[r] = m
-	return m
+	a.cache[r] = g
+	return g
+}
+
+// drawSymbol draws a symbols-font glyph with its ink box centred vertically —
+// icons use varying parts of the em and sit at various heights, so the text
+// baseline is the wrong anchor — and either centred horizontally (a one-cell
+// mask) or set a hair in from the left (a two-cell mask, so the slack lands
+// between the icon and the text after it).
+func (a *glyphAtlas) drawSymbol(dst *image.Alpha, face xfont.Face, r rune, centre bool) {
+	dot := fixed.P(0, a.ascent)
+	if b, _, ok := face.GlyphBounds(r); ok {
+		bw, bh := b.Max.X-b.Min.X, b.Max.Y-b.Min.Y
+		if centre {
+			dot.X = (fixed.I(dst.Rect.Dx())-bw)/2 - b.Min.X
+		} else {
+			dot.X = fixed.I(a.cellW/8) - b.Min.X
+		}
+		dot.Y = (fixed.I(dst.Rect.Dy())-bh)/2 - b.Min.Y
+	}
+	d := &xfont.Drawer{Dst: dst, Src: image.Opaque, Face: face, Dot: dot}
+	d.DrawString(string(r))
+}
+
+// blitCell is one cell's input to blitRow.
+type blitCell struct {
+	r      rune
+	fg, bg color.NRGBA
+}
+
+func blankRune(r rune) bool { return r == 0 || r == ' ' }
+
+// blitRow paints one grid row into pix at device-pixel row oy: every cell's
+// background first, then the glyphs — so a symbols-font icon can take its
+// wide mask over a blank right neighbour without that neighbour's background
+// painting over the spill.
+func blitRow(pix []uint8, stride int, at *glyphAtlas, oy int, cells []blitCell) {
+	cw, ch := at.cellW, at.cellH
+	for x, c := range cells {
+		ox := x * cw
+		for py := 0; py < ch; py++ {
+			o := (oy+py)*stride + ox*4
+			for px := 0; px < cw; px++ {
+				pix[o], pix[o+1], pix[o+2], pix[o+3] = c.bg.R, c.bg.G, c.bg.B, 255
+				o += 4
+			}
+		}
+	}
+	for x, c := range cells {
+		if blankRune(c.r) {
+			continue
+		}
+		g := at.glyph(c.r)
+		m := g.narrow
+		if g.wide != nil && x+1 < len(cells) && blankRune(cells[x+1].r) {
+			m = g.wide
+		}
+		mw, fg, ox := m.Rect.Dx(), c.fg, x*cw
+		for py := 0; py < ch; py++ {
+			mo := py * m.Stride
+			o := (oy+py)*stride + ox*4
+			for px := 0; px < mw; px++ {
+				if a := uint32(m.Pix[mo]); a != 0 {
+					inv := 255 - a
+					pix[o] = uint8((uint32(fg.R)*a + uint32(pix[o])*inv) / 255)
+					pix[o+1] = uint8((uint32(fg.G)*a + uint32(pix[o+1])*inv) / 255)
+					pix[o+2] = uint8((uint32(fg.B)*a + uint32(pix[o+2])*inv) / 255)
+				}
+				mo++
+				o += 4
+			}
+		}
+	}
 }
 
 type grideditor struct {
@@ -111,10 +342,30 @@ type grideditor struct {
 	lastCols, lastRows int
 	attached           bool
 	resizeTimer        *time.Timer
+
+	// Device-pixel surface: the image is built at exactly this size so it maps
+	// 1:1 onto physical pixels (see canvasScaleOf).
+	scale      float32
+	devW, devH int
+
+	// Mouse events go to nvim through one worker (mouseLoop) so press/drag/
+	// release arrive in the order they happened — a goroutine per event could
+	// deliver the release before the last drag, which breaks separator drags
+	// (nvim needs the press exactly on the separator, then drags) and leaves
+	// selections a cell short. The RPC round-trip stays off the UI goroutine.
+	mouseQ    chan mouseEvent
+	closeOnce sync.Once
+	deliver   func(mouseEvent) // mouseLoop's sink; the nvim call, or a test hook
+}
+
+// mouseEvent is one queued nvim_input_mouse call.
+type mouseEvent struct {
+	button, action string
+	row, col       int
 }
 
 func newGridEditor() (*grideditor, error) {
-	at, err := newGlyphAtlas()
+	at, err := atlasForScale(1)
 	if err != nil {
 		return nil, err
 	}
@@ -124,9 +375,12 @@ func newGridEditor() (*grideditor, error) {
 		hl:       map[int]gridAttr{},
 		defFg:    color.NRGBA{200, 200, 200, 255},
 		defBg:    color.NRGBA{30, 30, 30, 255},
+		mouseQ:   make(chan mouseEvent, 256),
 		lastCols: 80,
 		lastRows: 24,
 	}
+	g.deliver = g.sendMouse
+	go g.mouseLoop()
 	g.img.ScaleMode = canvas.ImageScalePixels
 	g.img.FillMode = canvas.ImageFillStretch
 	g.ExtendBaseWidget(g)
@@ -325,10 +579,25 @@ func (g *grideditor) render() {
 	if g.w == 0 || g.h == 0 {
 		return
 	}
-	cw, ch := g.at.cellW, g.at.cellH
-	buf := image.NewRGBA(image.Rect(0, 0, g.w*cw, g.h*ch))
+	// at/devW/devH are set from the UI goroutine in Resize.
+	g.mu.Lock()
+	at := g.at
+	devW, devH := g.devW, g.devH
+	g.mu.Unlock()
+
+	cw, ch := at.cellW, at.cellH
+	// The surface spans the whole widget in device pixels so it maps 1:1; fall
+	// back to the exact grid extent before the first Resize.
+	if devW < g.w*cw {
+		devW = g.w * cw
+	}
+	if devH < g.h*ch {
+		devH = g.h * ch
+	}
+	buf := image.NewRGBA(image.Rect(0, 0, devW, devH))
 	pix, stride := buf.Pix, buf.Stride
 
+	row := make([]blitCell, g.w)
 	for y := 0; y < g.h; y++ {
 		for x := 0; x < g.w; x++ {
 			c := g.cells[y][x]
@@ -336,36 +605,35 @@ func (g *grideditor) render() {
 			if y == g.curRow && x == g.curCol {
 				fg, bg = bg, fg
 			}
-			ox, oy := x*cw, y*ch
-			for py := 0; py < ch; py++ {
-				o := (oy+py)*stride + ox*4
-				for px := 0; px < cw; px++ {
-					pix[o], pix[o+1], pix[o+2], pix[o+3] = bg.R, bg.G, bg.B, 255
-					o += 4
-				}
-			}
-			m := g.at.mask(c.r)
-			for py := 0; py < ch; py++ {
-				mo := py * m.Stride
-				o := (oy+py)*stride + ox*4
-				for px := 0; px < cw; px++ {
-					if a := uint32(m.Pix[mo]); a != 0 {
-						inv := 255 - a
-						pix[o] = uint8((uint32(fg.R)*a + uint32(pix[o])*inv) / 255)
-						pix[o+1] = uint8((uint32(fg.G)*a + uint32(pix[o+1])*inv) / 255)
-						pix[o+2] = uint8((uint32(fg.B)*a + uint32(pix[o+2])*inv) / 255)
-					}
-					mo++
-					o += 4
-				}
-			}
+			row[x] = blitCell{c.r, fg, bg}
 		}
+		blitRow(pix, stride, at, y*ch, row)
 	}
+	// Sub-cell remainder on the right/bottom edges.
+	fillRect(pix, stride, g.w*cw, 0, devW, devH, g.defBg)
+	fillRect(pix, stride, 0, g.h*ch, g.w*cw, devH, g.defBg)
 
 	fyne.Do(func() {
 		g.img.Image = buf
 		g.img.Refresh()
+		g.syncScale()
 	})
+}
+
+// syncScale re-runs the size math when the canvas scale changed under us.
+// Dragging a window to a monitor with a different DPI keeps the widget's
+// logical size, so Resize may never fire — but the image would then be built
+// for the old scale and get stretched. Called on every frame swap, so the
+// surface always matches the scale it is about to be drawn at.
+// UI goroutine only (it queries the canvas).
+func (g *grideditor) syncScale() {
+	cur := canvasScaleOf(g)
+	g.mu.Lock()
+	stale := cur != g.scale
+	g.mu.Unlock()
+	if stale {
+		g.Resize(g.Size()) // sets scale/atlas/devW/devH and re-attaches nvim's grid
+	}
 }
 
 // ---- widget: focus, keyboard, shortcuts, mouse ----
@@ -464,44 +732,110 @@ func (g *grideditor) Scrolled(ev *fyne.ScrollEvent) {
 	g.mouse("wheel", action, col, row)
 }
 
+// mouse queues an event for nvim; a full queue drops it rather than stalling
+// the UI goroutine (the worker is only ever behind if nvim is wedged).
 func (g *grideditor) mouse(button, action string, col, row int) {
-	if c := g.currentClient(); c != nil {
-		go c.InputMouse(button, action, "", row, col)
+	select {
+	case g.mouseQ <- mouseEvent{button, action, row, col}:
+	default:
 	}
 }
 
+// mouseLoop delivers queued mouse events to nvim in order. A run of queued
+// drags collapses to the newest one: nvim only needs the current pointer
+// cell, and replaying a backlog would lag the selection or resize behind the
+// pointer. Presses and releases are never skipped.
+func (g *grideditor) mouseLoop() {
+	for ev := range g.mouseQ {
+		for ev.action == "drag" {
+			var next mouseEvent
+			select {
+			case next = <-g.mouseQ:
+			default:
+			}
+			if next.action == "" {
+				break // nothing else queued (or the queue closed)
+			}
+			if next.action == "drag" {
+				ev = next
+				continue
+			}
+			g.deliver(ev) // the last drag before a press/release
+			ev = next
+		}
+		g.deliver(ev)
+	}
+}
+
+func (g *grideditor) sendMouse(ev mouseEvent) {
+	if c := g.currentClient(); c != nil {
+		c.InputMouse(ev.button, ev.action, "", ev.row, ev.col)
+	}
+}
+
+// close stops the mouse worker. Safe to call more than once; the widget is
+// unusable for input afterwards (events are dropped).
+func (g *grideditor) close() {
+	g.closeOnce.Do(func() { close(g.mouseQ) })
+}
+
+// cellAt maps a widget position to a grid cell using the real cell size, so a
+// pointer lands on the column nvim drew there — a proportional mapping over
+// the widget width drifted up to a cell to the right, enough to miss the
+// one-column window separator nvim needs a press on to start a resize.
 func (g *grideditor) cellAt(pos fyne.Position) (col, row int) {
-	sz := g.Size()
 	// Use the dimensions we asked nvim for (UI-thread owned) rather than the
 	// model's w/h, which the redraw goroutine mutates — avoids a data race and
 	// tracks the requested size even before nvim's grid_resize lands.
 	g.mu.Lock()
-	cols, rows := g.lastCols, g.lastRows
+	cols, rows, scale, at := g.lastCols, g.lastRows, g.scale, g.at
 	g.mu.Unlock()
-	if sz.Width <= 0 || sz.Height <= 0 || cols == 0 || rows == 0 {
+	if at == nil || cols == 0 || rows == 0 || at.cellW == 0 || at.cellH == 0 {
 		return 0, 0
 	}
-	col = int(pos.X / sz.Width * float32(cols))
-	row = int(pos.Y / sz.Height * float32(rows))
-	if col < 0 {
-		col = 0
+	cw, ch := at.cellW, at.cellH
+	if scale <= 0 {
+		scale = 1
 	}
-	if row < 0 {
-		row = 0
-	}
+	col = int(pos.X * scale / float32(cw))
+	row = int(pos.Y * scale / float32(ch))
+	col = clampInt(col, 0, cols-1)
+	row = clampInt(row, 0, rows-1)
 	return col, row
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // Resize recomputes the grid size from the pixel size and tells nvim (debounced,
 // so dragging the window doesn't spam try_resize).
 func (g *grideditor) Resize(size fyne.Size) {
 	g.BaseWidget.Resize(size)
-	cols := int(size.Width) / g.at.cellW
-	rows := int(size.Height) / g.at.cellH
+
+	// Work in device pixels: the atlas is rasterized for this scale, so cell
+	// metrics and the surface are physical, not logical.
+	scale := canvasScaleOf(g)
+	at, err := atlasForScale(scale)
+	if err != nil {
+		at = g.at // keep the current atlas rather than losing the grid
+	}
+	devW := int(float64(size.Width)*float64(scale) + 0.5)
+	devH := int(float64(size.Height)*float64(scale) + 0.5)
+	cols := devW / at.cellW
+	rows := devH / at.cellH
 	if cols < 1 || rows < 1 {
 		return
 	}
 	g.mu.Lock()
+	g.at, g.scale = at, scale
+	g.devW, g.devH = devW, devH
 	g.lastCols, g.lastRows = cols, rows
 	attached := g.attached
 	client := g.client

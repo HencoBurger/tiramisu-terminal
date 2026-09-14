@@ -5,7 +5,9 @@ import (
 	"strings"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -38,19 +40,19 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 
 	// Main, worker, and image models are all picked from the same provider
 	// model list (the worker/image models run on the same provider).
-	modelEntry := newModelEntry(tab.Model)
-	workerEntry := newModelEntry(tab.WorkerModel)
-	visionEntry := newModelEntry(tab.VisionModel)
-	imageEntry := newModelEntry(tab.ImageModel)
-	videoEntry := newModelEntry(tab.VideoModel)
+	modelEntry := newModelField(u, "Model", tab.Model)
+	workerEntry := newModelField(u, "Worker model", tab.WorkerModel)
+	visionEntry := newModelField(u, "Vision model", tab.VisionModel)
+	imageEntry := newModelField(u, "Image model", tab.ImageModel)
+	videoEntry := newModelField(u, "Video model", tab.VideoModel)
 
 	// Each list is capability-scoped: main/worker get chat models, vision gets
 	// models with image *input* (describing attachments), image/video get
 	// models that *generate* those (OpenRouter output_modalities; Ollama
 	// reports no capability data, so its lists stay unfiltered). The helper
 	// lists include a blank first entry so they can be cleared back to "same
-	// as main / none". All entries accept free text and filter their dropdown
-	// as you type.
+	// as main / none". All entries accept free text; the search button beside
+	// each opens a filterable picker over the list.
 	loadModels := func(provider string) {
 		if provider == "claude" {
 			modelEntry.setAll([]string{"", "haiku", "opus", "sonnet"})
@@ -103,11 +105,11 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 
 	form := labeledForm(
 		formRow{"Provider", provSel},
-		formRow{"Model", modelEntry},
-		formRow{"Worker model", workerEntry},
-		formRow{"Vision model (describe)", visionEntry},
-		formRow{"Image model (generate)", imageEntry},
-		formRow{"Video model (generate)", videoEntry},
+		formRow{"Model", modelEntry.row},
+		formRow{"Worker model", workerEntry.row},
+		formRow{"Vision model (describe)", visionEntry.row},
+		formRow{"Image model (generate)", imageEntry.row},
+		formRow{"Video model (generate)", videoEntry.row},
 		formRow{"Reasoning effort", effortSel},
 	)
 	d := dialog.NewCustomConfirm("Provider & model", "Apply", "Cancel", form, func(ok bool) {
@@ -115,16 +117,16 @@ func (u *UI) showProviderModelDialog(tab *TabState, onDone func()) {
 			return
 		}
 		tab.Provider = provSel.Selected
-		tab.Model = modelEntry.Text
-		tab.WorkerModel = workerEntry.Text
-		tab.VisionModel = visionEntry.Text
-		tab.ImageModel = imageEntry.Text
-		tab.VideoModel = videoEntry.Text
+		tab.Model = modelEntry.text()
+		tab.WorkerModel = workerEntry.text()
+		tab.VisionModel = visionEntry.text()
+		tab.ImageModel = imageEntry.text()
+		tab.VideoModel = videoEntry.text()
 		tab.Effort = effortSel.Selected
 		u.scheduleSave()
 		onDone()
 	}, u.win)
-	d.Resize(fyne.NewSize(480, 380))
+	d.Resize(fyne.NewSize(560, 380))
 	d.Show()
 }
 
@@ -146,47 +148,104 @@ func sortFold(s []string) {
 	sort.Slice(s, func(i, j int) bool { return strings.ToLower(s[i]) < strings.ToLower(s[j]) })
 }
 
-// modelEntry is a SelectEntry whose dropdown filters to what's typed
-// (case-insensitive substring) — search for models by any ID fragment.
-type modelEntry struct {
-	widget.SelectEntry
-	all []string
+// modelField is a free-text model ID entry with a search button beside it
+// that opens a filterable picker over the provider's catalog. OpenRouter's
+// catalog is hundreds of IDs — far too many for a dropdown, which is what a
+// SelectEntry gave us: one popup taller than the window.
+type modelField struct {
+	entry *widget.Entry
+	row   fyne.CanvasObject
+	all   []string
 }
 
-func newModelEntry(initial string) *modelEntry {
-	e := &modelEntry{}
-	e.ExtendBaseWidget(e)
-	e.SetText(initial)
-	e.OnChanged = func(q string) { e.filter(q) }
-	return e
+func newModelField(u *UI, title, initial string) *modelField {
+	f := &modelField{entry: widget.NewEntry()}
+	f.entry.SetText(initial)
+	f.entry.SetPlaceHolder("model id")
+	search := widget.NewButtonWithIcon("", theme.SearchIcon(), func() {
+		showModelSearch(u, title, f.all, func(id string) { f.entry.SetText(id) })
+	})
+	f.row = container.NewBorder(nil, nil, nil, search, f.entry)
+	return f
 }
 
-func (e *modelEntry) setAll(opts []string) {
-	e.all = opts
-	e.filter(e.Text)
-}
+func (f *modelField) setAll(opts []string) { f.all = opts }
+func (f *modelField) text() string         { return f.entry.Text }
 
-func (e *modelEntry) filter(q string) {
-	q = strings.ToLower(strings.TrimSpace(q))
-	if q == "" {
-		e.SetOptions(e.all)
-		return
+// noneOption is how the blank "same as main / none" entry reads in the picker.
+const noneOption = "(none)"
+
+// showModelSearch is the picker: a search box over a scrolling list of model
+// IDs. Every whitespace-separated term must appear in the ID (any order,
+// case-insensitive), so "opus 4.8" finds anthropic/claude-opus-4.8. Enter
+// takes the first match; clicking a row takes that one.
+func showModelSearch(u *UI, title string, all []string, onPick func(string)) {
+	matches := append([]string{}, all...)
+	count := widget.NewLabel("")
+	var list *widget.List
+	list = widget.NewList(
+		func() int { return len(matches) },
+		func() fyne.CanvasObject { return widget.NewLabel("model") },
+		func(i widget.ListItemID, o fyne.CanvasObject) {
+			o.(*widget.Label).SetText(orDefault(matches[i], noneOption))
+		},
+	)
+	search := widget.NewEntry()
+	search.SetPlaceHolder("Search models… (space-separated terms)")
+	refresh := func() {
+		matches = filterModels(all, search.Text)
+		list.UnselectAll()
+		list.Refresh()
+		list.ScrollToTop()
+		count.SetText(itoa(len(matches)) + " of " + itoa(len(all)))
 	}
-	var match []string
-	exact := false
-	for _, o := range e.all {
-		if strings.Contains(strings.ToLower(o), q) {
-			match = append(match, o)
+	search.OnChanged = func(string) { refresh() }
+	refresh()
+
+	var d dialog.Dialog
+	pick := func(id string) {
+		d.Hide()
+		onPick(id)
+	}
+	list.OnSelected = func(i widget.ListItemID) {
+		if i >= 0 && i < len(matches) {
+			pick(matches[i])
 		}
-		if strings.ToLower(o) == q {
-			exact = true
+	}
+	search.OnSubmitted = func(string) {
+		if len(matches) > 0 {
+			pick(matches[0])
 		}
 	}
-	// The text being a chosen model (exact match) isn't a search — show the
-	// full list so the dropdown can switch to anything, not just neighbors.
-	if exact {
-		e.SetOptions(e.all)
-		return
+	content := container.NewBorder(
+		container.NewBorder(nil, nil, nil, count, search), nil, nil, nil,
+		list,
+	)
+	d = dialog.NewCustom(title, "Cancel", container.NewGridWrap(fyne.NewSize(520, 400), content), u.win)
+	d.Show()
+	u.win.Canvas().Focus(search)
+}
+
+// filterModels keeps the IDs containing every term of q (case-insensitive,
+// any order). An empty query keeps everything.
+func filterModels(all []string, q string) []string {
+	terms := strings.Fields(strings.ToLower(q))
+	if len(terms) == 0 {
+		return append([]string{}, all...)
 	}
-	e.SetOptions(match)
+	var out []string
+	for _, id := range all {
+		l := strings.ToLower(id)
+		ok := true
+		for _, t := range terms {
+			if !strings.Contains(l, t) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			out = append(out, id)
+		}
+	}
+	return out
 }

@@ -159,6 +159,27 @@ func imageFromRef(ref string) fyne.CanvasObject {
 	return img
 }
 
+// mdDocument renders a whole markdown document as a column of blocks: prose
+// through Fyne's markdown widget, fenced code on monospace cards, pipe tables
+// as grids. Fyne's widget alone merges table rows into one paragraph and
+// draws code with no box, so the split matters. Shared by the editor's
+// markdown preview; chat messages do the same split per role in msgView.
+func mdDocument(md string) *fyne.Container {
+	box := container.NewVBox()
+	for _, blk := range splitMarkdownBlocks(md) {
+		switch {
+		case blk.code:
+			box.Add(codeBlock(blk.text))
+		case strings.TrimSpace(blk.text) == "":
+		case blk.table:
+			box.Add(mdTable(blk.text))
+		default:
+			box.Add(mdRichText(blk.text))
+		}
+	}
+	return box
+}
+
 // mdRichText renders finished assistant prose as formatted markdown.
 func mdRichText(md string) fyne.CanvasObject {
 	rt := widget.NewRichTextFromMarkdown(md)

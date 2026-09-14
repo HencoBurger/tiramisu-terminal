@@ -49,6 +49,7 @@ type UI struct {
 	active int
 
 	tabBar     *tabBar
+	dragging   *Tab            // tab being dragged along the strip (UI goroutine only)
 	stack      *fyne.Container // content area (one child visible at a time)
 	rootSplit  fyne.CanvasObject
 	tabCounter int
@@ -98,7 +99,7 @@ func (u *UI) do(fn func()) { fyne.Do(fn) }
 // normal runs.
 func (u *UI) Start() {
 	if typ := os.Getenv("TIRAMISU_DEV_TAB"); typ != "" {
-		ws, err := u.app.CreateWindowSession("dev")
+		ws, err := u.app.CreateWindowSession("dev", os.Getenv("TIRAMISU_DEV_WORKDIR"))
 		if err == nil {
 			u.enterSession(&ws)
 			if cmd := os.Getenv("TIRAMISU_DEV_CMD"); cmd != "" && typ == "terminal" {
@@ -400,18 +401,31 @@ func (u *UI) renameTab(idx int, name string) {
 	u.scheduleSave()
 }
 
-func (u *UI) moveTab(idx, delta int) {
+func (u *UI) moveTab(idx, delta int) { u.moveTabTo(idx, idx+delta) }
+
+// moveTabTo moves the tab at from so it sits at index to, shifting the tabs
+// in between; the active tab stays active.
+func (u *UI) moveTabTo(from, to int) {
 	u.mu.Lock()
-	to := idx + delta
-	if idx < 0 || idx >= len(u.tabs) || to < 0 || to >= len(u.tabs) {
+	n := len(u.tabs)
+	if from < 0 || from >= n || to < 0 || to >= n || from == to {
 		u.mu.Unlock()
 		return
 	}
-	u.tabs[idx], u.tabs[to] = u.tabs[to], u.tabs[idx]
-	if u.active == idx {
+	t := u.tabs[from]
+	if from < to {
+		copy(u.tabs[from:to], u.tabs[from+1:to+1])
+	} else {
+		copy(u.tabs[to+1:from+1], u.tabs[to:from])
+	}
+	u.tabs[to] = t
+	switch {
+	case u.active == from:
 		u.active = to
-	} else if u.active == to {
-		u.active = idx
+	case from < u.active && u.active <= to:
+		u.active--
+	case to <= u.active && u.active < from:
+		u.active++
 	}
 	u.mu.Unlock()
 	u.refreshTabBar()

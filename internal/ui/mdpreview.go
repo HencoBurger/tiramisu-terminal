@@ -92,9 +92,8 @@ func (p *idePanel) editorDisplay() fyne.CanvasObject {
 // full view.
 func (p *idePanel) previewPane() fyne.CanvasObject {
 	if p.previewScroll == nil {
-		p.previewRich = widget.NewRichTextFromMarkdown("")
-		p.previewRich.Wrapping = fyne.TextWrapWord
-		p.previewScroll = container.NewScroll(p.previewRich)
+		p.previewBox = container.NewVBox()
+		p.previewScroll = container.NewScroll(container.NewPadded(p.previewBox))
 	}
 	return p.previewScroll
 }
@@ -107,7 +106,7 @@ func (p *idePanel) refreshPreview() {
 	active := p.activeBuf
 	mode := p.viewMode
 	p.mu.Unlock()
-	if mode == viewCode || p.previewRich == nil {
+	if mode == viewCode || p.previewBox == nil {
 		return
 	}
 
@@ -120,9 +119,8 @@ func (p *idePanel) refreshPreview() {
 		}
 	}
 	p.ui.do(func() {
-		p.previewRich.ParseMarkdown(md)
-		p.previewRich.Wrapping = fyne.TextWrapWord
-		p.previewRich.Refresh()
+		p.previewBox.Objects = mdDocument(md).Objects
+		p.previewBox.Refresh()
 	})
 }
 

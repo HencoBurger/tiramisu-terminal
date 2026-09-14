@@ -1,6 +1,10 @@
 package ui
 
-import "testing"
+import (
+	"testing"
+
+	"fyne.io/fyne/v2"
+)
 
 func TestSplitMarkdownBlocksTables(t *testing.T) {
 	src := "intro\n| A | B |\n|---|---|\n| **1** | 2 |\nafter"
@@ -50,6 +54,24 @@ func TestIsTableSeparator(t *testing.T) {
 	for _, ln := range []string{"| a | b |", "---"} {
 		if isTableSeparator(ln) && ln == "| a | b |" {
 			t.Errorf("%q should not be a separator", ln)
+		}
+	}
+}
+
+// The editor's markdown preview goes through mdDocument so tables become
+// grids and fenced code gets its card — Fyne's markdown widget alone runs
+// table rows together into one paragraph (the CLAUDE.md preview bug).
+func TestMDDocumentSplitsTablesAndCode(t *testing.T) {
+	md := "# Title\n\nSome prose.\n\n| Layer | Cannot Do |\n|-------|-----------|\n| Controller | Business logic |\n| Service | HTTP |\n\n## Commands\n\n```bash\nyarn install\nyarn test\n```\n\nTrailing text."
+	box := mdDocument(md)
+	if n := len(box.Objects); n != 5 {
+		t.Fatalf("got %d blocks, want 5 (prose, table, prose, code, prose)", n)
+	}
+	// Prose blocks are RichText; table and code are Stack cards (bg + content).
+	for i, want := range []bool{false, true, false, true, false} {
+		_, isCard := box.Objects[i].(*fyne.Container)
+		if isCard != want {
+			t.Errorf("block %d: card=%v, want %v (%T)", i, isCard, want, box.Objects[i])
 		}
 	}
 }

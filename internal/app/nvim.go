@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -258,25 +259,27 @@ return true`
 	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok, rtpDir, name) })
 }
 
-// editorPluginSetup loads the bundled neo-tree/telescope stack and configures
-// it for the GUI terminal. It measures the user's baseline BEFORE touching
-// packpath: prepending packpath alone makes our copies require-able, so checking
-// afterwards would falsely look like the user already had the plugins and skip
-// our setup() — leaving neo-tree on its Nerd-Font defaults (tofu in this font).
+// editorPluginSetup loads the bundled neo-tree/telescope/devicons stack and
+// configures it for the GUI terminal. It measures the user's baseline BEFORE
+// touching packpath: prepending packpath alone makes our copies require-able,
+// so checking afterwards would falsely look like the user already had the
+// plugins and skip our setup().
 //
 // If the user's own config already provides neo-tree/telescope we leave their
 // setup untouched (same courtesy as ApplyColorscheme) and only add the keymaps,
-// so <C-b>/<C-p> work either way. Icons are ASCII/box-drawing because the GUI
-// terminal renders Fyne's default font, which has no Nerd Font glyphs.
+// so <C-b>/<C-p> work either way. Icons are Nerd Font glyphs (neo-tree's
+// defaults + nvim-web-devicons); the GUI's glyph atlas renders them from a
+// bundled Symbols Nerd Font when the UI font lacks them.
 const editorPluginSetup = `
 local root, names = ...
 local had_nt = pcall(require, 'neo-tree')
 local had_ts = pcall(require, 'telescope')
+local had_di = pcall(require, 'nvim-web-devicons')
 vim.opt.packpath:prepend(root)
 for _, n in ipairs(names) do
   -- Add our bundled copy unless the user already had that plugin; deps
   -- (plenary/nui) are always added and packadd of a loaded package is a no-op.
-  local user = ({['neo-tree.nvim']=had_nt, ['telescope.nvim']=had_ts})[n]
+  local user = ({['neo-tree.nvim']=had_nt, ['telescope.nvim']=had_ts, ['nvim-web-devicons']=had_di})[n]
   if user ~= true then pcall(vim.cmd.packadd, n) end
 end
 if not had_nt and pcall(require, 'neo-tree') then
@@ -285,13 +288,12 @@ if not had_nt and pcall(require, 'neo-tree') then
     popup_border_style = 'rounded',
     enable_git_status = true,
     enable_diagnostics = false,
+    -- Icons are neo-tree's Nerd Font defaults + nvim-web-devicons per file
+    -- type; the GUI's glyph atlas falls back to a bundled Symbols Nerd Font
+    -- for those code points.
     default_component_configs = {
-      indent = { with_markers = true, indent_marker = '│', last_indent_marker = '└',
-                 with_expanders = true, expander_collapsed = '▸', expander_expanded = '▾' },
-      icon = { folder_closed = '▸', folder_open = '▾', folder_empty = '·', default = '' },
+      indent = { with_markers = true, with_expanders = true },
       modified = { symbol = '●' },
-      git_status = { symbols = { added='+', modified='~', deleted='-', renamed='>',
-                     untracked='?', ignored='.', unstaged='*', staged='+', conflict='!' } },
     },
     window = { width = 30 },
     filesystem = {
@@ -327,6 +329,10 @@ pcall(function()
     -- Normal mode only: leaving insert-mode <C-p> alone keeps keyword completion.
     map('n', '<C-p>', function() require('telescope.builtin').find_files() end,
       {silent=true, desc='Find files'})
+    -- <C-e> is "open files" here (the VS Code quick-open key), costing nvim's
+    -- scroll-down-one-line; <C-d> and the wheel still scroll.
+    map('n', '<C-e>', function() require('telescope.builtin').buffers({sort_mru=true}) end,
+      {silent=true, desc='Open files'})
   end
 end)
 return true`
@@ -351,6 +357,29 @@ func (c *NvimClient) ToggleFileTree() {
 	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok) })
 }
 
+// TreeCursorDir reports the folder the file tree is on: the directory under
+// neo-tree's cursor, or the parent of the file under it. Empty when the tree
+// isn't showing (or neo-tree isn't installed), so callers fall back to the
+// active buffer. The tree's own cursor line is used, not the current window's.
+func (c *NvimClient) TreeCursorDir() string {
+	const lua = `
+local ok, manager = pcall(require, 'neo-tree.sources.manager')
+if not ok then return '' end
+local state = manager.get_state('filesystem')
+if not state or not state.tree or not state.winid then return '' end
+if not vim.api.nvim_win_is_valid(state.winid) then return '' end
+local line = vim.api.nvim_win_get_cursor(state.winid)[1]
+local got, node = pcall(state.tree.get_node, state.tree, line)
+if not got or not node or not node.path then return state.path or '' end
+if node.type == 'directory' then return node.path end
+return vim.fn.fnamemodify(node.path, ':h')`
+	var dir string
+	if err := c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &dir) }); err != nil {
+		return ""
+	}
+	return dir
+}
+
 // FindFiles opens the telescope file picker (same as <C-p>). No-op without
 // telescope. stopinsert first so it opens cleanly if nvim was in insert mode.
 func (c *NvimClient) FindFiles() {
@@ -359,12 +388,73 @@ func (c *NvimClient) FindFiles() {
 	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok) })
 }
 
-// LiveGrep opens telescope's project-wide live grep (ripgrep-backed). No-op
-// without telescope.
+// Buffers opens telescope's open-buffer picker (same as <C-e>) — the editor's
+// "what do I have open" switcher. Sorted most-recently-used so the previous
+// file is the first hit. No-op without telescope.
+//
+// This is deliberately nvim's own buffer list rather than a host-side tab
+// strip: nvim owns buffer state (splits, :bd, jumps), so mirroring it into a
+// second interactive UI would mean keeping two sources of truth in sync.
+func (c *NvimClient) Buffers() {
+	const lua = `pcall(function() vim.cmd('stopinsert'); require('telescope.builtin').buffers({sort_mru=true}) end) return true`
+	var ok bool
+	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok) })
+}
+
+// LiveGrep opens telescope's project-wide live grep. This one genuinely needs
+// the ripgrep binary — unlike find_files, telescope's live_grep has no fallback
+// chain and errors out with a blocking prompt when rg is absent. Callers must
+// check HaveRipgrep first and use GrepProject otherwise.
 func (c *NvimClient) LiveGrep() {
 	const lua = `pcall(function() vim.cmd('stopinsert'); require('telescope.builtin').live_grep() end) return true`
 	var ok bool
 	_ = c.call(func(v *nvim.Nvim) error { return v.ExecLua(lua, &ok) })
+}
+
+// grepFallback runs a project-wide search without ripgrep and shows the hits in
+// telescope's quickfix picker, so the result UI matches the rg path.
+//
+// grepprg is pointed at `git grep` inside a repository (fast, respects
+// .gitignore) and plain recursive grep otherwise; both emit file:line:text,
+// which is exactly vim's default grepformat. The pattern arrives already
+// shell-escaped from Go.
+const grepFallback = `
+local pat = ...
+vim.cmd('stopinsert')
+local prg
+if vim.fn.finddir('.git', '.;') ~= '' then
+  prg = 'git grep --line-number --no-color -I -i -e'
+else
+  prg = 'grep -rnI -i --exclude-dir=.git --exclude-dir=node_modules'
+end
+local saved = vim.o.grepprg
+vim.o.grepprg = prg
+local ok = pcall(vim.cmd, 'silent grep! ' .. vim.fn.shellescape(pat))
+vim.o.grepprg = saved
+if not ok then return 'error' end
+if vim.tbl_isempty(vim.fn.getqflist()) then return 'empty' end
+pcall(function() require('telescope.builtin').quickfix() end)
+return 'ok'`
+
+// GrepProject searches the working directory for pattern without ripgrep and
+// opens the matches in telescope's quickfix picker. Returns "ok", "empty" (no
+// matches) or "error".
+func (c *NvimClient) GrepProject(pattern string) (string, error) {
+	if strings.TrimSpace(pattern) == "" {
+		return "empty", nil
+	}
+	var res string
+	err := c.call(func(v *nvim.Nvim) error { return v.ExecLua(grepFallback, &res, pattern) })
+	return res, err
+}
+
+// HaveRipgrep reports whether the ripgrep binary is on PATH. nvim is started
+// with the app's environment, so this is the same lookup its child processes
+// do — note a shell alias or function named rg does not count, since telescope
+// spawns the binary directly.
+func HaveRipgrep() bool {
+	_, err := exec.LookPath("rg")
+	return err == nil
 }
 
 // Notify shows a short message in nvim's message area (used for first-run plugin
