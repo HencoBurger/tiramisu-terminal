@@ -580,8 +580,9 @@ func (v *termView) DragEnd() {
 	}
 }
 
-// copySelection extracts the selected text (viewport-mapped, trailing spaces
-// trimmed per line) and puts it on the clipboard — copy-on-select.
+// copySelection extracts the selected text (viewport-mapped; see
+// selectionText for how wrapped rows and indents are handled) and puts it on
+// the clipboard — copy-on-select.
 func (v *termView) copySelection() {
 	v.mu.Lock()
 	scrollOff := v.scrollOff
@@ -594,32 +595,12 @@ func (v *termView) copySelection() {
 	v.emMu.Lock()
 	w := v.em.Width()
 	sbLen := v.em.ScrollbackLen()
-
-	var b strings.Builder
-	for row := start.row; row <= end.row; row++ {
-		c0, c1 := 0, w-1
-		if row == start.row {
-			c0 = start.col
-		}
-		if row == end.row {
-			c1 = end.col
-		}
-		var line strings.Builder
-		for x := c0; x <= c1 && x < w; x++ {
-			s := " "
-			if cell := v.viewportCell(x, row, scrollOff, sbLen); cell != nil && cell.Content != "" {
-				s = cell.Content
-			}
-			line.WriteString(s)
-		}
-		b.WriteString(strings.TrimRight(line.String(), " "))
-		if row != end.row {
-			b.WriteByte('\n')
-		}
-	}
+	txt := selectionText(w, start, end, func(x, y int) *uv.Cell {
+		return v.viewportCell(x, y, scrollOff, sbLen)
+	})
 	v.emMu.Unlock()
 
-	if txt := b.String(); txt != "" {
+	if txt != "" {
 		fyne.CurrentApp().Clipboard().SetContent(txt)
 	}
 }
