@@ -244,14 +244,86 @@ func TestPasteWithoutTextForwardsCtrlV(t *testing.T) {
 	}
 }
 
+// Ctrl+C after selecting text is a copy reflex. Sending 0x03 regardless
+// cancelled whatever was running — a Claude CLI request on every copy.
+func TestCtrlCWithSelectionCopiesWithoutInterrupt(t *testing.T) {
+	a := test.NewApp()
+	a.Clipboard().SetContent("")
+
+	v := newTestView()
+	v.renderScheduled = true // no widget or atlas here: keep scheduleRender from rendering
+	var sent [][]byte
+	v.sendPTY = func(b []byte) { sent = append(sent, append([]byte{}, b...)) }
+	v.emWrite([]byte("hello world"))
+
+	v.selActive = true
+	v.selAnchor, v.selHead = cellPos{0, 0}, cellPos{4, 0}
+	v.TypedShortcut(&fyne.ShortcutCopy{})
+	if len(sent) != 0 {
+		t.Fatalf("Ctrl+C with a selection sent %q to the program, want nothing", sent)
+	}
+	if got := a.Clipboard().Content(); got != "hello" {
+		t.Fatalf("clipboard = %q, want \"hello\"", got)
+	}
+	if v.selActive {
+		t.Fatal("selection still active after Ctrl+C copied it")
+	}
+
+	// Nothing selected any more: the next Ctrl+C interrupts.
+	v.TypedShortcut(&fyne.ShortcutCopy{})
+	if len(sent) != 1 || string(sent[0]) != "\x03" {
+		t.Fatalf("Ctrl+C without a selection sent %q, want 0x03", sent)
+	}
+}
+
+// Fyne reports Ctrl+Shift+C/V as custom shortcuts; they used to fall through to
+// the Ctrl+<letter> control bytes, so Ctrl+Shift+C interrupted too.
+func TestCtrlShiftClipboardKeys(t *testing.T) {
+	a := test.NewApp()
+	a.Clipboard().SetContent("ls")
+
+	v := newTestView()
+	var sent [][]byte
+	v.sendPTY = func(b []byte) { sent = append(sent, append([]byte{}, b...)) }
+	ctrlShift := fyne.KeyModifierControl | fyne.KeyModifierShift
+
+	v.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyC, Modifier: ctrlShift})
+	if len(sent) != 0 {
+		t.Fatalf("Ctrl+Shift+C sent %q to the program, want nothing", sent)
+	}
+	v.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyV, Modifier: ctrlShift})
+	if len(sent) != 1 || string(sent[0]) != "ls" {
+		t.Fatalf("Ctrl+Shift+V sent %q, want the clipboard \"ls\"", sent)
+	}
+
+	// Plain Ctrl+<letter> still sends its control byte.
+	sent = nil
+	v.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyD, Modifier: fyne.KeyModifierControl})
+	if len(sent) != 1 || string(sent[0]) != "\x04" {
+		t.Fatalf("Ctrl+D sent %q, want 0x04", sent)
+	}
+}
+
+// Typing dismisses a selection, so a stale highlight can't turn a later Ctrl+C
+// into Copy when the user means interrupt.
+func TestTypingClearsSelection(t *testing.T) {
+	v := newTestView()
+	v.renderScheduled = true
+	v.selActive = true
+	v.TypedRune('x')
+	if v.selActive {
+		t.Fatal("selection still active after typing")
+	}
+}
+
 // A program that turns on mouse tracking (Claude CLI: alt screen + ?1000h
 // ?1006h) scrolls itself from wheel reports. Sending it arrow keys instead —
 // the alt-screen fallback — moves its input cursor and never scrolls.
 func TestWheelReportedToProgramWithMouseTracking(t *testing.T) {
 	v := newTestView()
 	v.em.SetCallbacks(vt.Callbacks{
-		EnableMode:  func(m ansi.Mode) { v.noteMouseMode(m, 1) },
-		DisableMode: func(m ansi.Mode) { v.noteMouseMode(m, -1) },
+		EnableMode:  func(m ansi.Mode) { v.noteMouseMode(m, true) },
+		DisableMode: func(m ansi.Mode) { v.noteMouseMode(m, false) },
 	})
 	got := make(chan []byte, 16)
 	v.sendPTY = func(b []byte) { got <- append([]byte{}, b...) }
@@ -301,6 +373,90 @@ func TestWheelReportedToProgramWithMouseTracking(t *testing.T) {
 	wheel(-10)
 	if s := recv(); s != "\x1b[B" {
 		t.Fatalf("wheel down after reset sent %q, want cursor-down", s)
+	}
+}
+
+// The emulator fires EnableMode on every set, even of a mode already on. A
+// program that re-sends its mouse modes (Claude CLI does on redraw) and then
+// turns them off once must leave tracking off, or the wheel types SGR reports
+// into the shell that follows.
+func TestMouseTrackingSurvivesRepeatedEnable(t *testing.T) {
+	v := newTestView()
+	v.em.SetCallbacks(vt.Callbacks{
+		EnableMode:  func(m ansi.Mode) { v.noteMouseMode(m, true) },
+		DisableMode: func(m ansi.Mode) { v.noteMouseMode(m, false) },
+	})
+	v.emWrite([]byte("\x1b[?1000h\x1b[?1006h\x1b[?1000h\x1b[?1002h\x1b[?1000h"))
+	if !v.mouseTracking() {
+		t.Fatal("mouse tracking not noticed")
+	}
+	v.emWrite([]byte("\x1b[?1000l\x1b[?1002l\x1b[?1006l"))
+	if v.mouseTracking() {
+		t.Fatal("mouse tracking still on after one reset of each mode")
+	}
+}
+
+// Replayed scrollback re-applies the modes of the program that was running
+// at save time; restoreModeReset must hand the new shell a terminal with
+// mouse tracking (and the alt screen) off.
+func TestRestoreModeResetClearsReplayedModes(t *testing.T) {
+	v := newTestView()
+	v.em.SetCallbacks(vt.Callbacks{
+		EnableMode:  func(m ansi.Mode) { v.noteMouseMode(m, true) },
+		DisableMode: func(m ansi.Mode) { v.noteMouseMode(m, false) },
+	})
+	v.emWrite([]byte("$ claude\r\n\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h> hi"))
+	v.emWrite([]byte(restoreModeReset))
+	if v.mouseTracking() {
+		t.Fatal("mouse tracking survived the restore reset")
+	}
+	if v.em.IsAltScreen() {
+		t.Fatal("alt screen survived the restore reset")
+	}
+	sent := 0
+	v.sendPTY = func([]byte) { sent++ }
+	v.Scrolled(&fyne.ScrollEvent{Scrolled: fyne.Delta{DY: -10}})
+	if sent != 0 {
+		t.Fatalf("wheel at a restored shell sent %d writes to the PTY, want scrollback only", sent)
+	}
+}
+
+// A program killed with mouse tracking on never resets it; the next shell
+// prompt marker must, or the wheel types SGR reports at the prompt. A program
+// that starts after the marker in the same chunk keeps its modes, and a marker
+// split across chunks still counts.
+func TestPromptMarkerResetsMouseTracking(t *testing.T) {
+	v := newTestView()
+	v.em.SetCallbacks(vt.Callbacks{
+		EnableMode:  func(m ansi.Mode) { v.noteMouseMode(m, true) },
+		DisableMode: func(m ansi.Mode) { v.noteMouseMode(m, false) },
+	})
+	const marker = "\x1b]133;D;137\x07"
+	const prompt = marker + "$ "
+
+	v.emWriteOutput([]byte("\x1b[?1000h\x1b[?1006h> working"))
+	if !v.mouseTracking() {
+		t.Fatal("mouse tracking not noticed")
+	}
+	v.emWriteOutput([]byte("Killed\r\n" + prompt))
+	if v.mouseTracking() {
+		t.Fatal("mouse tracking survived the prompt marker")
+	}
+
+	v.emWriteOutput([]byte(prompt + "claude\r\n\x1b[?1000h\x1b[?1006h"))
+	if !v.mouseTracking() {
+		t.Fatal("reset at the marker clobbered modes set later in the chunk")
+	}
+
+	for cut := 1; cut < len(marker); cut++ {
+		v.emWriteOutput([]byte("\x1b[?1002h" + prompt[:cut]))
+		if !v.mouseTracking() {
+			t.Fatalf("cut=%d: reset before the marker was complete", cut)
+		}
+		v.emWriteOutput([]byte(prompt[cut:]))
+		if v.mouseTracking() {
+			t.Fatalf("cut=%d: split marker didn't reset mouse tracking", cut)
+		}
 	}
 }
 

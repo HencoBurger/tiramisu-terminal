@@ -59,3 +59,19 @@ func TestScanOSC133DMalformed(t *testing.T) {
 		t.Fatalf("got %v", exits)
 	}
 }
+
+// Mark offsets point just past each terminator, in the new data's coordinates
+// even when the marker began in the carried tail.
+func TestScanOSC133DMarksEnd(t *testing.T) {
+	data := []byte("a\x1b]133;D;1\x07bc\x1b]133;D\x1b\\d")
+	marks, _ := scanOSC133DMarks(nil, data)
+	if len(marks) != 2 || string(data[:marks[0].end]) != "a\x1b]133;D;1\x07" ||
+		string(data[marks[1].end:]) != "d" || marks[0].exit != 1 {
+		t.Fatalf("got %+v", marks)
+	}
+	_, tail := scanOSC133DMarks(nil, []byte("x\x1b]133;D;"))
+	marks, _ = scanOSC133DMarks(tail, []byte("9\x07$ "))
+	if len(marks) != 1 || marks[0].end != 2 || marks[0].exit != 9 {
+		t.Fatalf("split: got %+v", marks)
+	}
+}

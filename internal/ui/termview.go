@@ -57,7 +57,9 @@ type termView struct {
 	// output writing that same cell, which tears the Content string header.
 	// So cell reads and emulator writes are mutually exclusive here, and no
 	// cell pointer outlives the lock.
-	emMu sync.Mutex
+	emMu       sync.Mutex
+	stf        stFilter // guards UTF-8 in OSC/DCS strings; under emMu (see stfilter.go)
+	promptTail []byte   // prompt-marker scan carry between output chunks; under emMu
 
 	mu       sync.Mutex
 	started  bool
@@ -79,14 +81,17 @@ type termView struct {
 
 	shiftDown bool // tracked via KeyDown/KeyUp; TypedKey carries no modifiers
 
-	// mouseModes counts the mouse-tracking DEC modes (?9/?1000/?1002/?1003)
-	// the program has enabled, kept via the emulator's mode callbacks. Non-zero
-	// means the program wants mouse reports, so the wheel is sent to it as an
-	// SGR/X10 mouse event (Claude CLI scrolls its transcript that way) instead
-	// of being turned into scrollback or arrow keys. Atomic: the callbacks run
-	// inside em.Write, which must never take v.mu (Scrolled holds v.mu while
-	// calling into the emulator).
-	mouseModes atomic.Int32
+	// mouseModes has one bit per mouse-tracking DEC mode (see
+	// mouseTrackingModes) the program has on, kept via the emulator's mode
+	// callbacks. Non-zero means the program wants mouse reports, so the wheel
+	// is sent to it as an SGR/X10 mouse event (Claude CLI scrolls its
+	// transcript that way) instead of being turned into scrollback or arrow
+	// keys. Bits, not a count: the emulator fires EnableMode on every set, even
+	// of a mode already on, so a count drifted up and stayed non-zero after the
+	// program turned tracking off — the wheel then typed SGR reports into the
+	// shell. Atomic: the callbacks run inside em.Write, which must never take
+	// v.mu (Scrolled holds v.mu while calling into the emulator).
+	mouseModes atomic.Uint32
 
 	// selection in viewport cell coords
 	selecting bool
@@ -120,8 +125,8 @@ func newTermView(u *UI, id string) (*termView, error) {
 		_ = u.app.TerminalInput(id, base64.StdEncoding.EncodeToString(b))
 	}
 	em.SetCallbacks(vt.Callbacks{
-		EnableMode:  func(m ansi.Mode) { v.noteMouseMode(m, 1) },
-		DisableMode: func(m ansi.Mode) { v.noteMouseMode(m, -1) },
+		EnableMode:  func(m ansi.Mode) { v.noteMouseMode(m, true) },
+		DisableMode: func(m ansi.Mode) { v.noteMouseMode(m, false) },
 	})
 	v.img.ScaleMode = canvas.ImageScalePixels
 	v.img.FillMode = canvas.ImageFillStretch
@@ -165,7 +170,7 @@ func (v *termView) start(boot func(cols, rows int)) {
 			v.outputHook(data)
 		}
 		v.captureRing(data)
-		v.emWrite(data)
+		v.emWriteOutput(data)
 		v.scheduleRender()
 	})
 
@@ -227,8 +232,39 @@ func (v *termView) snapshotRing() []byte {
 // emWrite feeds bytes to the emulator under emMu (see the field comment).
 func (v *termView) emWrite(b []byte) {
 	v.emMu.Lock()
-	_, _ = v.em.Write(b)
+	v.emFeed(b)
 	v.emMu.Unlock()
+}
+
+// emFeed writes b to the emulator. Every emulator write comes through here,
+// so stf sees the parser's exact input stream. Caller holds emMu.
+func (v *termView) emFeed(b []byte) { _, _ = v.em.Write(v.stf.filter(b)) }
+
+// mouseModeReset turns off mouse tracking and its report encodings.
+const mouseModeReset = "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l" +
+	"\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l"
+
+// emWriteOutput is emWrite for PTY output, plus a mouse reset at each shell
+// prompt: bash emits OSC 133;D (via PROMPT_COMMAND) before drawing a prompt,
+// so whatever ran in the foreground has exited. One that died without turning
+// its mouse tracking off — killed, crashed — would otherwise leave the wheel
+// typing SGR reports (`65;93;29M`) at the prompt. The reset goes in right
+// after the marker, not after the chunk, so a program starting later in the
+// same chunk keeps the modes it sets.
+func (v *termView) emWriteOutput(b []byte) {
+	v.emMu.Lock()
+	defer v.emMu.Unlock()
+	marks, tail := scanOSC133DMarks(v.promptTail, b)
+	v.promptTail = tail
+	off := 0
+	for _, m := range marks {
+		v.emFeed(b[off:m.end])
+		off = m.end
+		if v.mouseTracking() {
+			v.emFeed([]byte(mouseModeReset))
+		}
+	}
+	v.emFeed(b[off:])
 }
 
 // ---- rendering ----
@@ -399,10 +435,12 @@ func (v *termView) write(b []byte) {
 	if len(b) == 0 {
 		return
 	}
-	// Any keystroke jumps back to the live bottom.
+	// Any keystroke jumps back to the live bottom and dismisses a selection,
+	// so a stale highlight can't turn a later Ctrl+C into Copy (see Copy).
 	v.mu.Lock()
-	changed := v.scrollOff != 0
+	changed := v.scrollOff != 0 || v.selActive
 	v.scrollOff = 0
+	v.selActive = false
 	v.mu.Unlock()
 	if changed {
 		v.scheduleRender()
@@ -474,7 +512,12 @@ func (v *termView) TypedShortcut(s fyne.Shortcut) {
 	case "Paste":
 		v.paste()
 	case "Copy":
-		v.write([]byte{0x03}) // no selection here → interrupt, the terminal meaning
+		// With text selected Ctrl+C copies (the VS Code / Windows Terminal
+		// rule); otherwise it interrupts. Sending 0x03 regardless cancelled
+		// whatever was running — e.g. a Claude CLI request — on every copy.
+		if !v.copyActiveSelection() {
+			v.write([]byte{0x03})
+		}
 	case "Cut":
 		v.write([]byte{0x18})
 	case "SelectAll":
@@ -485,6 +528,19 @@ func (v *termView) TypedShortcut(s fyne.Shortcut) {
 		v.write([]byte{0x19})
 	default:
 		if cs, ok := s.(*desktop.CustomShortcut); ok && cs.Modifier&fyne.KeyModifierControl != 0 {
+			// Ctrl+Shift+C/V are the Linux terminal clipboard keys. Fyne
+			// reports them as custom shortcuts, so without this they fell
+			// through to ctrlByte and Ctrl+Shift+C sent an interrupt.
+			if cs.Modifier&fyne.KeyModifierShift != 0 {
+				switch cs.KeyName {
+				case fyne.KeyC:
+					v.copyActiveSelection()
+					return
+				case fyne.KeyV:
+					v.paste()
+					return
+				}
+			}
 			if b, ok := ctrlByte(cs.KeyName); ok {
 				v.write([]byte{b})
 			}
@@ -580,6 +636,24 @@ func (v *termView) DragEnd() {
 	}
 }
 
+// copyActiveSelection copies the highlighted selection, if there is one, and
+// clears it, reporting whether it did. Copy-on-select already put the text on
+// the clipboard, but Ctrl+C after selecting is a reflex and must not interrupt.
+func (v *termView) copyActiveSelection() bool {
+	v.mu.Lock()
+	active := v.selActive && !v.selecting
+	if active {
+		v.selActive = false
+	}
+	v.mu.Unlock()
+	if !active {
+		return false
+	}
+	v.copySelection()
+	v.scheduleRender()
+	return true
+}
+
 // copySelection extracts the selected text (viewport-mapped; see
 // selectionText for how wrapped rows and indents are handled) and puts it on
 // the clipboard — copy-on-select.
@@ -605,14 +679,24 @@ func (v *termView) copySelection() {
 	}
 }
 
+// mouseTrackingModes are the modes that make the emulator report the mouse
+// (the ones SendMouse checks); index i is bit i of mouseModes.
+var mouseTrackingModes = [...]ansi.DECMode{
+	ansi.ModeMouseX10, ansi.ModeMouseNormal, ansi.ModeMouseHighlight,
+	ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent,
+}
+
 // noteMouseMode is the emulator mode callback filter: it keeps mouseModes in
 // step with the mouse-tracking modes the program toggles.
-func (v *termView) noteMouseMode(m ansi.Mode, delta int32) {
-	switch m {
-	case ansi.ModeMouseX10, ansi.ModeMouseNormal, ansi.ModeMouseHighlight,
-		ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent:
-		if v.mouseModes.Add(delta) < 0 { // a reset of an already-off mode
-			v.mouseModes.Store(0)
+func (v *termView) noteMouseMode(m ansi.Mode, on bool) {
+	for i, mm := range mouseTrackingModes {
+		if m == ansi.Mode(mm) {
+			if bit := uint32(1) << i; on {
+				v.mouseModes.Or(bit)
+			} else {
+				v.mouseModes.And(^bit)
+			}
+			return
 		}
 	}
 }

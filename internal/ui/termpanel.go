@@ -443,6 +443,16 @@ func (t *terminalPanel) onClose() {
 
 // --- per-pane behavior ---
 
+// restoreModeReset follows a scrollback replay. The replayed bytes re-apply
+// whatever modes the program running at save time had on — Claude CLI leaves
+// mouse tracking + SGR encoding on — but that program is gone and a fresh
+// shell starts here, so the wheel typed `65;93;29M` reports at the prompt.
+// Turned off: the alt screen (a save taken inside vim/less), mouse tracking
+// and its encodings, focus events, bracketed paste, application cursor keys
+// and keypad, plus a shown cursor and plain SGR.
+const restoreModeReset = "\x1b[?1049l" + mouseModeReset +
+	"\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[?25h\x1b[0m"
+
 // boot replays scrollback (primary only), starts the shell, and injects the
 // tab's one-shot command (primary only).
 func (p *termPane) boot(cols, rows int) {
@@ -452,7 +462,7 @@ func (p *termPane) boot(cols, rows int) {
 		if b64, err := t.ui.app.TerminalLoadScrollback(p.id); err == nil && b64 != "" {
 			if data, err := base64.StdEncoding.DecodeString(b64); err == nil && len(data) > 0 {
 				p.writeDisplay(data)
-				p.writeDisplay([]byte("\r\n\x1b[2m— restored —\x1b[0m\r\n"))
+				p.writeDisplay([]byte(restoreModeReset + "\r\n\x1b[2m— restored —\x1b[0m\r\n"))
 			}
 		}
 	}

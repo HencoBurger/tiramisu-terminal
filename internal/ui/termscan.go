@@ -14,8 +14,25 @@ var osc133DPrefix = []byte("\x1b]133;D")
 // in the tail never fire twice. Returns the exit codes (0 when the marker
 // omits one) and the tail to carry into the next call.
 func scanOSC133D(tail, data []byte) ([]int, []byte) {
-	buf := append(append([]byte{}, tail...), data...)
+	marks, tail := scanOSC133DMarks(tail, data)
 	var exits []int
+	for _, m := range marks {
+		exits = append(exits, m.exit)
+	}
+	return exits, tail
+}
+
+// osc133D is one command-finished marker found by scanOSC133DMarks.
+type osc133D struct {
+	exit int // 0 when the marker omits one
+	end  int // offset in data just past the terminator
+}
+
+// scanOSC133DMarks is scanOSC133D that also reports where in data each
+// marker ends, for callers that act at that point in the stream.
+func scanOSC133DMarks(tail, data []byte) ([]osc133D, []byte) {
+	buf := append(append([]byte{}, tail...), data...)
+	var marks []osc133D
 	i := 0
 	for {
 		j := bytes.Index(buf[i:], osc133DPrefix)
@@ -50,7 +67,7 @@ func scanOSC133D(tail, data []byte) ([]int, []byte) {
 			break // incomplete at buffer end; the tail carry preserves it
 		}
 		if end > len(tail) {
-			exits = append(exits, code)
+			marks = append(marks, osc133D{exit: code, end: end - len(tail)})
 		}
 		i = end
 	}
@@ -58,5 +75,5 @@ func scanOSC133D(tail, data []byte) ([]int, []byte) {
 	if len(newTail) > osc133TailMax {
 		newTail = newTail[len(newTail)-osc133TailMax:]
 	}
-	return exits, append([]byte{}, newTail...)
+	return marks, append([]byte{}, newTail...)
 }
