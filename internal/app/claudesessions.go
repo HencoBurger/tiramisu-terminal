@@ -45,12 +45,12 @@ func (s claudeStore) env() []string {
 	return out
 }
 
-// label names the store for display: "" for the default one, otherwise the
-// folder that sets it apart with any dot / "claude-" prefix dropped
-// (HOME=~/.claude-nolag → "nolag").
-func (s claudeStore) label() string {
+// autoLabel names a store nobody configured: "default" for the default one,
+// otherwise the folder that sets it apart with any dot / "claude-" prefix
+// dropped (HOME=~/.claude-nolag → "nolag").
+func (s claudeStore) autoLabel() string {
 	if s.dir() == defaultClaudeStore().dir() {
-		return ""
+		return "default"
 	}
 	base := filepath.Base(s.Home)
 	if s.ConfigDir != "" {
@@ -112,9 +112,18 @@ func rememberClaudeStore(s claudeStore) {
 	}
 }
 
-// allClaudeStores returns the default store, the remembered ones, and any in
-// use by a running CLI right now.
-func allClaudeStores() []claudeStore {
+// namedClaudeStore is a store plus the account name shown for it.
+type namedClaudeStore struct {
+	claudeStore
+	Name       string
+	Configured bool // listed under Settings → Claude accounts
+}
+
+// claudeStores returns every Claude config dir worth looking in, each once:
+// the accounts configured in Settings (GlobalConfig.Profiles, which keep
+// their given names), the default store, stores seen in use, and alternate
+// homes found on disk.
+func (a *App) claudeStores() []namedClaudeStore {
 	if entries, err := os.ReadDir("/proc"); err == nil {
 		for _, e := range entries {
 			pid, err := strconv.Atoi(e.Name())
@@ -130,9 +139,16 @@ func allClaudeStores() []claudeStore {
 			}
 		}
 	}
+	var stores []namedClaudeStore
+	for _, p := range a.GetGlobalConfig().Profiles {
+		if p.HomeDir != "" {
+			stores = append(stores, namedClaudeStore{claudeStore{Home: p.HomeDir}, p.Name, true})
+		}
+	}
+	auto := []claudeStore{defaultClaudeStore()}
 	claudeStoresMu.Lock()
 	loadClaudeStoresLocked()
-	stores := append([]claudeStore{defaultClaudeStore()}, claudeStoresKnown...)
+	auto = append(auto, claudeStoresKnown...)
 	claudeStoresMu.Unlock()
 	// Alternate homes kept as dot-folders of the real one (the usual way to
 	// run several accounts: HOME=~/.claude-work claude) are found even when
@@ -140,11 +156,14 @@ func allClaudeStores() []claudeStore {
 	if home := os.Getenv("HOME"); home != "" {
 		alts, _ := filepath.Glob(filepath.Join(home, ".*", ".claude", "projects"))
 		for _, p := range alts {
-			stores = append(stores, claudeStore{Home: filepath.Dir(filepath.Dir(p))})
+			auto = append(auto, claudeStore{Home: filepath.Dir(filepath.Dir(p))})
 		}
 	}
+	for _, s := range auto {
+		stores = append(stores, namedClaudeStore{s, s.autoLabel(), false})
+	}
 
-	var out []claudeStore
+	var out []namedClaudeStore
 	seen := map[string]bool{}
 	for _, s := range stores {
 		if d := s.dir(); d != "" && !seen[d] {
@@ -155,12 +174,41 @@ func allClaudeStores() []claudeStore {
 	return out
 }
 
+// ClaudeAccount is one Claude CLI login: a name and the HOME its CLI runs
+// with ("" for the user's real home).
+type ClaudeAccount struct {
+	Name       string
+	Home       string
+	Configured bool // set up in Settings, as opposed to detected
+	// StartCommand opens a new CLI session under this account.
+	StartCommand string
+}
+
+// ClaudeAccounts lists the configured accounts followed by detected ones.
+func (a *App) ClaudeAccounts() []ClaudeAccount {
+	var out []ClaudeAccount
+	for _, s := range a.claudeStores() {
+		acc := ClaudeAccount{Name: s.Name, Configured: s.Configured, StartCommand: "claude"}
+		if env := s.env(); len(env) > 0 {
+			acc.Home = s.Home
+			parts := []string{"env"}
+			for _, kv := range env {
+				parts = append(parts, shellQuote(kv))
+			}
+			acc.StartCommand = strings.Join(parts, " ") + " claude"
+		}
+		out = append(out, acc)
+	}
+	return out
+}
+
 // ClaudeSessionEntry is one Claude CLI conversation that can be opened in a
 // terminal tab.
 type ClaudeSessionEntry struct {
 	SessionID string
-	// Account names the config dir the session lives in when it isn't the
-	// default one (e.g. "nolag" for HOME=~/.claude-nolag); "" otherwise.
+	// Account names the Claude login the session belongs to: the name given
+	// in Settings, else a detected one ("default", or "nolag" for
+	// HOME=~/.claude-nolag).
 	Account string
 	// Title is the session's name: the one the user gave it, else the CLI's
 	// generated title, else its last prompt.
@@ -187,7 +235,8 @@ func (a *App) ListResumableClaudeSessions(limit int) []ClaudeSessionEntry {
 		entry ClaudeSessionEntry
 	}
 	var cands []cand
-	for _, store := range allClaudeStores() {
+	for _, named := range a.claudeStores() {
+		store := named.claudeStore
 		active := liveClaudeSessions(store)
 		files, _ := filepath.Glob(filepath.Join(store.dir(), "projects", "*", "*.jsonl"))
 		for _, f := range files {
@@ -196,7 +245,7 @@ func (a *App) ListResumableClaudeSessions(limit int) []ClaudeSessionEntry {
 				continue
 			}
 			id := strings.TrimSuffix(filepath.Base(f), ".jsonl")
-			e := ClaudeSessionEntry{SessionID: id, Account: store.label(), LastModified: st.ModTime()}
+			e := ClaudeSessionEntry{SessionID: id, Account: named.Name, LastModified: st.ModTime()}
 			if live, ok := active[id]; ok {
 				e.Active, e.Status = true, live.Status
 				if live.Named {

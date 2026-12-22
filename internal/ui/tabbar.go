@@ -87,6 +87,7 @@ func (tb *tabBar) showAddMenu() {
 	items := []*fyne.MenuItem{
 		fyne.NewMenuItem("New Chat", func() { u.addTab("chat", "", "") }),
 		term,
+		u.newClaudeMenuItem(),
 		fyne.NewMenuItem("Open Claude Session…", func() { u.showClaudeSessionPicker() }),
 		fyne.NewMenuItem("New Editor", func() { u.addTab("ide", "", "") }),
 	}

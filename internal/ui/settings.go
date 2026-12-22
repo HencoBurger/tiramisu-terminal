@@ -2,8 +2,10 @@ package ui
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -125,6 +127,69 @@ func (u *UI) showSettings() {
 		nil, nil,
 		container.NewVScroll(profBox))
 
+	// Claude accounts: a name + home-folder list editor (GlobalConfig.Profiles).
+	// With nothing configured yet the detected accounts are offered as a
+	// starting point; they are only stored on Save.
+	type accRow struct {
+		id         string
+		name, home *widget.Entry
+	}
+	var accRows []*accRow
+	accBox := container.NewVBox()
+	var rebuildAcc func()
+	rebuildAcc = func() {
+		accBox.RemoveAll()
+		for _, r := range accRows {
+			row := r
+			del := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+				for i, x := range accRows {
+					if x == row {
+						accRows = append(accRows[:i], accRows[i+1:]...)
+						break
+					}
+				}
+				rebuildAcc()
+			})
+			browse := widget.NewButtonWithIcon("", theme.FolderOpenIcon(), func() {
+				u.pickFolder(row.home.Text, func(path string) {
+					if path != "" {
+						row.home.SetText(path)
+					}
+				})
+			})
+			accBox.Add(container.NewBorder(nil, nil, nil, container.NewHBox(browse, del),
+				container.NewBorder(nil, nil, container.NewGridWrap(fyne.NewSize(140, row.name.MinSize().Height), row.name), nil, row.home)))
+		}
+		accBox.Refresh()
+	}
+	addAccRow := func(id, name, home string) {
+		n := widget.NewEntry()
+		n.SetPlaceHolder("Name")
+		n.SetText(name)
+		h := widget.NewEntry()
+		h.SetPlaceHolder("Home folder (e.g. ~/.claude-work)")
+		h.SetText(home)
+		accRows = append(accRows, &accRow{id, n, h})
+		rebuildAcc()
+	}
+	for _, p := range cfg.Profiles {
+		addAccRow(p.ID, p.Name, p.HomeDir)
+	}
+	if len(cfg.Profiles) == 0 {
+		for _, acc := range u.app.ClaudeAccounts() {
+			if acc.Home != "" {
+				addAccRow("", acc.Name, acc.Home)
+			}
+		}
+	}
+	accHint := widget.NewLabel("Each account is a Claude CLI login kept in its own home folder: the CLI is started with HOME set to it (the same as running HOME=<folder> claude). Accounts appear under New Claude Session in the + menu and label sessions in Open Claude Session. Your normal home is always available as \"default\".")
+	accHint.Wrapping = fyne.TextWrapWord
+	accountsTab := container.NewBorder(
+		accHint,
+		widget.NewButtonWithIcon("Add account", theme.ContentAddIcon(), func() { addAccRow("", "", "") }),
+		nil, nil,
+		container.NewVScroll(accBox))
+
 	// Hotkeys: one entry per action, prefilled with the effective binding.
 	bindings := effectiveKeybindings(cfg.Keybindings)
 	keyEntries := map[string]*widget.Entry{}
@@ -144,6 +209,7 @@ func (u *UI) showSettings() {
 		container.NewTabItem("General", general),
 		container.NewTabItem("Limits", limits),
 		container.NewTabItem("Terminal", terminalTab),
+		container.NewTabItem("Claude accounts", accountsTab),
 		container.NewTabItem("Hotkeys", hotkeys),
 		container.NewTabItem("Providers", secrets),
 	)
@@ -181,6 +247,37 @@ func (u *UI) showSettings() {
 			profs = append(profs, app.ShellProfile{Name: name, Command: cmd})
 		}
 		cfg.ShellProfiles = profs
+
+		// Validate Claude accounts: name + existing folder, unique names.
+		// Fully blank rows are dropped silently.
+		accs := []app.Profile{}
+		accNames := map[string]bool{}
+		for _, r := range accRows {
+			name := strings.TrimSpace(r.name.Text)
+			home := expandHome(r.home.Text)
+			if name == "" && home == "" {
+				continue
+			}
+			if name == "" || home == "" {
+				dialog.ShowError(fmt.Errorf("Claude account needs both a name and a home folder"), u.win)
+				return
+			}
+			if accNames[name] {
+				dialog.ShowError(fmt.Errorf("duplicate Claude account %q", name), u.win)
+				return
+			}
+			if st, err := os.Stat(home); err != nil || !st.IsDir() {
+				dialog.ShowError(fmt.Errorf("Claude account %q: %s is not a folder", name, home), u.win)
+				return
+			}
+			accNames[name] = true
+			id := r.id
+			if id == "" {
+				id = "acc-" + itoa(int(time.Now().UnixNano())) + "-" + itoa(len(accs))
+			}
+			accs = append(accs, app.Profile{ID: id, Name: name, HomeDir: home})
+		}
+		cfg.Profiles = accs
 
 		// Validate every hotkey (default applies when blank), reject clashes.
 		newBinds := map[string]string{}

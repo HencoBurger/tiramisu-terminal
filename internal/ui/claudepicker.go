@@ -66,6 +66,29 @@ func (u *UI) showClaudeSessionPicker() {
 	}
 	search.OnChanged = func(string) { refresh() }
 
+	// Account filter: narrows the list to one Claude login.
+	const allAccounts = "All accounts"
+	account := widget.NewSelect([]string{allAccounts}, nil)
+	account.SetSelected(allAccounts)
+	baseFilter := refresh
+	refresh = func() {
+		baseFilter()
+		if sel := account.Selected; sel != "" && sel != allAccounts {
+			kept := matches[:0:0]
+			for _, e := range matches {
+				if e.Account == sel {
+					kept = append(kept, e)
+				}
+			}
+			matches = kept
+			list.Refresh()
+			if !loading && len(all) > 0 {
+				count.SetText(itoa(len(matches)) + " of " + itoa(len(all)))
+			}
+		}
+	}
+	account.OnChanged = func(string) { refresh() }
+
 	var d dialog.Dialog
 	pick := func(e app.ClaudeSessionEntry) {
 		d.Hide()
@@ -82,7 +105,7 @@ func (u *UI) showClaudeSessionPicker() {
 		}
 	}
 	content := container.NewBorder(
-		container.NewBorder(nil, nil, nil, count, search), nil, nil, nil,
+		container.NewBorder(nil, nil, account, count, search), nil, nil, nil,
 		list,
 	)
 	d = dialog.NewCustom("Open a Claude session", "Cancel",
@@ -94,6 +117,16 @@ func (u *UI) showClaudeSessionPicker() {
 		sessions := u.app.ListResumableClaudeSessions(claudePickerLimit)
 		u.do(func() {
 			all, loading = sessions, false
+			names := []string{allAccounts}
+			have := map[string]bool{}
+			for _, e := range sessions {
+				if e.Account != "" && !have[e.Account] {
+					have[e.Account] = true
+					names = append(names, e.Account)
+				}
+			}
+			account.Options = names
+			account.Refresh()
 			refresh()
 		})
 	}()
@@ -281,4 +314,28 @@ func (u *UI) resumeClaudeInTab(tab *Tab, e app.ClaudeSessionEntry) {
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// newClaudeMenuItem is the "+" menu's New Claude Session entry: it opens a
+// terminal tab running the CLI, with one submenu entry per account when
+// there are several (Settings → Claude accounts, plus detected ones).
+func (u *UI) newClaudeMenuItem() *fyne.MenuItem {
+	accounts := u.app.ClaudeAccounts()
+	start := func(acc app.ClaudeAccount) func() {
+		return func() { u.addTerminalTabWithCommand("", "", acc.StartCommand) }
+	}
+	if len(accounts) <= 1 {
+		acc := app.ClaudeAccount{StartCommand: "claude"}
+		if len(accounts) == 1 {
+			acc = accounts[0]
+		}
+		return fyne.NewMenuItem("New Claude Session", start(acc))
+	}
+	item := fyne.NewMenuItem("New Claude Session", nil)
+	var sub []*fyne.MenuItem
+	for _, acc := range accounts {
+		sub = append(sub, fyne.NewMenuItem(acc.Name, start(acc)))
+	}
+	item.ChildMenu = fyne.NewMenu("", sub...)
+	return item
 }
