@@ -49,6 +49,15 @@ type terminalPanel struct {
 	loadStop     func()
 	loadTimer    *time.Timer
 	loadingArmed bool
+
+	// Claude CLI tracking for the primary pane (see termclaude.go).
+	claudeMu     sync.Mutex
+	claudeStop   chan struct{}
+	claudeClosed bool
+	claudeBootAt time.Time
+	claudeSeen   bool
+	claudePID    int
+	claudeName   string
 }
 
 // termPane is one shell inside a terminal tab, with per-pane paste-guard and
@@ -204,7 +213,7 @@ func (t *terminalPanel) rerender() {
 
 func (t *terminalPanel) Object() fyne.CanvasObject { return t.root }
 func (t *terminalPanel) onHide()                   {}
-func (t *terminalPanel) persistState()             {}
+func (t *terminalPanel) persistState()             { t.syncClaude(true) }
 
 func (t *terminalPanel) onShow() {
 	// Seeing the tab acknowledges a finished-command dot.
@@ -426,6 +435,7 @@ func (t *terminalPanel) onClose() {
 	if t.unsubExit != nil {
 		t.unsubExit()
 	}
+	t.stopClaudeWatch()
 	t.mu.Lock()
 	panes := append([]*termPane{}, t.panes...)
 	t.mu.Unlock()
@@ -458,7 +468,14 @@ const restoreModeReset = "\x1b[?1049l" + mouseModeReset +
 func (p *termPane) boot(cols, rows int) {
 	t := p.panel
 	primary := p.id == t.tab.ID
-	if primary && scrollbackEnabled {
+	// A Claude CLI session was running here at the last save: reopen it
+	// instead of replaying its screen (the CLI redraws its own history, so a
+	// replay would only show it twice).
+	resume := ""
+	if primary && t.tab.InitialCommand == "" {
+		resume = t.tab.ResumeCommand
+	}
+	if primary && scrollbackEnabled && resume == "" {
 		if b64, err := t.ui.app.TerminalLoadScrollback(p.id); err == nil && b64 != "" {
 			if data, err := base64.StdEncoding.DecodeString(b64); err == nil && len(data) > 0 {
 				p.writeDisplay(data)
@@ -478,9 +495,13 @@ func (p *termPane) boot(cols, rows int) {
 		p.writeDisplay([]byte("\r\n\x1b[31mfailed to start shell: " + err.Error() + "\x1b[0m\r\n"))
 		return
 	}
-	if cmd := t.tab.InitialCommand; primary && cmd != "" {
+	if primary {
+		cmd := orDefault(t.tab.InitialCommand, resume)
 		t.tab.InitialCommand = ""
-		_ = t.ui.app.TerminalInput(p.id, base64.StdEncoding.EncodeToString([]byte(cmd+"\n")))
+		if cmd != "" {
+			_ = t.ui.app.TerminalInput(p.id, base64.StdEncoding.EncodeToString([]byte(cmd+"\n")))
+		}
+		t.startClaudeWatch()
 	}
 }
 

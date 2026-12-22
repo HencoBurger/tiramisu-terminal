@@ -36,6 +36,9 @@ type TabConfig struct {
 	VideoModel    string `json:"videoModel,omitempty"`
 	Effort        string `json:"effort,omitempty"`
 	ShellProfile  string `json:"shellProfile,omitempty"`
+	// Terminal tabs: the command that reopens the Claude CLI session that was
+	// running in the tab when it was last saved ("" when none was).
+	ResumeCommand string `json:"resumeCommand,omitempty"`
 	Type          string `json:"type"`
 	// IDE tabs: the open file paths and which one was active, for restore.
 	OpenFiles  []string `json:"openFiles,omitempty"`

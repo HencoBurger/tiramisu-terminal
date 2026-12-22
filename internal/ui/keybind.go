@@ -23,6 +23,7 @@ var defaultKeybindings = map[string]string{
 	"next-tab":       "ctrl+tab",
 	"prev-tab":       "ctrl+shift+tab",
 	"switch-session": "ctrl+shift+s",
+	"claude-session": "ctrl+shift+r",
 	"split-right":    "ctrl+shift+e",
 	"split-down":     "ctrl+shift+o",
 	"close-pane":     "ctrl+shift+x",
@@ -31,7 +32,7 @@ var defaultKeybindings = map[string]string{
 // keybindActions is the settings-page display order.
 var keybindActions = []string{
 	"new-tab", "close-tab", "next-tab", "prev-tab",
-	"switch-session", "split-right", "split-down", "close-pane",
+	"switch-session", "claude-session", "split-right", "split-down", "close-pane",
 }
 
 // effectiveKeybindings merges the config overrides onto the defaults.

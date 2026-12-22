@@ -87,6 +87,7 @@ func (tb *tabBar) showAddMenu() {
 	items := []*fyne.MenuItem{
 		fyne.NewMenuItem("New Chat", func() { u.addTab("chat", "", "") }),
 		term,
+		fyne.NewMenuItem("Open Claude Session…", func() { u.showClaudeSessionPicker() }),
 		fyne.NewMenuItem("New Editor", func() { u.addTab("ide", "", "") }),
 	}
 	pop := widget.NewPopUpMenu(fyne.NewMenu("", items...), u.win.Canvas())
@@ -169,6 +170,12 @@ func (it *tabItem) TappedSecondary(e *fyne.PointEvent) {
 		fyne.NewMenuItem("Close Others", func() { u.closeOthers(i) }),
 		fyne.NewMenuItem("Move Left", func() { u.moveTab(i, -1) }),
 		fyne.NewMenuItem("Move Right", func() { u.moveTab(i, 1) }),
+	}
+	// A terminal tab named after a Claude session (and not already running
+	// one) can reopen that session in place.
+	if e, ok := u.claudeSessionForTab(it.tab.State); ok {
+		resume := fyne.NewMenuItem("Resume Claude Session", func() { u.resumeClaudeInTab(it.tab, e) })
+		items = append([]*fyne.MenuItem{resume, fyne.NewMenuItemSeparator()}, items...)
 	}
 	widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", items...), u.win.Canvas(), e.AbsolutePosition)
 }

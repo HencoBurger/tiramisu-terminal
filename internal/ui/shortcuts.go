@@ -18,6 +18,7 @@ func (u *UI) actionHandlers() map[string]func() {
 		"next-tab":       func() { u.cycleTab(1) },
 		"prev-tab":       func() { u.cycleTab(-1) },
 		"switch-session": func() { u.showSessionSwitcher() },
+		"claude-session": func() { u.showClaudeSessionPicker() },
 		"split-right":    func() { u.splitActivePane(true) },
 		"split-down":     func() { u.splitActivePane(false) },
 		"close-pane":     func() { u.closeActivePane() },

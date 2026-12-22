@@ -83,6 +83,9 @@ type TabState struct {
 
 	// Terminal tabs (transient — never persisted).
 	InitialCommand string
+	// Terminal tabs (persisted): reopens the Claude CLI session currently
+	// running in the tab; kept up to date by terminalPanel.syncClaude.
+	ResumeCommand string
 
 	// Transient runtime state.
 	Status        SessionStatus
@@ -157,6 +160,7 @@ func (t *TabState) toConfig() app.TabConfig {
 		VideoModel:    t.VideoModel,
 		Effort:        t.Effort,
 		ShellProfile:  t.ShellProfile,
+		ResumeCommand: t.ResumeCommand,
 		Type:          t.Type,
 		OpenFiles:     t.OpenFiles,
 		ActiveFile:    t.ActiveFile,
@@ -170,25 +174,26 @@ func tabFromConfig(c app.TabConfig) *TabState {
 		typ = "chat"
 	}
 	return &TabState{
-		ID:           c.ID,
-		Name:         c.Name,
-		WorkDir:      c.WorkDir,
-		SessionID:    c.SessionID,
-		Provider:     c.Provider,
-		Model:        c.Model,
-		WorkerModel:  c.WorkerModel,
-		VisionModel:  c.VisionModel,
-		ImageModel:   c.ImageModel,
-		VideoModel:   c.VideoModel,
-		Effort:       c.Effort,
-		ShellProfile: c.ShellProfile,
-		Mode:         "build",
-		Type:         typ,
-		ProfileID:    c.ProfileID,
-		Sound:        c.SoundOverride,
-		OpenFiles:    c.OpenFiles,
-		ActiveFile:   c.ActiveFile,
-		Status:       StatusIdle,
+		ID:            c.ID,
+		Name:          c.Name,
+		WorkDir:       c.WorkDir,
+		SessionID:     c.SessionID,
+		Provider:      c.Provider,
+		Model:         c.Model,
+		WorkerModel:   c.WorkerModel,
+		VisionModel:   c.VisionModel,
+		ImageModel:    c.ImageModel,
+		VideoModel:    c.VideoModel,
+		Effort:        c.Effort,
+		ShellProfile:  c.ShellProfile,
+		ResumeCommand: c.ResumeCommand,
+		Mode:          "build",
+		Type:          typ,
+		ProfileID:     c.ProfileID,
+		Sound:         c.SoundOverride,
+		OpenFiles:     c.OpenFiles,
+		ActiveFile:    c.ActiveFile,
+		Status:        StatusIdle,
 	}
 }
 
