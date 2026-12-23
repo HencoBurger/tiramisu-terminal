@@ -54,6 +54,7 @@ func StartEmbeddedNvim(workDir, rtp string,
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	scope := isolateChild("editor", cmd.Process.Pid)
 
 	v, err := nvim.New(outr, inw, inw, log.Printf)
 	if err != nil {
@@ -70,6 +71,7 @@ func StartEmbeddedNvim(workDir, rtp string,
 	go func() { _ = v.Serve() }()
 	go func() {
 		_ = cmd.Wait()
+		releaseScope(scope)
 		if onExit != nil {
 			onExit()
 		}

@@ -115,8 +115,11 @@ type WindowSession struct {
 	ThemeOverride    string      `json:"themeOverride,omitempty"`
 	SoundOverride    string      `json:"soundOverride,omitempty"`
 	PermModeOverride string      `json:"permModeOverride,omitempty"`
-	CreatedAt        int64       `json:"createdAt"`
-	LastOpenedAt     int64       `json:"lastOpenedAt"`
+	// Color is the session's colour code in the sidebar: a palette name (see
+	// the UI's sessionColors), "none", or "" to derive it from the name.
+	Color        string `json:"color,omitempty"`
+	CreatedAt    int64  `json:"createdAt"`
+	LastOpenedAt int64  `json:"lastOpenedAt"`
 }
 
 // WindowSessionSummary is returned by ListWindowSessions.
@@ -125,6 +128,7 @@ type WindowSessionSummary struct {
 	Name         string `json:"name"`
 	TabCount     int    `json:"tabCount"`
 	LastOpenedAt int64  `json:"lastOpenedAt"`
+	Color        string `json:"color,omitempty"`
 }
 
 // EffectiveConfig merges global defaults with session overrides.
@@ -196,6 +200,8 @@ func NewApp() *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	// Before any tab process exists: see scope_linux.go.
+	isolateSelf()
 	a.loadGlobalConfig()
 	a.migrateOldConfig()
 	a.cleanupOrphanScrollback()
@@ -519,6 +525,7 @@ func (a *App) ListWindowSessions() ([]WindowSessionSummary, error) {
 			Name:         ws.Name,
 			TabCount:     len(ws.Tabs),
 			LastOpenedAt: ws.LastOpenedAt,
+			Color:        ws.Color,
 		})
 	}
 
@@ -576,6 +583,19 @@ func (a *App) SaveWindowSession(session WindowSession) error {
 	return a.saveWindowSessionFile(&session)
 }
 
+// SaveWindowSessionFile writes a session without making it the current one —
+// for a window that keeps several sessions running.
+func (a *App) SaveWindowSessionFile(session WindowSession) error {
+	return a.saveWindowSessionFile(&session)
+}
+
+// SetCurrentWindowSession names the session on screen (nil for none). Its
+// overrides are the ones GetEffectiveConfig applies. The pointer is kept, so
+// later edits to the session's overrides take effect without another call.
+func (a *App) SetCurrentWindowSession(session *WindowSession) {
+	a.windowSession = session
+}
+
 // RenameWindowSession updates a saved session's name in place, without the
 // load side effects (current-session pointer, last-opened bump, title event).
 func (a *App) RenameWindowSession(id, name string) error {
@@ -592,6 +612,25 @@ func (a *App) RenameWindowSession(id, name string) error {
 		return err
 	}
 	ws.Name = name
+	return a.saveWindowSessionFile(&ws)
+}
+
+// SetWindowSessionColor updates a saved session's colour code in place, like
+// RenameWindowSession.
+func (a *App) SetWindowSessionColor(id, color string) error {
+	dir, err := a.sessionsDir()
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, id+".json"))
+	if err != nil {
+		return err
+	}
+	var ws WindowSession
+	if err := json.Unmarshal(data, &ws); err != nil {
+		return err
+	}
+	ws.Color = color
 	return a.saveWindowSessionFile(&ws)
 }
 

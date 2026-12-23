@@ -47,7 +47,7 @@ func TestDragTargetStableAcrossWidths(t *testing.T) {
 
 func TestMoveTabToKeepsActive(t *testing.T) {
 	mk := func() *UI {
-		u := &UI{}
+		u := &UI{sessionView: &sessionView{}}
 		for i := 0; i < 4; i++ {
 			u.tabs = append(u.tabs, &Tab{State: &TabState{Name: string(rune('a' + i))}})
 		}

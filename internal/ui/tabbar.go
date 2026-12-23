@@ -31,8 +31,9 @@ func newTabBar(u *UI) *tabBar {
 	add.Importance = widget.LowImportance
 	tb.addBtn = add
 
+	// Shows / hides the session sidebar.
 	sessionBtn := widget.NewButtonWithIcon("", theme.ListIcon(), func() {
-		u.showSessionSwitcher()
+		u.sidebar.toggle()
 	})
 	sessionBtn.Importance = widget.LowImportance
 

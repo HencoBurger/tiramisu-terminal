@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aymanbagabas/go-pty"
@@ -22,6 +24,15 @@ type PTYSession struct {
 	pty  pty.Pty
 	cmd  *pty.Cmd
 	done chan struct{}
+
+	scope    string      // systemd scope holding the process tree ("" if none)
+	closing  atomic.Bool // we are tearing it down ourselves (not a crash/kill)
+	waitOnce sync.Once   // cmd.Wait may be reached from the reader and closePTY
+}
+
+// wait reaps the process once, however many callers race to it.
+func (s *PTYSession) wait() {
+	s.waitOnce.Do(func() { _ = s.cmd.Wait() })
 }
 
 // TerminalStart creates a new PTY session running the user's shell.
@@ -68,12 +79,18 @@ func (a *App) TerminalStartCmd(sessionID string, cols, rows int, workDir string,
 		p.Close()
 		return fmt.Errorf("failed to start %s: %w", argv[0], err)
 	}
+	// Own cgroup per tab, so memory pressure costs one tab, not the window.
+	scope := ""
+	if cmd.Process != nil {
+		scope = isolateChild("terminal", cmd.Process.Pid)
+	}
 
 	session := &PTYSession{
-		id:   sessionID,
-		pty:  p,
-		cmd:  cmd,
-		done: make(chan struct{}),
+		id:    sessionID,
+		pty:   p,
+		cmd:   cmd,
+		done:  make(chan struct{}),
+		scope: scope,
 	}
 	a.terminals[sessionID] = session
 
@@ -133,6 +150,7 @@ func (a *App) TerminalStop(sessionID string) error {
 func (a *App) closePTY(session *PTYSession) error {
 	// Kill the shell process explicitly — pty.Close() only sends SIGHUP
 	// which the shell may ignore.
+	session.closing.Store(true)
 	if session.cmd != nil && session.cmd.Process != nil {
 		_ = session.cmd.Process.Kill()
 	}
@@ -148,10 +166,36 @@ func (a *App) closePTY(session *PTYSession) error {
 
 	// Reap the process to avoid zombies
 	if session.cmd != nil {
-		_ = session.cmd.Wait()
+		session.wait()
 	}
 
 	return err
+}
+
+// reportTerminalDeath runs once the PTY has closed on its own. It reaps the
+// process and, when systemd-oomd killed the tab to relieve memory pressure,
+// emits "terminal:oom" so the UI can say so instead of the pane just vanishing.
+func (a *App) reportTerminalDeath(session *PTYSession) {
+	if session.closing.Load() || session.cmd == nil {
+		return // our own teardown; closePTY reaps
+	}
+	// EOF means every process let go of the terminal, so the shell is dead or
+	// about to be — but never let a straggler hold up the exit event.
+	reaped := make(chan struct{})
+	go func() {
+		session.wait()
+		close(reaped)
+	}()
+	select {
+	case <-reaped:
+	case <-time.After(2 * time.Second):
+		return
+	}
+	if !session.closing.Load() && scopeOOMKilled(session.scope, session.cmd.ProcessState) {
+		log.Printf("terminal %s: killed by systemd-oomd (memory pressure)", session.id)
+		a.safeEmit("terminal:oom", session.id)
+	}
+	releaseScope(session.scope)
 }
 
 // scrollbackDir returns ~/.tiramisu/scrollback, creating it if needed.
@@ -229,10 +273,12 @@ func (a *App) TerminalDeleteScrollback(tabID string) error {
 
 // readTerminalOutput reads PTY output and emits events to the frontend. When
 // the PTY closes (the shell or nvim exited), it emits "terminal:exit" so the UI
-// can react (e.g. an editor tab showing a crash/restart banner).
+// can react (e.g. an editor tab showing a crash/restart banner). If the process
+// was killed by systemd-oomd, "terminal:oom" is emitted first.
 func (a *App) readTerminalOutput(session *PTYSession) {
 	defer close(session.done)
 	defer a.safeEmit("terminal:exit", session.id)
+	defer a.reportTerminalDeath(session)
 
 	// Read in 32KB blocks to match the terminal widget's own read buffer.
 	// The widget refreshes once per read that ends on a clean parse boundary,

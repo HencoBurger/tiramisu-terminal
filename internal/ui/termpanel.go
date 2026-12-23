@@ -43,6 +43,7 @@ type terminalPanel struct {
 	paneSeq   int
 	lastInput *termPane
 	unsubExit func()
+	unsubOOM  func()
 
 	// restore spinner (atlas panes): shown if the first frame takes a beat.
 	loading      fyne.CanvasObject
@@ -66,6 +67,8 @@ type terminalPanel struct {
 type termPane struct {
 	panel *terminalPanel
 	id    string
+	// oomKilled: systemd-oomd killed this pane; it stays open showing a notice.
+	oomKilled bool
 	// Display backend: view (atlas renderer over a headless VT emulator) by
 	// default, or bridge (PTY + fyne-io/terminal widget) when TIRAMISU_PTY is
 	// set. Exactly one is non-nil. The atlas path handles scrollback (wheel),
@@ -162,6 +165,14 @@ func newTerminalPanel(u *UI, st *TabState) *terminalPanel {
 		}
 		sid, _ := args[0].(string)
 		u.do(func() { t.paneExited(sid) })
+	})
+	// Emitted just before terminal:exit when systemd-oomd killed the pane.
+	t.unsubOOM = u.app.Bus.Subscribe("terminal:oom", func(args []any) {
+		if len(args) != 1 {
+			return
+		}
+		sid, _ := args[0].(string)
+		u.do(func() { t.paneOOMKilled(sid) })
 	})
 	return t
 }
@@ -371,14 +382,43 @@ func (t *terminalPanel) paneExited(sid string) {
 	n := len(t.panes)
 	t.mu.Unlock()
 	// Unknown id (another tab, or already closed) — or the only pane, where
-	// the dead shell stays visible as before.
-	if target == nil || n <= 1 {
+	// the dead shell stays visible as before. A pane killed for memory also
+	// stays, so its notice can be read.
+	if target == nil || n <= 1 || target.oomKilled {
 		return
 	}
 	t.removePane(target)
 	target.closeDisplay()
 	t.rerender()
 	t.focus()
+}
+
+// oomNotice is printed in a pane that systemd-oomd killed. It first leaves any
+// alt screen / mouse mode the dead program (Claude CLI) had on.
+const oomNotice = restoreModeReset + "\r\n\x1b[1;31m■ Killed to free memory\x1b[0m\r\n" +
+	"\x1b[31mThe system was running out of memory and stopped everything in this pane.\x1b[0m\r\n" +
+	"\x1b[2mClose and reopen the tab to start again; a Claude session resumes where it left off.\x1b[0m\r\n"
+
+// paneOOMKilled marks a pane the system killed under memory pressure: a notice
+// in the pane, an error dot on the tab and a desktop notification (UI goroutine).
+func (t *terminalPanel) paneOOMKilled(sid string) {
+	t.mu.Lock()
+	var target *termPane
+	for _, p := range t.panes {
+		if p.id == sid {
+			target = p
+			break
+		}
+	}
+	t.mu.Unlock()
+	if target == nil {
+		return
+	}
+	target.oomKilled = true
+	target.writeDisplay([]byte(oomNotice))
+	t.tab.setStatus(StatusError)
+	t.ui.refreshTabBar()
+	_ = t.ui.app.Notify("Tiramisu", t.tab.Name+": killed to free memory")
 }
 
 func (t *terminalPanel) removePane(target *termPane) {
@@ -432,6 +472,9 @@ func (t *terminalPanel) closeScrollback() {
 }
 
 func (t *terminalPanel) onClose() {
+	if t.unsubOOM != nil {
+		t.unsubOOM()
+	}
 	if t.unsubExit != nil {
 		t.unsubExit()
 	}

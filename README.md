@@ -19,7 +19,7 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 - **Activity indicators** — see which sessions are thinking, using tools, done, or errored, plus live token/timing meters
 - **Notification sounds** — configurable sounds when sessions complete (per-tab / per-window overrides)
 - **Session browser** — browse and resume previous Claude sessions
-- **Window sessions** — group tabs into named sessions; spawn new windows as separate processes
+- **Session sidebar** — every named session listed down the side of one window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped
 - **Permission modes, model selection, profiles, themes** — configurable globally and per session
 
 ## Tech Stack
@@ -70,8 +70,10 @@ it directly. A release build with debug symbols stripped:
 go build -ldflags="-s -w" -o tiramisu .
 ```
 
-On first launch, pick or create a **window session**, then add chat / terminal /
-editor tabs with the `+` button in the tab bar (or `Ctrl+T`).
+On first launch, create a **session** from the sidebar (or click an existing
+one to start it), then add chat / terminal / editor tabs with the `+` button in
+the tab bar (or `Ctrl+T`). Right-click a session to stop, colour, rename or
+delete it; the list button in the tab bar hides the sidebar.
 
 ### Running the tests
 

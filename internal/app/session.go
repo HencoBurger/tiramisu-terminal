@@ -158,6 +158,7 @@ func (a *App) spawnClaude(tabID, workDir, sessionID, prompt, profileID, model st
 		cancel()
 		return fmt.Errorf("failed to start claude: %w", err)
 	}
+	scope := isolateChild("chat", cmd.Process.Pid)
 
 	session := &ClaudeSession{
 		TabID:     tabID,
@@ -212,6 +213,7 @@ func (a *App) spawnClaude(tabID, workDir, sessionID, prompt, profileID, model st
 
 		// Wait for process to exit
 		exitErr := cmd.Wait()
+		releaseScope(scope)
 		exitCode := 0
 		if exitErr != nil {
 			if exitError, ok := exitErr.(*exec.ExitError); ok {

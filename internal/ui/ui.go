@@ -2,14 +2,17 @@ package ui
 
 import (
 	"fmt"
+	"image/color"
 	"os"
 	"regexp"
 	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
 
 	"tiramisu/internal/app"
@@ -35,24 +38,45 @@ type Tab struct {
 	content TabContent
 }
 
-// UI is the Fyne application shell: one window hosting a tab bar + a content
-// stack, backed by the framework-free domain layer via app.App and its Bus.
+// sessionView is one running window session: its tabs, tab bar and content
+// stack. Several can be running at once; the sidebar picks which is on screen.
+type sessionView struct {
+	session *app.WindowSession
+
+	tabs   []*Tab
+	active int
+
+	tabBar     *tabBar
+	colorBar   *canvas.Rectangle // the session's colour code, above the tab strip
+	stack      *fyne.Container   // content area (one child visible at a time)
+	rootSplit  fyne.CanvasObject
+	tabCounter int
+}
+
+// UI is the Fyne application shell: one window hosting a session sidebar and,
+// for the session on screen, a tab bar + a content stack. It is backed by the
+// framework-free domain layer via app.App and its Bus.
 type UI struct {
 	fyneApp fyne.App
 	win     fyne.Window
 	app     *app.App
 
-	session *app.WindowSession
+	mu sync.Mutex
 
-	mu     sync.Mutex
-	tabs   []*Tab
-	active int
+	// The embedded view is the session ON SCREEN: u.tabs, u.active, u.tabBar…
+	// all mean "of the current session". It is never nil — with no session
+	// selected it is a blank view (nil session, no tabs). Swapped under mu by
+	// showView. Tabs of the other running sessions keep working in the
+	// background; they reach the shell only through calls that are safe from
+	// any session (refreshTabBar, scheduleSave, activeTab).
+	*sessionView
+	views []*sessionView // every running session, current included
 
-	tabBar     *tabBar
-	dragging   *Tab            // tab being dragged along the strip (UI goroutine only)
-	stack      *fyne.Container // content area (one child visible at a time)
-	rootSplit  fyne.CanvasObject
-	tabCounter int
+	sidebar  *sessionSidebar
+	content  *fyne.Container // stack: one root per running session + the empty state
+	emptyMsg fyne.CanvasObject
+
+	dragging *Tab // tab being dragged along the strip (UI goroutine only)
 
 	saveTimer *time.Timer
 
@@ -76,7 +100,7 @@ func baseName(p string) string {
 
 // New builds the UI shell around an already-started app.App.
 func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
-	u := &UI{fyneApp: fyneApp, win: win, app: a}
+	u := &UI{fyneApp: fyneApp, win: win, app: a, sessionView: &sessionView{}}
 	a.OpenDirDialog = nil // Fyne opens dialogs directly, not through the App shim
 
 	u.unsub = append(u.unsub, a.Bus.Subscribe("window:set-title", func(args []any) {
@@ -93,11 +117,13 @@ func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
 // goroutines) and from the UI goroutine itself.
 func (u *UI) do(fn func()) { fyne.Do(fn) }
 
-// Start shows the session picker, then the main tab shell once a session loads.
-// TIRAMISU_DEV_TAB={chat|terminal|ide} skips the picker and opens a scratch
+// Start shows the shell: the session sidebar beside an empty content area. No
+// session is started until the user picks one, so a launch costs no tab
+// processes. TIRAMISU_DEV_TAB={chat|terminal|ide} instead opens a scratch
 // session with one tab of that type — a dev/testing shortcut, not used in
 // normal runs.
 func (u *UI) Start() {
+	u.buildShell()
 	if typ := os.Getenv("TIRAMISU_DEV_TAB"); typ != "" {
 		ws, err := u.app.CreateWindowSession("dev", os.Getenv("TIRAMISU_DEV_WORKDIR"))
 		if err == nil {
@@ -111,7 +137,6 @@ func (u *UI) Start() {
 			return
 		}
 	}
-	u.showSessionPicker()
 	u.win.ShowAndRun()
 }
 
@@ -120,7 +145,10 @@ func (u *UI) Start() {
 func (u *UI) Shutdown() {
 	u.flushSave()
 	u.mu.Lock()
-	tabs := append([]*Tab{}, u.tabs...)
+	var tabs []*Tab
+	for _, v := range u.views {
+		tabs = append(tabs, v.tabs...)
+	}
 	u.mu.Unlock()
 	for _, t := range tabs {
 		t.content.onClose()
@@ -133,17 +161,42 @@ func (u *UI) Shutdown() {
 
 // --- session loading ---
 
-// enterSession swaps the window content from the picker to the tab shell and
-// restores the session's tabs.
+// buildShell lays out the window once: sidebar on the left, session content on
+// the right (the empty state until a session is selected).
+func (u *UI) buildShell() {
+	hint := widget.NewLabel("Select a session, or create a new one.")
+	hint.Importance = widget.LowImportance
+	u.emptyMsg = container.NewCenter(hint)
+	u.content = container.NewStack(u.emptyMsg)
+	u.sidebar = newSessionSidebar(u)
+	u.win.SetContent(container.NewBorder(nil, nil, u.sidebar.object(), nil, u.content))
+	u.installShortcuts()
+	u.sidebar.reload()
+}
+
+// enterSession starts a session — builds its tab shell, restores its tabs —
+// and puts it on screen. The session must not be running already (see
+// selectSession).
 func (u *UI) enterSession(ws *app.WindowSession) {
-	u.session = ws
+	u.leaveCurrent()
+	v := &sessionView{session: ws}
+	u.mu.Lock()
+	u.views = append(u.views, v)
+	u.sessionView = v
+	u.mu.Unlock()
+	u.app.SetCurrentWindowSession(ws)
 	u.win.SetTitle(ws.Name)
 
 	u.tabBar = newTabBar(u)
 	u.stack = container.NewStack()
-	u.rootSplit = container.NewBorder(u.tabBar.object(), nil, nil, nil, u.stack)
-	u.win.SetContent(u.rootSplit)
-	u.installShortcuts()
+	u.colorBar = canvas.NewRectangle(color.Transparent)
+	u.colorBar.SetMinSize(fyne.NewSize(0, 3))
+	v.applyColor()
+	u.rootSplit = container.NewBorder(
+		container.New(layout.NewCustomPaddedVBoxLayout(0), u.colorBar, u.tabBar.object()),
+		nil, nil, nil, u.stack)
+	u.emptyMsg.Hide()
+	u.content.Add(u.rootSplit)
 
 	if len(ws.Tabs) == 0 {
 		u.addTab("chat", "", "")
@@ -153,7 +206,99 @@ func (u *UI) enterSession(ws *app.WindowSession) {
 		}
 		u.setActive(0)
 	}
+	u.sidebar.reload()
 	u.refreshTabBar()
+}
+
+// selectSession puts a session on screen, starting it first if it isn't
+// running.
+func (u *UI) selectSession(id string) {
+	if v := u.viewFor(id); v != nil {
+		u.showView(v)
+		return
+	}
+	ws, err := u.app.LoadWindowSession(id)
+	if err != nil {
+		dialog.ShowError(err, u.win)
+		return
+	}
+	u.enterSession(&ws)
+}
+
+// viewFor returns the running view of a session, or nil if it isn't running.
+func (u *UI) viewFor(id string) *sessionView {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, v := range u.views {
+		if v.session != nil && v.session.ID == id {
+			return v
+		}
+	}
+	return nil
+}
+
+// leaveCurrent takes the current session off screen. Its tabs keep running.
+func (u *UI) leaveCurrent() {
+	if t := u.activeTab(); t != nil {
+		t.content.onHide()
+	}
+	if u.rootSplit != nil {
+		u.rootSplit.Hide()
+	}
+}
+
+// showView switches the screen to an already-running session.
+func (u *UI) showView(v *sessionView) {
+	if v == u.sessionView {
+		return
+	}
+	u.leaveCurrent()
+	u.mu.Lock()
+	u.sessionView = v
+	u.mu.Unlock()
+	u.app.SetCurrentWindowSession(v.session)
+	u.win.SetTitle(v.session.Name)
+	u.emptyMsg.Hide()
+	v.rootSplit.Show()
+	if t := u.activeTab(); t != nil {
+		t.content.onShow()
+		t.content.focus()
+	}
+	u.refreshTabBar()
+}
+
+// stopSession ends a running session: its layout is saved, every tab's
+// processes are closed and it goes back to being a plain sidebar entry.
+func (u *UI) stopSession(v *sessionView) {
+	u.flushSave()
+	current := v == u.sessionView
+	if current {
+		u.leaveCurrent()
+	}
+	u.mu.Lock()
+	for i, x := range u.views {
+		if x == v {
+			u.views = append(u.views[:i], u.views[i+1:]...)
+			break
+		}
+	}
+	tabs := v.tabs
+	if current {
+		u.sessionView = &sessionView{}
+	}
+	u.mu.Unlock()
+
+	for _, t := range tabs {
+		t.content.onClose()
+	}
+	u.content.Remove(v.rootSplit)
+	if current {
+		u.app.SetCurrentWindowSession(nil)
+		u.win.SetTitle("Tiramisu")
+		u.emptyMsg.Show()
+		u.sidebar.show() // its toggle lived in the tab bar that just went away
+	}
+	u.sidebar.reload()
 }
 
 // --- tab creation ---
@@ -222,6 +367,9 @@ func (u *UI) restoreTab(c app.TabConfig) *Tab {
 }
 
 func (u *UI) mountTab(st *TabState, activate bool) *Tab {
+	if u.stack == nil {
+		return nil // no session on screen to hold a tab
+	}
 	content := u.buildContent(st)
 	tab := &Tab{State: st, content: content}
 	obj := content.Object()
@@ -286,11 +434,17 @@ func (u *UI) activeTab() *Tab {
 	return u.tabs[u.active]
 }
 
+// refreshTabBar repaints the current session's tab strip and the sidebar's
+// status dots. Tabs of any session call it when their state changes.
 func (u *UI) refreshTabBar() {
-	if u.tabBar == nil {
-		return
-	}
-	u.do(func() { u.tabBar.rebuild() })
+	u.do(func() {
+		if u.tabBar != nil {
+			u.tabBar.rebuild()
+		}
+		if u.sidebar != nil {
+			u.sidebar.rebuild()
+		}
+	})
 }
 
 // --- tab operations (called from tab bar / shortcuts) ---
@@ -455,23 +609,34 @@ func (u *UI) scheduleSave() {
 	u.saveTimer = time.AfterFunc(time.Second, u.flushSave)
 }
 
+// flushSave writes every running session — a background session's tabs change
+// too (a Claude session id, a renamed tab).
 func (u *UI) flushSave() {
-	u.mu.Lock()
-	if u.session == nil {
-		u.mu.Unlock()
-		return
+	type snapshot struct {
+		view *sessionView
+		tabs []*Tab
 	}
-	tabs := append([]*Tab{}, u.tabs...)
-	ws := *u.session
+	u.mu.Lock()
+	snaps := make([]snapshot, 0, len(u.views))
+	for _, v := range u.views {
+		snaps = append(snaps, snapshot{v, append([]*Tab{}, v.tabs...)})
+	}
 	u.mu.Unlock()
 
-	configs := make([]app.TabConfig, 0, len(tabs))
-	for _, t := range tabs {
-		t.content.persistState()
-		configs = append(configs, t.State.toConfig())
+	for _, s := range snaps {
+		configs := make([]app.TabConfig, 0, len(s.tabs))
+		for _, t := range s.tabs {
+			t.content.persistState()
+			configs = append(configs, t.State.toConfig())
+		}
+		// Kept on the live session too: the app re-saves the current session
+		// from that struct at shutdown.
+		u.mu.Lock()
+		s.view.session.Tabs = configs
+		ws := *s.view.session
+		u.mu.Unlock()
+		_ = u.app.SaveWindowSessionFile(ws)
 	}
-	ws.Tabs = configs
-	_ = u.app.SaveWindowSession(ws)
 }
 
 // --- helpers ---
