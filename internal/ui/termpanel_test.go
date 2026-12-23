@@ -95,3 +95,31 @@ func TestScrollbackRingTrim(t *testing.T) {
 		t.Fatalf("ring did not keep newest bytes")
 	}
 }
+
+func TestClaudeTabStatus(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		prev, cur string
+		tab       SessionStatus
+		onScreen  bool
+		want      SessionStatus
+		announce  bool
+	}{
+		{"turn starts", "idle", "busy", StatusIdle, false, StatusThink, false},
+		{"turn ends in background", "busy", "idle", StatusThink, false, StatusDone, true},
+		{"turn ends on screen", "busy", "idle", StatusThink, true, StatusIdle, false},
+		{"blocked in background", "busy", "waiting", StatusThink, false, StatusWaiting, true},
+		{"blocked on screen still shows", "busy", "waiting", StatusThink, true, StatusWaiting, false},
+		{"answered, turn resumes", "waiting", "busy", StatusWaiting, false, StatusThink, false},
+		{"prompt dismissed", "waiting", "idle", StatusWaiting, false, StatusIdle, false},
+		{"cli appears idle", "", "idle", StatusIdle, false, StatusIdle, false},
+		{"cli quits mid-turn", "busy", "", StatusThink, false, StatusIdle, false},
+		{"cli quits, done dot kept", "idle", "", StatusDone, false, StatusDone, false},
+		{"cli without status", "", "", StatusError, false, StatusError, false},
+	} {
+		got, announce := claudeTabStatus(c.prev, c.cur, c.tab, c.onScreen)
+		if got != c.want || announce != c.announce {
+			t.Errorf("%s: got %q announce=%v, want %q announce=%v", c.name, got, announce, c.want, c.announce)
+		}
+	}
+}

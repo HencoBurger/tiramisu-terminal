@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -18,10 +19,12 @@ import (
 )
 
 const (
-	sidebarWidth   = 210
-	sessionDotSize = 8
-	sessionStripeW = 4
-	sessionRowPadX = 10
+	sidebarWidth     = 240
+	drawerSlideTime  = 140 * time.Millisecond
+	drawerScrimAlpha = 110 // the dimming beside the open drawer, of 255
+	sessionDotSize   = 8
+	sessionStripeW   = 4
+	sessionRowPadX   = 10
 	// Stored colour codes besides a palette name: "" derives the colour from
 	// the session's name, sessionColorNone switches the colour off.
 	sessionColorAuto = ""
@@ -113,13 +116,19 @@ func (v *sessionView) applyColor() {
 	v.colorBar.Refresh()
 }
 
-// sessionSidebar lists every saved session down the left edge of the window.
-// Clicking one puts it on screen, starting it if needed; running sessions show
-// a status dot summed over their tabs. UI-goroutine only.
+// sessionSidebar is the session drawer: every saved session in a panel that
+// slides in over the left edge of the window, above the session content.
+// Clicking a session puts it on screen (starting it if needed) and closes the
+// drawer; so do Escape and a click on the dimmed area beside it. Running
+// sessions show a status dot summed over their tabs. UI-goroutine only.
 type sessionSidebar struct {
 	ui        *UI
 	rows      *fyne.Container
-	root      *fyne.Container
+	root      *fyne.Container // scrim + panel; hidden while closed
+	scrim     *tapCatcher
+	slide     *drawerLayout
+	anim      *fyne.Animation
+	open      bool
 	summaries []app.WindowSessionSummary
 }
 
@@ -131,6 +140,7 @@ func newSessionSidebar(u *UI) *sessionSidebar {
 	header.TextStyle = fyne.TextStyle{Bold: true}
 
 	add := widget.NewButtonWithIcon("New session", theme.ContentAddIcon(), func() {
+		s.close()
 		u.promptNewSession("", "")
 	})
 	add.Importance = widget.LowImportance
@@ -142,9 +152,14 @@ func newSessionSidebar(u *UI) *sessionSidebar {
 		nil, nil,
 		container.NewVScroll(s.rows),
 	)
-	panel := container.NewStack(canvas.NewRectangle(theme.Color(colorNameTabStrip)), body)
-	s.root = container.New(&sidebarWidthLayout{width: sidebarWidth},
+	// The panel's ground swallows clicks, so one that misses a row doesn't
+	// fall through to the scrim and close the drawer.
+	panel := container.NewStack(newTapCatcher(theme.Color(colorNameTabStrip), nil), body)
+	s.scrim = newTapCatcher(color.Transparent, s.close)
+	s.slide = &drawerLayout{width: sidebarWidth}
+	s.root = container.New(s.slide, s.scrim,
 		container.NewBorder(nil, nil, nil, widget.NewSeparator(), panel))
+	s.root.Hide()
 	return s
 }
 
@@ -201,38 +216,82 @@ func (s *sessionSidebar) rebuild() {
 	s.rows.Refresh()
 }
 
-func (s *sessionSidebar) show() {
-	if !s.root.Visible() {
-		s.toggle()
-	}
-}
+func (s *sessionSidebar) show()  { s.setOpen(true) }
+func (s *sessionSidebar) close() { s.setOpen(false) }
 
-// toggle shows / hides the sidebar (the list button in the tab bar).
-func (s *sessionSidebar) toggle() {
-	if s.root.Visible() {
-		s.root.Hide()
-	} else {
+// toggle opens / closes the drawer (the menu button in the tab bar, and the
+// toggle-sessions shortcut).
+func (s *sessionSidebar) toggle() { s.setOpen(!s.open) }
+
+// setOpen slides the drawer in or out. While it is open the keyboard belongs
+// to it (Escape closes); closing hands focus back to the active tab.
+func (s *sessionSidebar) setOpen(open bool) {
+	if s.open == open {
+		return
+	}
+	s.open = open
+	if s.anim != nil {
+		s.anim.Stop()
+	}
+	c := s.ui.win.Canvas()
+	if open {
 		s.root.Show()
+		c.Unfocus() // so Escape reaches the canvas, not a terminal
+		c.SetOnTypedKey(func(e *fyne.KeyEvent) {
+			if e.Name == fyne.KeyEscape {
+				s.close()
+			}
+		})
+	} else {
+		c.SetOnTypedKey(nil)
+		if t := s.ui.activeTab(); t != nil {
+			t.content.focus()
+		}
 	}
-	if c := s.ui.win.Content(); c != nil {
-		c.Refresh()
+
+	from, to := s.slide.shown, float32(0)
+	if open {
+		to = 1
 	}
+	s.anim = fyne.NewAnimation(drawerSlideTime, func(p float32) {
+		s.setShown(from + (to-from)*p)
+		if p == 1 && !s.open {
+			s.root.Hide()
+		}
+	})
+	s.anim.Curve = fyne.AnimationEaseOut
+	s.anim.Start()
 }
 
-// sessionStatus sums a session's tabs into one dot: an error anywhere wins,
-// then anything still working, then anything finished.
-func sessionStatus(tabs []*Tab) SessionStatus {
-	rank := func(st SessionStatus) int {
-		switch st {
-		case StatusError:
-			return 3
-		case StatusThink, StatusToolUse:
-			return 2
-		case StatusDone:
-			return 1
-		}
-		return 0
+// setShown places the drawer at a point of its slide: 0 closed, 1 fully open.
+func (s *sessionSidebar) setShown(p float32) {
+	s.slide.shown = p
+	s.scrim.rect.FillColor = color.NRGBA{A: uint8(p * drawerScrimAlpha)}
+	s.scrim.rect.Refresh()
+	s.slide.Layout(s.root.Objects, s.root.Size())
+}
+
+// statusRank orders statuses by how much they want the user: a tab waiting on
+// them first, then a failure, then something finished and not yet looked at,
+// then work still running.
+func statusRank(st SessionStatus) int {
+	switch st {
+	case StatusWaiting:
+		return 4
+	case StatusError:
+		return 3
+	case StatusDone:
+		return 2
+	case StatusThink, StatusToolUse:
+		return 1
 	}
+	return 0
+}
+
+// sessionStatus sums a session's tabs into one dot: the highest-ranking tab
+// status (see statusRank).
+func sessionStatus(tabs []*Tab) SessionStatus {
+	rank := statusRank
 	best := StatusIdle
 	for _, t := range tabs {
 		t.State.mu.Lock()
@@ -257,7 +316,7 @@ func (u *UI) setSessionColor(id, name string) {
 	u.sidebar.reload()
 }
 
-// sessionItem is one sidebar row: colour stripe, status dot, name, tab count.
+// sessionItem is one drawer row: colour stripe, status dot, name, tab count.
 // Click selects the session; right-click opens its menu.
 type sessionItem struct {
 	widget.BaseWidget
@@ -413,25 +472,57 @@ func swatchResource(c color.NRGBA) fyne.Resource {
 	return fyne.NewStaticResource("swatch-"+fill+".svg", []byte(svg))
 }
 
-// sidebarWidthLayout gives its children a fixed width and all the height.
-type sidebarWidthLayout struct{ width float32 }
-
-func (l *sidebarWidthLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
-	var h float32
-	for _, o := range objects {
-		if m := o.MinSize().Height; m > h {
-			h = m
-		}
-	}
-	return fyne.NewSize(l.width, h)
+// drawerLayout lays out the drawer layer: the scrim (first object) over the
+// whole window, the panel (second) at a fixed width against the left edge,
+// slid off-screen by how far shown is below 1.
+type drawerLayout struct {
+	width float32
+	shown float32
 }
 
-func (l *sidebarWidthLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	for _, o := range objects {
-		o.Resize(size)
-		o.Move(fyne.NewPos(0, 0))
+func (l *drawerLayout) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.NewSize(0, 0) }
+
+func (l *drawerLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	objects[0].Resize(size)
+	objects[0].Move(fyne.NewPos(0, 0))
+	objects[1].Resize(fyne.NewSize(l.width, size.Height))
+	objects[1].Move(fyne.NewPos(-l.width*(1-l.shown), 0))
+}
+
+// tapCatcher is a filled rectangle that takes the pointer events landing on
+// it — clicks, scrolls, hovers — so they don't reach whatever lies beneath.
+// onTap, if set, runs on a click.
+type tapCatcher struct {
+	widget.BaseWidget
+	rect  *canvas.Rectangle
+	onTap func()
+}
+
+var (
+	_ desktop.Hoverable = (*tapCatcher)(nil)
+	_ fyne.Scrollable   = (*tapCatcher)(nil)
+)
+
+func newTapCatcher(fill color.Color, onTap func()) *tapCatcher {
+	c := &tapCatcher{rect: canvas.NewRectangle(fill), onTap: onTap}
+	c.ExtendBaseWidget(c)
+	return c
+}
+
+func (c *tapCatcher) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(c.rect)
+}
+
+func (c *tapCatcher) Tapped(*fyne.PointEvent) {
+	if c.onTap != nil {
+		c.onTap()
 	}
 }
+func (c *tapCatcher) TappedSecondary(e *fyne.PointEvent) { c.Tapped(e) }
+func (c *tapCatcher) Scrolled(*fyne.ScrollEvent)         {}
+func (c *tapCatcher) MouseIn(*desktop.MouseEvent)        {}
+func (c *tapCatcher) MouseMoved(*desktop.MouseEvent)     {}
+func (c *tapCatcher) MouseOut()                          {}
 
 // sidebarRowsLayout stacks rows top to bottom with no gap, each the full
 // width, so a row's highlight and colour stripe run edge to edge.

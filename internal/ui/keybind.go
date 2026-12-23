@@ -18,21 +18,22 @@ type keyChord struct {
 // overrides per action. Pane-adjacent actions default to ctrl+shift chords
 // because focused terminal panes eat plain ctrl+<key>.
 var defaultKeybindings = map[string]string{
-	"new-tab":        "ctrl+t",
-	"close-tab":      "ctrl+shift+w",
-	"next-tab":       "ctrl+tab",
-	"prev-tab":       "ctrl+shift+tab",
-	"switch-session": "ctrl+shift+s",
-	"claude-session": "ctrl+shift+r",
-	"split-right":    "ctrl+shift+e",
-	"split-down":     "ctrl+shift+o",
-	"close-pane":     "ctrl+shift+x",
+	"new-tab":         "ctrl+t",
+	"close-tab":       "ctrl+shift+w",
+	"next-tab":        "ctrl+tab",
+	"prev-tab":        "ctrl+shift+tab",
+	"switch-session":  "ctrl+shift+s",
+	"toggle-sessions": "ctrl+shift+b",
+	"claude-session":  "ctrl+shift+r",
+	"split-right":     "ctrl+shift+e",
+	"split-down":      "ctrl+shift+o",
+	"close-pane":      "ctrl+shift+x",
 }
 
 // keybindActions is the settings-page display order.
 var keybindActions = []string{
 	"new-tab", "close-tab", "next-tab", "prev-tab",
-	"switch-session", "claude-session", "split-right", "split-down", "close-pane",
+	"switch-session", "toggle-sessions", "claude-session", "split-right", "split-down", "close-pane",
 }
 
 // effectiveKeybindings merges the config overrides onto the defaults.

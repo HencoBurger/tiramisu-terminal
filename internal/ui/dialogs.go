@@ -23,6 +23,8 @@ func statusColor(s SessionStatus) color.Color {
 		return color.NRGBA{R: 0xf5, G: 0xa6, B: 0x23, A: 0xff} // amber — working
 	case StatusDone:
 		return color.NRGBA{R: 0x3f, G: 0xb9, B: 0x50, A: 0xff} // green
+	case StatusWaiting:
+		return color.NRGBA{R: 0x4c, G: 0x9d, B: 0xff, A: 0xff} // blue — needs you
 	case StatusError:
 		return color.NRGBA{R: 0xe5, G: 0x48, B: 0x48, A: 0xff} // red
 	default:

@@ -13,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"tiramisu/internal/app"
@@ -53,7 +54,7 @@ type sessionView struct {
 	tabCounter int
 }
 
-// UI is the Fyne application shell: one window hosting a session sidebar and,
+// UI is the Fyne application shell: one window hosting a session drawer and,
 // for the session on screen, a tab bar + a content stack. It is backed by the
 // framework-free domain layer via app.App and its Bus.
 type UI struct {
@@ -117,7 +118,7 @@ func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
 // goroutines) and from the UI goroutine itself.
 func (u *UI) do(fn func()) { fyne.Do(fn) }
 
-// Start shows the shell: the session sidebar beside an empty content area. No
+// Start shows the shell: the session drawer open over an empty content area. No
 // session is started until the user picks one, so a launch costs no tab
 // processes. TIRAMISU_DEV_TAB={chat|terminal|ide} instead opens a scratch
 // session with one tab of that type — a dev/testing shortcut, not used in
@@ -161,23 +162,28 @@ func (u *UI) Shutdown() {
 
 // --- session loading ---
 
-// buildShell lays out the window once: sidebar on the left, session content on
-// the right (the empty state until a session is selected).
+// buildShell lays out the window once: the session content (the empty state
+// until a session is selected) with the session drawer layered over it. The
+// drawer starts open, there being nothing else to look at yet.
 func (u *UI) buildShell() {
 	hint := widget.NewLabel("Select a session, or create a new one.")
 	hint.Importance = widget.LowImportance
-	u.emptyMsg = container.NewCenter(hint)
+	// With no session there is no tab bar, so the drawer's button lives here.
+	sessions := widget.NewButtonWithIcon("Sessions", theme.MenuIcon(), func() { u.sidebar.toggle() })
+	u.emptyMsg = container.NewCenter(container.NewVBox(hint, container.NewCenter(sessions)))
 	u.content = container.NewStack(u.emptyMsg)
 	u.sidebar = newSessionSidebar(u)
-	u.win.SetContent(container.NewBorder(nil, nil, u.sidebar.object(), nil, u.content))
+	u.win.SetContent(container.NewStack(u.content, u.sidebar.object()))
 	u.installShortcuts()
 	u.sidebar.reload()
+	u.sidebar.show()
 }
 
 // enterSession starts a session — builds its tab shell, restores its tabs —
 // and puts it on screen. The session must not be running already (see
 // selectSession).
 func (u *UI) enterSession(ws *app.WindowSession) {
+	u.sidebar.close()
 	u.leaveCurrent()
 	v := &sessionView{session: ws}
 	u.mu.Lock()
@@ -213,6 +219,7 @@ func (u *UI) enterSession(ws *app.WindowSession) {
 // selectSession puts a session on screen, starting it first if it isn't
 // running.
 func (u *UI) selectSession(id string) {
+	u.sidebar.close()
 	if v := u.viewFor(id); v != nil {
 		u.showView(v)
 		return
@@ -268,7 +275,7 @@ func (u *UI) showView(v *sessionView) {
 }
 
 // stopSession ends a running session: its layout is saved, every tab's
-// processes are closed and it goes back to being a plain sidebar entry.
+// processes are closed and it goes back to being a plain drawer entry.
 func (u *UI) stopSession(v *sessionView) {
 	u.flushSave()
 	current := v == u.sessionView
@@ -296,7 +303,7 @@ func (u *UI) stopSession(v *sessionView) {
 		u.app.SetCurrentWindowSession(nil)
 		u.win.SetTitle("Tiramisu")
 		u.emptyMsg.Show()
-		u.sidebar.show() // its toggle lived in the tab bar that just went away
+		u.sidebar.show() // nothing on screen: offer the sessions again
 	}
 	u.sidebar.reload()
 }
@@ -434,7 +441,21 @@ func (u *UI) activeTab() *Tab {
 	return u.tabs[u.active]
 }
 
-// refreshTabBar repaints the current session's tab strip and the sidebar's
+// otherSessionsStatus sums the tabs of every running session except the one
+// on screen (see sessionStatus) — what the drawer button's badge shows.
+func (u *UI) otherSessionsStatus() SessionStatus {
+	u.mu.Lock()
+	var tabs []*Tab
+	for _, v := range u.views {
+		if v != u.sessionView {
+			tabs = append(tabs, v.tabs...)
+		}
+	}
+	u.mu.Unlock()
+	return sessionStatus(tabs)
+}
+
+// refreshTabBar repaints the current session's tab strip and the drawer's
 // status dots. Tabs of any session call it when their state changes.
 func (u *UI) refreshTabBar() {
 	u.do(func() {

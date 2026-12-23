@@ -29,8 +29,10 @@ func TestSessionStatus(t *testing.T) {
 		{"no tabs", nil, StatusIdle},
 		{"all idle", tabs(StatusIdle, StatusIdle), StatusIdle},
 		{"done beats idle", tabs(StatusIdle, StatusDone), StatusDone},
-		{"working beats done", tabs(StatusDone, StatusToolUse, StatusIdle), StatusToolUse},
-		{"error beats working", tabs(StatusThink, StatusError, StatusDone), StatusError},
+		{"working beats idle", tabs(StatusIdle, StatusToolUse), StatusToolUse},
+		{"done beats working", tabs(StatusDone, StatusToolUse, StatusIdle), StatusDone},
+		{"error beats done", tabs(StatusThink, StatusError, StatusDone), StatusError},
+		{"waiting beats all", tabs(StatusError, StatusWaiting, StatusDone, StatusThink), StatusWaiting},
 	} {
 		if got := sessionStatus(c.tabs); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
@@ -221,6 +223,7 @@ func TestSidebarSessionLifecycle(t *testing.T) {
 	}
 
 	if path := os.Getenv("TIRAMISU_TEST_SHOT"); path != "" {
+		u.sidebar.show() // the shot is of the drawer over a running session
 		f, err := os.Create(path)
 		if err != nil {
 			t.Fatal(err)
@@ -229,6 +232,7 @@ func TestSidebarSessionLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.Close()
+		u.sidebar.close()
 	}
 
 	// Stopping the background one leaves the screen alone…
@@ -244,5 +248,52 @@ func TestSidebarSessionLifecycle(t *testing.T) {
 	ws, _ := u.app.LoadWindowSession(ids["api"])
 	if len(ws.Tabs) != 2 || ws.Color != "Teal" {
 		t.Errorf("stopped api was not saved intact: tabs=%d colour=%q", len(ws.Tabs), ws.Color)
+	}
+}
+
+func TestSessionDrawerOpenClose(t *testing.T) {
+	u, ids := newShellForTest(t, "api", "web")
+	d := u.sidebar
+	panel := d.root.Objects[1]
+
+	// Open over the empty state, flush against the left edge.
+	if !d.open || !d.root.Visible() || panel.Position().X != 0 || panel.Size().Width != sidebarWidth {
+		t.Fatalf("fresh shell: open=%v visible=%v panel=%v %v", d.open, d.root.Visible(), panel.Position(), panel.Size())
+	}
+	// It overlays the content rather than taking room from it.
+	if u.content.Size() != d.root.Size() || u.content.Position() != d.root.Position() {
+		t.Errorf("content %v at %v, drawer layer %v at %v", u.content.Size(), u.content.Position(), d.root.Size(), d.root.Position())
+	}
+
+	// Picking a session closes it…
+	u.selectSession(ids["api"])
+	settle()
+	if d.open || d.root.Visible() {
+		t.Fatal("drawer still open after picking a session")
+	}
+	// …the tab bar's button / shortcut opens it again, and a click on the
+	// scrim or Escape closes it.
+	d.toggle()
+	if !d.open || !d.root.Visible() || panel.Position().X != 0 {
+		t.Fatal("toggle did not open the drawer")
+	}
+	test.Tap(d.scrim)
+	if d.open || d.root.Visible() || panel.Position().X != -sidebarWidth {
+		t.Fatal("clicking the scrim did not close the drawer")
+	}
+	d.toggle()
+	u.win.Canvas().OnTypedKey()(&fyne.KeyEvent{Name: fyne.KeyEscape})
+	if d.open {
+		t.Fatal("Escape did not close the drawer")
+	}
+	if u.win.Canvas().OnTypedKey() != nil {
+		t.Error("the Escape handler outlived the drawer")
+	}
+
+	// Picking the session already on screen closes it too.
+	d.toggle()
+	u.selectSession(ids["api"])
+	if d.open {
+		t.Fatal("drawer still open after picking the current session")
 	}
 }

@@ -1,6 +1,10 @@
 package ui
 
-import "time"
+import (
+	"time"
+
+	"tiramisu/internal/app"
+)
 
 // claudePollInterval is how often a terminal tab checks which Claude CLI
 // session is running in it.
@@ -69,7 +73,13 @@ func (t *terminalPanel) syncClaude(fromSave bool) {
 	}
 	info, ok := t.ui.app.TerminalClaudeSession(t.tab.ID)
 	changed, renamed := false, false
+	prevStatus := t.claudeStatus
+	t.claudeStatus = info.Status // "" when no CLI runs
 	t.tab.mu.Lock()
+	if t.tab.ClaudeLive != ok {
+		t.tab.ClaudeLive = ok
+		renamed = true // repaints the tab: it gains / loses the Claude icon
+	}
 	if ok {
 		t.claudeSeen = true
 		if cmd := info.ResumeCommand(); cmd != t.tab.ResumeCommand {
@@ -96,7 +106,64 @@ func (t *terminalPanel) syncClaude(fromSave bool) {
 	if renamed {
 		t.ui.do(t.ui.refreshTabBar)
 	}
+	if prevStatus != info.Status {
+		t.claudeStatusChanged(prevStatus, info.Status)
+	}
 	if changed && !fromSave {
 		t.ui.scheduleSave()
 	}
+}
+
+// claudeTabStatus works out what a change in the CLI's status (prev → cur, ""
+// meaning no CLI) does to its tab: the tab's new status and whether the change
+// is worth a sound and a notification. onScreen says the user is looking at
+// the tab, in which case a finished turn needs no dot and nothing is announced.
+func claudeTabStatus(prev, cur string, tab SessionStatus, onScreen bool) (next SessionStatus, announce bool) {
+	switch cur {
+	case app.ClaudeBusy:
+		return StatusThink, false
+	case app.ClaudeWaiting:
+		// Shown even on screen: it is the CLI's live state, not an event.
+		return StatusWaiting, !onScreen
+	case app.ClaudeIdle:
+		if prev == app.ClaudeBusy && !onScreen {
+			return StatusDone, true
+		}
+	}
+	// Idle (or the CLI is gone): drop a status that was mirroring the CLI, but
+	// leave a finished / failed dot for the user to see.
+	if tab == StatusThink || tab == StatusWaiting {
+		return StatusIdle, false
+	}
+	return tab, false
+}
+
+// claudeStatusChanged mirrors the CLI's status onto the tab's dot — working,
+// waiting for the user, finished — and announces the two that want the user.
+func (t *terminalPanel) claudeStatusChanged(prev, cur string) {
+	active := t.ui.activeTab()
+	onScreen := active != nil && active.State == t.tab
+	t.tab.mu.Lock()
+	old := t.tab.Status
+	t.tab.mu.Unlock()
+	next, announce := claudeTabStatus(prev, cur, old, onScreen)
+	if next != old {
+		t.tab.setStatus(next)
+		t.ui.do(t.ui.refreshTabBar)
+	}
+	if !announce || t.ui.app.GetGlobalConfig().DisableTermNotify {
+		return
+	}
+	msg := t.tab.Name + ": Claude finished"
+	if next == StatusWaiting {
+		msg = t.tab.Name + ": Claude is waiting for your input"
+	}
+	sound := t.tab.Sound
+	if sound == "" {
+		sound = t.ui.app.GetEffectiveConfig().DefaultSound
+	}
+	if sound != "" {
+		_ = t.ui.app.PlaySound(sound)
+	}
+	_ = t.ui.app.Notify("Tiramisu", msg)
 }

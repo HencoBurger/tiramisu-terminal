@@ -16,10 +16,10 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 - **Two chat backends** — the `claude` CLI, or a native agent runtime over Ollama / OpenRouter (with tool use, sub-agent delegation, plan/brainstorm modes, and context auto-compaction)
 - **Embedded terminal** — a real PTY per terminal tab, with best-effort scrollback
 - **Neovim editor** — editor tabs host your own Neovim (file tree + click-to-open, buffer persistence, external-change reload) driven over msgpack-RPC
-- **Activity indicators** — see which sessions are thinking, using tools, done, or errored, plus live token/timing meters
+- **Activity indicators** — see which sessions are thinking, using tools, done, or errored, plus live token/timing meters. Terminal tabs running the `claude` CLI get the same dot: amber while it works, blue while it waits for your input, green once it has finished, and the tab carries a Claude mark while the CLI runs; the session's row in the drawer and a badge on the drawer button carry it across sessions
 - **Notification sounds** — configurable sounds when sessions complete (per-tab / per-window overrides)
 - **Session browser** — browse and resume previous Claude sessions
-- **Session sidebar** — every named session listed down the side of one window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped
+- **Session drawer** — every named session in a drawer that slides over the side of the window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped
 - **Permission modes, model selection, profiles, themes** — configurable globally and per session
 
 ## Tech Stack
@@ -70,10 +70,12 @@ it directly. A release build with debug symbols stripped:
 go build -ldflags="-s -w" -o tiramisu .
 ```
 
-On first launch, create a **session** from the sidebar (or click an existing
-one to start it), then add chat / terminal / editor tabs with the `+` button in
-the tab bar (or `Ctrl+T`). Right-click a session to stop, colour, rename or
-delete it; the list button in the tab bar hides the sidebar.
+On first launch, create a **session** from the session drawer (or click an
+existing one to start it), then add chat / terminal / editor tabs with the `+`
+button in the tab bar (or `Ctrl+T`). Picking a session closes the drawer; the
+menu button at the left of the tab bar (or `Ctrl+Shift+B`) opens it again, and `Esc` or a
+click beside it closes it. Right-click a session to stop, colour, rename or
+delete it.
 
 ### Running the tests
 
@@ -145,6 +147,7 @@ overview, pinned to the dock, and will use the correct icon everywhere.
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+1-9` | Jump to tab |
 | `Ctrl+Shift+S` | Switch session |
+| `Ctrl+Shift+B` | Open / close the session drawer |
 
 In a chat tab, type `/` for slash commands (`/plan`, `/diff`, `/model`, `/sessions`, …).
 

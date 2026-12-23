@@ -18,12 +18,12 @@ func TestParseStatPPID(t *testing.T) {
 
 func TestReadClaudeSessionFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "77.json")
-	rec := `{"pid":77,"sessionId":"368b9ac6-434e-484c-8b5d-be4c17240c3d","name":"fix tabs","nameSource":"user"}`
+	rec := `{"pid":77,"sessionId":"368b9ac6-434e-484c-8b5d-be4c17240c3d","name":"fix tabs","nameSource":"user","status":"waiting","waitingFor":"approve Bash"}`
 	if err := os.WriteFile(path, []byte(rec), 0644); err != nil {
 		t.Fatal(err)
 	}
 	info, ok := readClaudeSessionFile(path, 77)
-	if !ok || info.Name != "fix tabs" || info.NameSource != "user" {
+	if !ok || info.Name != "fix tabs" || info.NameSource != "user" || info.Status != ClaudeWaiting {
 		t.Fatalf("got %+v %v", info, ok)
 	}
 	if _, ok := readClaudeSessionFile(path, 78); ok {

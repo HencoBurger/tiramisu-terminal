@@ -18,11 +18,23 @@ type TermClaudeInfo struct {
 	// ("user" after /rename or --name, "derived" for the auto-generated one).
 	Name       string
 	NameSource string
+	// Status is what the CLI says it is doing: ClaudeBusy while a turn runs,
+	// ClaudeWaiting while it is blocked on the user (a permission prompt, a
+	// question), ClaudeIdle otherwise. Empty if the record carries none
+	// (older CLIs).
+	Status string
 	// Env holds the KEY=VALUE overrides (HOME, CLAUDE_CONFIG_DIR) the CLI ran
 	// with that differ from this app's own environment — needed to find the
 	// same session store again when resuming.
 	Env []string
 }
+
+// The CLI's own status words, as written to its session record.
+const (
+	ClaudeBusy    = "busy"
+	ClaudeIdle    = "idle"
+	ClaudeWaiting = "waiting"
+)
 
 var claudeSessionIDRe = regexp.MustCompile(`^[0-9a-fA-F-]{8,64}$`)
 
@@ -168,9 +180,10 @@ func readClaudeSessionFile(path string, pid int) (TermClaudeInfo, bool) {
 		SessionID  string `json:"sessionId"`
 		Name       string `json:"name"`
 		NameSource string `json:"nameSource"`
+		Status     string `json:"status"`
 	}
 	if json.Unmarshal(data, &rec) != nil || rec.SessionID == "" || rec.PID != pid {
 		return TermClaudeInfo{}, false
 	}
-	return TermClaudeInfo{PID: pid, SessionID: rec.SessionID, Name: rec.Name, NameSource: rec.NameSource}, true
+	return TermClaudeInfo{PID: pid, SessionID: rec.SessionID, Name: rec.Name, NameSource: rec.NameSource, Status: rec.Status}, true
 }

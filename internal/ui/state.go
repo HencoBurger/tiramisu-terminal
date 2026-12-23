@@ -50,6 +50,7 @@ const (
 	StatusThink   SessionStatus = "thinking"
 	StatusToolUse SessionStatus = "tool_use"
 	StatusDone    SessionStatus = "done"
+	StatusWaiting SessionStatus = "waiting" // blocked on the user's input
 	StatusError   SessionStatus = "error"
 )
 
@@ -86,6 +87,9 @@ type TabState struct {
 	// Terminal tabs (persisted): reopens the Claude CLI session currently
 	// running in the tab; kept up to date by terminalPanel.syncClaude.
 	ResumeCommand string
+	// Terminal tabs (transient): the Claude CLI is running in the tab right
+	// now. Kept up to date by terminalPanel.syncClaude.
+	ClaudeLive bool
 
 	// Transient runtime state.
 	Status        SessionStatus

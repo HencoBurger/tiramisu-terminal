@@ -107,8 +107,8 @@ func (u *UI) confirmDeleteSession(id, name string) {
 		}, u.win).Show()
 }
 
-// showSessionSwitcher is the keyboard route to the sidebar's job: pick a
-// session to put on screen (it also works while the sidebar is hidden).
+// showSessionSwitcher is the keyboard route to the drawer's job: pick a
+// session to put on screen, without opening the drawer.
 func (u *UI) showSessionSwitcher() {
 	summaries, _ := u.app.ListWindowSessions()
 	if len(summaries) == 0 {

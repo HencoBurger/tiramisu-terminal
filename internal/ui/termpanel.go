@@ -59,6 +59,7 @@ type terminalPanel struct {
 	claudeSeen   bool
 	claudePID    int
 	claudeName   string
+	claudeStatus string // the CLI's last seen status; "" while none runs
 }
 
 // termPane is one shell inside a terminal tab, with per-pane paste-guard and
@@ -227,7 +228,7 @@ func (t *terminalPanel) onHide()                   {}
 func (t *terminalPanel) persistState()             { t.syncClaude(true) }
 
 func (t *terminalPanel) onShow() {
-	// Seeing the tab acknowledges a finished-command dot.
+	// Seeing the tab acknowledges a finished dot (a command's or Claude's).
 	if s := t.tab.Status; s == StatusDone || s == StatusError {
 		t.tab.setStatus(StatusIdle)
 		t.ui.refreshTabBar()

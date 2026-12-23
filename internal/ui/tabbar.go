@@ -1,12 +1,16 @@
 package ui
 
 import (
+	"fmt"
 	"image/color"
+	"math"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
@@ -19,6 +23,9 @@ type tabBar struct {
 	row    *fyne.Container // the scrollable item row
 	root   fyne.CanvasObject
 	addBtn *widget.Button // the "+" button (menu anchor)
+	// sessionDot badges the drawer button when a session other than the one
+	// on screen has a tab that is waiting, failed or finished.
+	sessionDot *canvas.Circle
 }
 
 func newTabBar(u *UI) *tabBar {
@@ -31,11 +38,17 @@ func newTabBar(u *UI) *tabBar {
 	add.Importance = widget.LowImportance
 	tb.addBtn = add
 
-	// Shows / hides the session sidebar.
-	sessionBtn := widget.NewButtonWithIcon("", theme.ListIcon(), func() {
+	// Opens / closes the session drawer. It leads the strip, at the edge the
+	// drawer slides out of.
+	sessionBtn := widget.NewButtonWithIcon("", theme.MenuIcon(), func() {
 		u.sidebar.toggle()
 	})
 	sessionBtn.Importance = widget.LowImportance
+	tb.sessionDot = canvas.NewCircle(color.Transparent)
+	tb.sessionDot.Resize(fyne.NewSize(sessionDotSize, sessionDotSize))
+	tb.sessionDot.Move(fyne.NewPos(sessionBtn.MinSize().Width-sessionDotSize-3, 4))
+	tb.sessionDot.Hide()
+	sessionBox := container.NewStack(sessionBtn, container.NewWithoutLayout(tb.sessionDot))
 
 	settingsBtn := widget.NewButtonWithIcon("", theme.SettingsIcon(), func() {
 		u.showSettings()
@@ -43,8 +56,8 @@ func newTabBar(u *UI) *tabBar {
 	settingsBtn.Importance = widget.LowImportance
 
 	scroll := container.NewHScroll(tb.row)
-	strip := container.NewBorder(nil, widget.NewSeparator(), nil,
-		container.NewHBox(add, sessionBtn, settingsBtn),
+	strip := container.NewBorder(nil, widget.NewSeparator(), sessionBox,
+		container.NewHBox(add, settingsBtn),
 		scroll,
 	)
 	// The strip sits on its own darker ground so it reads as the window's
@@ -67,6 +80,14 @@ func (tb *tabBar) rebuild() {
 		tb.row.Add(newTabItem(tb.ui, t, i, i == active))
 	}
 	tb.row.Refresh()
+
+	if st := tb.ui.otherSessionsStatus(); statusRank(st) >= statusRank(StatusDone) {
+		tb.sessionDot.FillColor = statusColor(st)
+		tb.sessionDot.Show()
+	} else {
+		tb.sessionDot.Hide()
+	}
+	tb.sessionDot.Refresh()
 }
 
 func (tb *tabBar) showAddMenu() {
@@ -130,35 +151,80 @@ func (it *tabItem) typeGlyph() string {
 	}
 }
 
+// tabIconSize is the side of the Claude mark shown on a tab.
+const tabIconSize = 14
+
+// claudeIcon marks a terminal tab the Claude CLI is running in: a burst of
+// rays in Claude's orange (drawn here, not the official artwork).
+var claudeIcon = func() fyne.Resource {
+	const rays = 11
+	var b strings.Builder
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">` +
+		`<g stroke="#D97757" stroke-width="2.3" stroke-linecap="round">`)
+	for i := 0; i < rays; i++ {
+		sin, cos := math.Sincos(2*math.Pi*float64(i)/rays - math.Pi/2)
+		fmt.Fprintf(&b, `<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f"/>`,
+			12+3.4*cos, 12+3.4*sin, 12+10.2*cos, 12+10.2*sin)
+	}
+	b.WriteString(`</g></svg>`)
+	return fyne.NewStaticResource("claude-mark.svg", []byte(b.String()))
+}()
+
 func (it *tabItem) CreateRenderer() fyne.WidgetRenderer {
-	// Inactive tabs are flat on the strip; the active one is filled with the
-	// content colour and carries an accent bar along its top, so it looks
-	// attached to the panel it selects.
+	// Inactive tabs are flat on the strip; the active one is inverted — the
+	// text colour as its ground, the ground colour as its text — so it stands
+	// out as a whole. A tab being dragged shows the hover ground instead.
+	st := it.tab.State
+	st.mu.Lock()
+	tabName, status, claudeLive := st.Name, st.Status, st.Type == "terminal" && st.ClaudeLive
+	st.mu.Unlock()
+
+	lifted := it.ui.dragging == it.tab
+	inverted := it.isActive && !lifted
 	bg := canvas.NewRectangle(color.Transparent)
-	accent := canvas.NewRectangle(theme.Color(theme.ColorNamePrimary))
-	accent.Hide()
-	name := widget.NewLabel(it.typeGlyph() + it.tab.State.Name)
-	status := canvas.NewCircle(statusColor(it.tab.State.Status))
-	status.Resize(fyne.NewSize(8, 8))
-	closeBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), func() {
+	fg := theme.Color(theme.ColorNameForeground)
+	closeIcon := theme.CancelIcon()
+	switch {
+	case lifted:
+		bg.FillColor = theme.Color(theme.ColorNameHover)
+	case inverted:
+		bg.FillColor = theme.Color(theme.ColorNameForeground)
+		fg = theme.Color(colorNameTabStrip)
+		closeIcon = theme.NewInvertedThemedResource(closeIcon)
+	}
+
+	// The Claude mark stands in for the terminal glyph while the CLI runs.
+	text := it.typeGlyph() + tabName
+	if claudeLive {
+		text = tabName
+	}
+	name := canvas.NewText(text, fg)
+	name.TextSize = theme.TextSize()
+	if it.isActive {
+		name.TextStyle = fyne.TextStyle{Bold: true}
+	}
+	pad := theme.InnerPadding()
+	dot := canvas.NewCircle(statusColor(status))
+	closeBtn := widget.NewButtonWithIcon("", closeIcon, func() {
 		it.ui.closeTab(it.index)
 	})
 	closeBtn.Importance = widget.LowImportance
 
 	content := container.NewHBox(
-		container.NewCenter(status),
-		name,
-		closeBtn,
+		// A bare circle has no minimum size and would centre down to a speck.
+		container.New(layout.NewCustomPaddedLayout(0, 0, pad, 0),
+			container.NewCenter(container.NewGridWrap(fyne.NewSize(sessionDotSize, sessionDotSize), dot))),
 	)
-	if it.isActive {
-		bg.FillColor = theme.Color(theme.ColorNameBackground)
-		accent.Show()
+	if claudeLive {
+		mark := canvas.NewImageFromResource(claudeIcon)
+		mark.FillMode = canvas.ImageFillContain
+		content.Add(container.New(layout.NewCustomPaddedLayout(0, 0, pad, 0),
+			container.NewCenter(container.NewGridWrap(fyne.NewSize(tabIconSize, tabIconSize), mark))))
 	}
-	if it.ui.dragging == it.tab { // lifted: show it's the one moving
-		bg.FillColor = theme.Color(theme.ColorNameHover)
-	}
-	return &tabItemRenderer{item: it, bg: bg, accent: accent, content: content, status: status,
-		objects: []fyne.CanvasObject{bg, accent, content}}
+	content.Add(container.New(layout.NewCustomPaddedLayout(pad, pad, pad, pad), name))
+	content.Add(closeBtn)
+	return &tabItemRenderer{item: it, bg: bg, content: content, status: dot,
+		objects: []fyne.CanvasObject{bg, content}}
 }
 
 func (it *tabItem) Tapped(_ *fyne.PointEvent) { it.ui.setActive(it.index) }
@@ -185,7 +251,6 @@ func (it *tabItem) TappedSecondary(e *fyne.PointEvent) {
 type tabItemRenderer struct {
 	item    *tabItem
 	bg      *canvas.Rectangle
-	accent  *canvas.Rectangle // active-tab bar along the top edge
 	content *fyne.Container
 	status  *canvas.Circle
 	objects []fyne.CanvasObject
@@ -193,7 +258,6 @@ type tabItemRenderer struct {
 
 func (r *tabItemRenderer) Layout(size fyne.Size) {
 	r.bg.Resize(size)
-	r.accent.Resize(fyne.NewSize(size.Width, 2))
 	r.content.Resize(size)
 }
 func (r *tabItemRenderer) MinSize() fyne.Size {
