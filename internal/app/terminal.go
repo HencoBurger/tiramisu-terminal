@@ -82,7 +82,7 @@ func (a *App) TerminalStartCmd(sessionID string, cols, rows int, workDir string,
 	// Own cgroup per tab, so memory pressure costs one tab, not the window.
 	scope := ""
 	if cmd.Process != nil {
-		scope = isolateChild("terminal", cmd.Process.Pid)
+		scope = isolateChild("terminal", sessionID, cmd.Process.Pid)
 	}
 
 	session := &PTYSession{

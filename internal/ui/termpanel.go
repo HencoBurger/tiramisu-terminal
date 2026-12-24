@@ -419,7 +419,7 @@ func (t *terminalPanel) paneOOMKilled(sid string) {
 	target.writeDisplay([]byte(oomNotice))
 	t.tab.setStatus(StatusError)
 	t.ui.refreshTabBar()
-	_ = t.ui.app.Notify("Tiramisu", t.tab.Name+": killed to free memory")
+	t.ui.notify(t.tab, t.tab.Name+": killed to free memory")
 }
 
 func (t *terminalPanel) removePane(target *termPane) {
@@ -666,5 +666,5 @@ func (p *termPane) commandFinished(exit int) {
 	if sound != "" {
 		_ = t.ui.app.PlaySound(sound)
 	}
-	_ = t.ui.app.Notify("Tiramisu", msg)
+	t.ui.notify(t.tab, msg)
 }

@@ -177,6 +177,10 @@ func (it *tabItem) CreateRenderer() fyne.WidgetRenderer {
 	st := it.tab.State
 	st.mu.Lock()
 	tabName, status, claudeLive := st.Name, st.Status, st.Type == "terminal" && st.ClaudeLive
+	stopped := st.Stopped
+	// Quiet: nothing is going on in the tab — it is stopped, or a terminal at
+	// its prompt. Drawn dimmed so the tabs in use stand out.
+	quiet := stopped || (st.Type == "terminal" && st.ShellIdle)
 	st.mu.Unlock()
 
 	lifted := it.ui.dragging == it.tab
@@ -193,6 +197,10 @@ func (it *tabItem) CreateRenderer() fyne.WidgetRenderer {
 		closeIcon = theme.NewInvertedThemedResource(closeIcon)
 	}
 
+	if quiet && !inverted {
+		fg = theme.Color(theme.ColorNameDisabled)
+	}
+
 	// The Claude mark stands in for the terminal glyph while the CLI runs.
 	text := it.typeGlyph() + tabName
 	if claudeLive {
@@ -205,6 +213,11 @@ func (it *tabItem) CreateRenderer() fyne.WidgetRenderer {
 	}
 	pad := theme.InnerPadding()
 	dot := canvas.NewCircle(statusColor(status))
+	if stopped { // a hollow ring, like a session that isn't running
+		dot.FillColor = color.Transparent
+		dot.StrokeColor = theme.Color(theme.ColorNameDisabled)
+		dot.StrokeWidth = 1
+	}
 	closeBtn := widget.NewButtonWithIcon("", closeIcon, func() {
 		it.ui.closeTab(it.index)
 	})
@@ -232,8 +245,14 @@ func (it *tabItem) Tapped(_ *fyne.PointEvent) { it.ui.setActive(it.index) }
 func (it *tabItem) TappedSecondary(e *fyne.PointEvent) {
 	u := it.ui
 	i := it.index
+	// Stop ends the tab's processes but keeps the tab; Start brings it back.
+	stopStart := fyne.NewMenuItem("Stop", func() { u.confirmStopTab(it.tab) })
+	if it.tab.State.Stopped {
+		stopStart = fyne.NewMenuItem("Start", func() { u.startTab(it.tab) })
+	}
 	items := []*fyne.MenuItem{
 		fyne.NewMenuItem("Rename…", func() { u.promptRename(i) }),
+		stopStart,
 		fyne.NewMenuItem("Close", func() { u.closeTab(i) }),
 		fyne.NewMenuItem("Close Others", func() { u.closeOthers(i) }),
 		fyne.NewMenuItem("Move Left", func() { u.moveTab(i, -1) }),
@@ -265,7 +284,9 @@ func (r *tabItemRenderer) MinSize() fyne.Size {
 	return fyne.NewSize(m.Width, m.Height)
 }
 func (r *tabItemRenderer) Refresh() {
-	r.status.FillColor = statusColor(r.item.tab.State.Status)
+	if !r.item.tab.State.Stopped {
+		r.status.FillColor = statusColor(r.item.tab.State.Status)
+	}
 	canvas.Refresh(r.status)
 	canvas.Refresh(r.bg)
 }

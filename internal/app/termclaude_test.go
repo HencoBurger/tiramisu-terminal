@@ -62,3 +62,21 @@ func TestReadClaudeTranscriptMeta(t *testing.T) {
 		t.Fatalf("got %+v", m)
 	}
 }
+
+func TestSharedProcChildren(t *testing.T) {
+	a := sharedProcChildren()
+	if a == nil {
+		t.Skip("no /proc")
+	}
+	if len(a[os.Getppid()]) == 0 {
+		t.Errorf("this process is missing from its parent's children")
+	}
+	// A second caller inside the window reuses the scan instead of walking
+	// /proc again.
+	b := sharedProcChildren()
+	a[-1] = []int{1}
+	if _, same := b[-1]; !same {
+		t.Error("the scan was repeated instead of shared")
+	}
+	delete(a, -1)
+}

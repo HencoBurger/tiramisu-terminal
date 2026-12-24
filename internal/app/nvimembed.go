@@ -19,10 +19,11 @@ import (
 //   - onBuf receives buffer-list autocmd notifications (same as DialNvim).
 //   - onExit fires once when the nvim process exits (crash or :q), so the UI can
 //     offer a restart.
+//   - tabID names the tab the process belongs to, for memory accounting.
 //   - rtp (may be "") is prepended to packpath+runtimepath so the bundled
 //     colorscheme and neo-tree/telescope load — same dir EnsureEditorTheme and
 //     EnsureEditorPlugins use.
-func StartEmbeddedNvim(workDir, rtp string,
+func StartEmbeddedNvim(tabID, workDir, rtp string,
 	onRedraw func(updates ...[]interface{}),
 	onBuf func(event, file string, modified bool),
 	onExit func()) (*NvimClient, error) {
@@ -54,7 +55,7 @@ func StartEmbeddedNvim(workDir, rtp string,
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	scope := isolateChild("editor", cmd.Process.Pid)
+	scope := isolateChild("editor", tabID, cmd.Process.Pid)
 
 	v, err := nvim.New(outr, inw, inw, log.Printf)
 	if err != nil {

@@ -75,7 +75,29 @@ func (t *terminalPanel) syncClaude(fromSave bool) {
 	changed, renamed := false, false
 	prevStatus := t.claudeStatus
 	t.claudeStatus = info.Status // "" when no CLI runs
+	// Idle: every pane's shell sits at its prompt. A shell profile runs its
+	// program as the pane's own process, so it has no children to go by.
+	idle := false
+	if t.tab.ShellProfile == "" {
+		t.mu.Lock()
+		ids := make([]string, 0, len(t.panes))
+		for _, p := range t.panes {
+			ids = append(ids, p.id)
+		}
+		t.mu.Unlock()
+		idle = len(ids) > 0
+		for _, id := range ids {
+			if busy, known := t.ui.app.TerminalBusy(id); busy || !known {
+				idle = false
+				break
+			}
+		}
+	}
 	t.tab.mu.Lock()
+	if t.tab.ShellIdle != idle {
+		t.tab.ShellIdle = idle
+		renamed = true // repaints the tab: idle tabs are dimmed
+	}
 	if t.tab.ClaudeLive != ok {
 		t.tab.ClaudeLive = ok
 		renamed = true // repaints the tab: it gains / loses the Claude icon
@@ -165,5 +187,5 @@ func (t *terminalPanel) claudeStatusChanged(prev, cur string) {
 	if sound != "" {
 		_ = t.ui.app.PlaySound(sound)
 	}
-	_ = t.ui.app.Notify("Tiramisu", msg)
+	t.ui.notify(t.tab, msg)
 }

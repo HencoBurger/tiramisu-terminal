@@ -158,7 +158,7 @@ func (a *App) spawnClaude(tabID, workDir, sessionID, prompt, profileID, model st
 		cancel()
 		return fmt.Errorf("failed to start claude: %w", err)
 	}
-	scope := isolateChild("chat", cmd.Process.Pid)
+	scope := isolateChild("chat", tabID, cmd.Process.Pid)
 
 	session := &ClaudeSession{
 		TabID:     tabID,

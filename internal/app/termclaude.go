@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // TermClaudeInfo describes the Claude CLI running inside a terminal PTY.
@@ -71,7 +73,7 @@ func (a *App) TerminalClaudeSession(termID string) (TermClaudeInfo, bool) {
 	if !ok || session.cmd == nil || session.cmd.Process == nil {
 		return TermClaudeInfo{}, false
 	}
-	children := procChildren()
+	children := sharedProcChildren()
 	if children == nil {
 		return TermClaudeInfo{}, false
 	}
@@ -91,6 +93,51 @@ func (a *App) TerminalClaudeSession(termID string) (TermClaudeInfo, bool) {
 		queue = append(queue, children[pid]...)
 	}
 	return TermClaudeInfo{}, false
+}
+
+// TerminalBusy reports whether the given terminal's shell has anything running
+// under it — a foreground program, a background job. known is false when that
+// can't be told (no such terminal, no /proc).
+func (a *App) TerminalBusy(termID string) (busy, known bool) {
+	a.termMu.RLock()
+	session, ok := a.terminals[termID]
+	a.termMu.RUnlock()
+	if !ok || session.cmd == nil || session.cmd.Process == nil {
+		return false, false
+	}
+	children := sharedProcChildren()
+	if children == nil {
+		return false, false
+	}
+	return len(children[session.cmd.Process.Pid]) > 0, true
+}
+
+// TabsMemory reports the memory, in bytes, held by the process trees of the
+// given tabs. ok is false when it can't be measured (see tabsMemory).
+func (a *App) TabsMemory(tabIDs []string) (int64, bool) { return tabsMemory(tabIDs) }
+
+// procScanMaxAge is how long one scan of /proc serves every terminal tab.
+// Each tab polls for its Claude CLI on its own timer; without this a window
+// with a dozen terminals walked the whole process table a dozen times per
+// poll. A slightly stale tree only delays noticing a CLI that just started.
+const procScanMaxAge = 2 * time.Second
+
+var procScan struct {
+	mu       sync.Mutex
+	at       time.Time
+	children map[int][]int
+}
+
+// sharedProcChildren is procChildren, scanned at most once per
+// procScanMaxAge. The map is shared: callers must not modify it.
+func sharedProcChildren() map[int][]int {
+	procScan.mu.Lock()
+	defer procScan.mu.Unlock()
+	if procScan.children == nil || time.Since(procScan.at) >= procScanMaxAge {
+		procScan.children = procChildren()
+		procScan.at = time.Now()
+	}
+	return procScan.children
 }
 
 // procChildren maps each pid to its child pids from /proc/*/stat, or nil when

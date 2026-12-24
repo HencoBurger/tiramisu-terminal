@@ -297,3 +297,104 @@ func TestSessionDrawerOpenClose(t *testing.T) {
 		t.Fatal("drawer still open after picking the current session")
 	}
 }
+
+func TestFormatMemory(t *testing.T) {
+	for n, want := range map[int64]string{
+		0:               "0 MB",
+		597 << 20:       "597 MB",
+		1<<30 - 1:       "1023 MB",
+		1 << 30:         "1.0 GB",
+		1434 << 20:      "1.4 GB",
+		4030 << 20:      "3.9 GB",
+		(12 << 30) - 10: "12.0 GB",
+	} {
+		if got := formatMemory(n); got != want {
+			t.Errorf("formatMemory(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestStopAndStartTab(t *testing.T) {
+	u, ids := newShellForTest(t, "api")
+	u.selectSession(ids["api"])
+	settle()
+	u.addTab("chat", "", "second")
+	settle()
+	tab := u.tabs[1]
+
+	u.stopTab(tab)
+	if _, ok := tab.content.(*stoppedPanel); !ok || !tab.State.Stopped {
+		t.Fatalf("after stop: content=%T stopped=%v", tab.content, tab.State.Stopped)
+	}
+	if len(u.tabs) != 2 || u.active != 1 || !tab.content.Object().Visible() {
+		t.Fatalf("stopping moved the tab: tabs=%d active=%d", len(u.tabs), u.active)
+	}
+	if len(u.stack.Objects) != 2 {
+		t.Fatalf("content stack has %d bodies, want 2", len(u.stack.Objects))
+	}
+	// A stopped tab is saved as stopped, and comes back that way.
+	u.flushSave()
+	ws, err := u.app.LoadWindowSession(ids["api"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws.Tabs) != 2 || ws.Tabs[0].Stopped || !ws.Tabs[1].Stopped {
+		t.Fatalf("saved tabs: %+v", ws.Tabs)
+	}
+	if _, ok := u.buildContent(tabFromConfig(ws.Tabs[1])).(*stoppedPanel); !ok {
+		t.Error("a saved stopped tab was restored running")
+	}
+
+	u.startTab(tab)
+	settle()
+	if _, ok := tab.content.(*chatPanel); !ok || tab.State.Stopped {
+		t.Fatalf("after start: content=%T stopped=%v", tab.content, tab.State.Stopped)
+	}
+	if len(u.stack.Objects) != 2 || !tab.content.Object().Visible() {
+		t.Fatal("the restarted tab is not on screen")
+	}
+}
+
+func TestSessionNameFor(t *testing.T) {
+	u, ids := newShellForTest(t, "api", "web")
+	u.selectSession(ids["web"])
+	settle()
+	webTab := u.tabs[0].State
+	u.selectSession(ids["api"])
+	settle()
+	// A tab is named by the session holding it, on screen or not.
+	if got := u.sessionNameFor(u.tabs[0].State); got != "api" {
+		t.Errorf("on-screen tab: session %q, want api", got)
+	}
+	if got := u.sessionNameFor(webTab); got != "web" {
+		t.Errorf("background tab: session %q, want web", got)
+	}
+	if got := u.sessionNameFor(&TabState{}); got != "" {
+		t.Errorf("unknown tab: session %q, want none", got)
+	}
+}
+
+func TestRevealTab(t *testing.T) {
+	u, ids := newShellForTest(t, "api", "web")
+	u.selectSession(ids["web"])
+	settle()
+	u.addTab("chat", "", "second")
+	settle()
+	u.setActive(0)
+	webView, target := u.sessionView, u.tabs[1].State
+	u.selectSession(ids["api"])
+	settle()
+	u.sidebar.show()
+
+	// From another session, with the drawer open: the tab's session comes on
+	// screen with that tab selected, and the drawer gets out of the way.
+	u.revealTab(target)
+	if u.sessionView != webView || u.active != 1 || u.sidebar.open {
+		t.Fatalf("revealed: session=%s active=%d drawer=%v", u.session.Name, u.active, u.sidebar.open)
+	}
+	// A tab that no longer exists changes nothing.
+	u.revealTab(&TabState{})
+	if u.sessionView != webView || u.active != 1 {
+		t.Fatal("revealing an unknown tab moved the screen")
+	}
+}

@@ -40,6 +40,9 @@ type TabConfig struct {
 	// running in the tab when it was last saved ("" when none was).
 	ResumeCommand string `json:"resumeCommand,omitempty"`
 	Type          string `json:"type"`
+	// Stopped tabs keep their place in the tab bar but run no process until
+	// started again.
+	Stopped bool `json:"stopped,omitempty"`
 	// IDE tabs: the open file paths and which one was active, for restore.
 	OpenFiles  []string `json:"openFiles,omitempty"`
 	ActiveFile string   `json:"activeFile,omitempty"`

@@ -398,6 +398,9 @@ func (u *UI) mountTab(st *TabState, activate bool) *Tab {
 
 // buildContent constructs the type-specific content for a tab.
 func (u *UI) buildContent(st *TabState) TabContent {
+	if st.Stopped {
+		return newStoppedPanel(u, st)
+	}
 	switch st.Type {
 	case "terminal":
 		return newTerminalPanel(u, st)
@@ -498,6 +501,95 @@ func (u *UI) closeTab(idx int) {
 	d.SetConfirmText("Close")
 	d.SetDismissText("Keep open")
 	d.Show()
+}
+
+// confirmStopTab asks before stopping a tab that would lose unsaved work;
+// anything else stops straight away, since Start brings it back.
+func (u *UI) confirmStopTab(tab *Tab) {
+	if dc, ok := tab.content.(dirtyChecker); ok && dc.hasUnsavedChanges() {
+		d := dialog.NewConfirm("Stop tab",
+			fmt.Sprintf("%q has unsaved changes. Stop and discard them?", tab.State.Name),
+			func(ok bool) {
+				if ok {
+					u.stopTab(tab)
+				}
+			}, u.win)
+		d.SetConfirmText("Stop")
+		d.SetDismissText("Keep running")
+		d.Show()
+		return
+	}
+	u.stopTab(tab)
+}
+
+// stopTab ends a tab's processes — shell, Claude CLI, editor — and frees
+// their memory, but keeps the tab in the bar. Its state is saved first, so
+// startTab brings it back the way reopening the app would: a terminal with its
+// scrollback or its Claude session resumed, an editor with its files.
+func (u *UI) stopTab(tab *Tab) {
+	if tab.State.Stopped {
+		return
+	}
+	tab.content.persistState()
+	tab.content.onClose()
+	st := tab.State
+	st.mu.Lock()
+	st.Stopped = true
+	st.Status = StatusIdle
+	st.ClaudeLive, st.ShellIdle = false, false
+	st.mu.Unlock()
+	u.swapContent(tab, newStoppedPanel(u, st))
+}
+
+// startTab starts a stopped tab again.
+func (u *UI) startTab(tab *Tab) {
+	st := tab.State
+	st.mu.Lock()
+	wasStopped := st.Stopped
+	st.Stopped = false
+	st.mu.Unlock()
+	if !wasStopped {
+		return
+	}
+	u.swapContent(tab, u.buildContent(st))
+}
+
+// swapContent replaces a tab's body in place, in whichever running session
+// holds the tab.
+func (u *UI) swapContent(tab *Tab, next TabContent) {
+	u.mu.Lock()
+	var view *sessionView
+	shown := false
+	for _, v := range u.views {
+		for i, t := range v.tabs {
+			if t == tab {
+				view = v
+				shown = v == u.sessionView && i == v.active
+			}
+		}
+	}
+	u.mu.Unlock()
+	if view == nil || view.stack == nil {
+		return
+	}
+	old := tab.content.Object()
+	obj := next.Object()
+	obj.Hide()
+	for i, o := range view.stack.Objects {
+		if o == old {
+			view.stack.Objects[i] = obj
+			break
+		}
+	}
+	tab.content = next
+	if shown {
+		obj.Show()
+		next.onShow()
+		next.focus()
+	}
+	view.stack.Refresh()
+	u.refreshTabBar()
+	u.scheduleSave()
 }
 
 // dirtyChecker lets a tab report unsaved work for a stronger close prompt.

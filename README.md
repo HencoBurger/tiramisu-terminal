@@ -19,7 +19,9 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 - **Activity indicators** — see which sessions are thinking, using tools, done, or errored, plus live token/timing meters. Terminal tabs running the `claude` CLI get the same dot: amber while it works, blue while it waits for your input, green once it has finished, and the tab carries a Claude mark while the CLI runs; the session's row in the drawer and a badge on the drawer button carry it across sessions
 - **Notification sounds** — configurable sounds when sessions complete (per-tab / per-window overrides)
 - **Session browser** — browse and resume previous Claude sessions
-- **Session drawer** — every named session in a drawer that slides over the side of the window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped
+- **Stop a tab without closing it** — right-click a tab → Stop ends its processes and frees their memory but keeps the tab; Start brings it back (a terminal with its scrollback or resumed Claude session). Stopped tabs stay stopped across restarts
+- **Quiet tabs are dimmed** — a terminal sitting at its prompt, or a stopped tab, is drawn greyed so the tabs in use stand out
+- **Session drawer** — every named session in a drawer that slides over the side of the window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped; running sessions show the memory their tabs hold (Linux with systemd)
 - **Permission modes, model selection, profiles, themes** — configurable globally and per session
 
 ## Tech Stack

@@ -144,7 +144,7 @@ func (p *idePanel) startEmbed() {
 
 	go func() {
 		rtp := p.ui.app.EnsureEditorTheme() // ~/.tiramisu/nvim — theme + plugins live here
-		client, err := app.StartEmbeddedNvim(p.tab.WorkDir, rtp, p.embed.onRedraw, p.onBufEvent, p.onNvimExit)
+		client, err := app.StartEmbeddedNvim(p.tab.ID, p.tab.WorkDir, rtp, p.embed.onRedraw, p.onBufEvent, p.onNvimExit)
 		if err != nil {
 			debugf("ide %s: embed nvim start failed: %v", p.tab.ID, err)
 			finish()

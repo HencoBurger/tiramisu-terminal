@@ -507,7 +507,7 @@ func (c *chatPanel) playDoneSound(status SessionStatus) {
 		_ = c.ui.app.PlaySound(sound)
 	}
 	if status == StatusError {
-		_ = c.ui.app.Notify("Tiramisu", "A run failed in "+c.tab.Name)
+		c.ui.notify(c.tab, "A run failed in "+c.tab.Name)
 	}
 }
 

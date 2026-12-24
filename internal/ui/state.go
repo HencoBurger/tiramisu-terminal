@@ -90,6 +90,12 @@ type TabState struct {
 	// Terminal tabs (transient): the Claude CLI is running in the tab right
 	// now. Kept up to date by terminalPanel.syncClaude.
 	ClaudeLive bool
+	// Terminal tabs (transient): nothing is running under the tab's shells —
+	// it sits at a prompt. Kept up to date by terminalPanel.syncClaude.
+	ShellIdle bool
+	// Stopped tabs (persisted) keep their place in the tab bar but run no
+	// process; see UI.stopTab.
+	Stopped bool
 
 	// Transient runtime state.
 	Status        SessionStatus
@@ -166,6 +172,7 @@ func (t *TabState) toConfig() app.TabConfig {
 		ShellProfile:  t.ShellProfile,
 		ResumeCommand: t.ResumeCommand,
 		Type:          t.Type,
+		Stopped:       t.Stopped,
 		OpenFiles:     t.OpenFiles,
 		ActiveFile:    t.ActiveFile,
 	}
@@ -193,6 +200,7 @@ func tabFromConfig(c app.TabConfig) *TabState {
 		ResumeCommand: c.ResumeCommand,
 		Mode:          "build",
 		Type:          typ,
+		Stopped:       c.Stopped,
 		ProfileID:     c.ProfileID,
 		Sound:         c.SoundOverride,
 		OpenFiles:     c.OpenFiles,

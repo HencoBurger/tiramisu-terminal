@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -47,6 +50,15 @@ var scopes struct {
 	mu       sync.Mutex
 	conn     *dbus.Conn
 	disabled bool
+	// tabs records every live tab scope by name, for memory accounting.
+	tabs map[string]*tabScope
+}
+
+// tabScope is one tab process's scope: who owns it and where its cgroup is.
+type tabScope struct {
+	owner string // tab id, or "<tab id>/<pane>" for a split pane
+	pid   int    // the process the scope was created around
+	dir   string // cgroup directory, resolved on first read
 }
 
 // scopeManager returns the systemd user manager, connecting on first use. After
@@ -116,8 +128,10 @@ func startScope(name, description string, pid int, extra ...scopeProp) error {
 
 // isolateChild moves a freshly started tab process (shell, claude, nvim) into
 // its own scope and returns the scope's unit name ("" when isolation is off).
-// Processes it forks afterwards inherit that scope.
-func isolateChild(kind string, pid int) string {
+// Processes it forks afterwards inherit that scope. owner is the tab the
+// process belongs to (see tabScope); "" leaves the scope out of the memory
+// accounting.
+func isolateChild(kind, owner string, pid int) string {
 	if pid <= 0 {
 		return ""
 	}
@@ -131,7 +145,78 @@ func isolateChild(kind string, pid int) string {
 		log.Printf("[scope] %s: %v", name, err)
 		return ""
 	}
+	if owner != "" {
+		scopes.mu.Lock()
+		if scopes.tabs == nil {
+			scopes.tabs = map[string]*tabScope{}
+		}
+		scopes.tabs[name] = &tabScope{owner: owner, pid: pid}
+		scopes.mu.Unlock()
+	}
 	return name
+}
+
+// tabsMemory sums the memory charged to the scopes of the given tabs (and
+// their split panes), in bytes — everything each tab's process tree holds,
+// page cache included. ok is false when none of them has a readable scope:
+// isolation is off, or the tabs run no process.
+func tabsMemory(tabIDs []string) (total int64, ok bool) {
+	want := make(map[string]bool, len(tabIDs))
+	for _, id := range tabIDs {
+		want[id] = true
+	}
+	scopes.mu.Lock()
+	type entry struct {
+		name string
+		s    tabScope
+	}
+	var hit []entry
+	for name, s := range scopes.tabs {
+		tab, _, _ := strings.Cut(s.owner, "/")
+		if want[tab] {
+			hit = append(hit, entry{name, *s})
+		}
+	}
+	scopes.mu.Unlock()
+
+	for _, e := range hit {
+		dir := e.s.dir
+		if dir == "" {
+			if dir = scopeDir(e.name, e.s.pid); dir == "" {
+				continue // the move into the scope hasn't landed yet
+			}
+			scopes.mu.Lock()
+			if s := scopes.tabs[e.name]; s != nil {
+				s.dir = dir
+			}
+			scopes.mu.Unlock()
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "memory.current"))
+		if err != nil {
+			continue
+		}
+		if n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64); err == nil {
+			total += n
+			ok = true
+		}
+	}
+	return total, ok
+}
+
+// scopeDir finds a scope's cgroup directory from the process it was created
+// around, or "" while that process isn't in the scope (yet, or any more).
+func scopeDir(scope string, pid int) string {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		// cgroup v2: a single "0::<path>" line.
+		if path, found := strings.CutPrefix(line, "0::"); found && strings.HasSuffix(path, "/"+scope) {
+			return "/sys/fs/cgroup" + path
+		}
+	}
+	return ""
 }
 
 // scopeOOMKilled reports whether the tab process that just exited was taken out
@@ -201,6 +286,9 @@ func releaseScope(scope string) {
 	if scope == "" {
 		return
 	}
+	scopes.mu.Lock()
+	delete(scopes.tabs, scope)
+	scopes.mu.Unlock()
 	mgr, ok := scopeManager()
 	if !ok {
 		return

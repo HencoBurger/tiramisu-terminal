@@ -3,6 +3,7 @@ package ui
 import (
 	"hash/fnv"
 	"image/color"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -22,9 +23,12 @@ const (
 	sidebarWidth     = 240
 	drawerSlideTime  = 140 * time.Millisecond
 	drawerScrimAlpha = 110 // the dimming beside the open drawer, of 255
-	sessionDotSize   = 8
-	sessionStripeW   = 4
-	sessionRowPadX   = 10
+	// How often the open drawer re-reads each running session's memory.
+	drawerMemInterval = 3 * time.Second
+	sessionDotSize    = 8
+	sessionStripeW    = 4
+	sessionRowPadX    = 10
+	sessionCountW     = 14 // room kept for the tab count, right of the memory
 	// Stored colour codes besides a palette name: "" derives the colour from
 	// the session's name, sessionColorNone switches the colour off.
 	sessionColorAuto = ""
@@ -130,6 +134,10 @@ type sessionSidebar struct {
 	anim      *fyne.Animation
 	open      bool
 	summaries []app.WindowSessionSummary
+	// mem is each running session's memory, as shown ("1.2 GB"), by session
+	// id. Refreshed only while the drawer is open (see watchMemory).
+	mem     map[string]string
+	memStop chan struct{}
 }
 
 func newSessionSidebar(u *UI) *sessionSidebar {
@@ -206,6 +214,7 @@ func (s *sessionSidebar) rebuild() {
 	for _, sum := range s.summaries {
 		it := &sessionItem{ui: u, id: sum.ID, name: sum.Name, color: sum.Color, tabCount: sum.TabCount}
 		if l, ok := running[sum.ID]; ok {
+			it.mem = s.mem[sum.ID]
 			it.running, it.current = true, l.current
 			it.name, it.color, it.tabCount = l.name, l.color, len(l.tabs)
 			it.status = sessionStatus(l.tabs)
@@ -242,7 +251,12 @@ func (s *sessionSidebar) setOpen(open bool) {
 				s.close()
 			}
 		})
+		s.watchMemory()
 	} else {
+		if s.memStop != nil {
+			close(s.memStop)
+			s.memStop = nil
+		}
 		c.SetOnTypedKey(nil)
 		if t := s.ui.activeTab(); t != nil {
 			t.content.focus()
@@ -261,6 +275,79 @@ func (s *sessionSidebar) setOpen(open bool) {
 	})
 	s.anim.Curve = fyne.AnimationEaseOut
 	s.anim.Start()
+}
+
+// watchMemory keeps the rows' memory figures fresh for as long as the drawer
+// is open: one read now, then one every drawerMemInterval. Nothing is read
+// while the drawer is closed.
+func (s *sessionSidebar) watchMemory() {
+	s.applyMemory(s.readMemory())
+	stop := make(chan struct{})
+	s.memStop = stop
+	go func() {
+		tick := time.NewTicker(drawerMemInterval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				mem := s.readMemory()
+				s.ui.do(func() {
+					select {
+					case <-stop: // closed meanwhile
+					default:
+						s.applyMemory(mem)
+					}
+				})
+			}
+		}
+	}()
+}
+
+// readMemory measures every running session: the memory held by the process
+// trees of its tabs. Sessions that can't be measured are left out. Safe from
+// any goroutine.
+func (s *sessionSidebar) readMemory() map[string]string {
+	u := s.ui
+	u.mu.Lock()
+	tabIDs := make(map[string][]string, len(u.views))
+	for _, v := range u.views {
+		ids := make([]string, 0, len(v.tabs))
+		for _, t := range v.tabs {
+			ids = append(ids, t.State.ID)
+		}
+		tabIDs[v.session.ID] = ids
+	}
+	u.mu.Unlock()
+
+	out := make(map[string]string, len(tabIDs))
+	for id, ids := range tabIDs {
+		if n, ok := u.app.TabsMemory(ids); ok {
+			out[id] = formatMemory(n)
+		}
+	}
+	return out
+}
+
+// applyMemory shows new figures, repainting only if one changed. UI goroutine.
+func (s *sessionSidebar) applyMemory(mem map[string]string) {
+	if maps.Equal(mem, s.mem) {
+		return
+	}
+	s.mem = mem
+	s.rebuild()
+}
+
+// formatMemory renders a byte count the way the rows show it: whole megabytes
+// below a gigabyte, one decimal of gigabytes above.
+func formatMemory(n int64) string {
+	const mb, gb = 1 << 20, 1 << 30
+	if n < gb {
+		return itoa(int(n/mb)) + " MB"
+	}
+	tenths := (n*10 + gb/2) / gb
+	return itoa(int(tenths/10)) + "." + itoa(int(tenths%10)) + " GB"
 }
 
 // setShown places the drawer at a point of its slide: 0 closed, 1 fully open.
@@ -316,7 +403,8 @@ func (u *UI) setSessionColor(id, name string) {
 	u.sidebar.reload()
 }
 
-// sessionItem is one drawer row: colour stripe, status dot, name, tab count.
+// sessionItem is one drawer row: colour stripe, status dot, name, the memory
+// its tabs hold (running sessions, where it can be measured) and tab count.
 // Click selects the session; right-click opens its menu.
 type sessionItem struct {
 	widget.BaseWidget
@@ -325,6 +413,7 @@ type sessionItem struct {
 	name     string
 	color    string
 	tabCount int
+	mem      string // "" when not running or not measurable
 	running  bool
 	current  bool
 	status   SessionStatus
@@ -402,8 +491,10 @@ func (it *sessionItem) CreateRenderer() fyne.WidgetRenderer {
 	}
 	r.count = canvas.NewText(itoa(it.tabCount), theme.Color(theme.ColorNameDisabled))
 	r.count.TextSize = theme.Size(theme.SizeNameCaptionText)
+	r.mem = canvas.NewText(it.mem, theme.Color(theme.ColorNameDisabled))
+	r.mem.TextSize = theme.Size(theme.SizeNameCaptionText)
 
-	r.objects = []fyne.CanvasObject{r.bg, r.stripe, r.dot, r.name, r.count}
+	r.objects = []fyne.CanvasObject{r.bg, r.stripe, r.dot, r.name, r.mem, r.count}
 	r.Refresh()
 	return r
 }
@@ -414,6 +505,7 @@ type sessionItemRenderer struct {
 	stripe  *canvas.Rectangle
 	dot     *canvas.Circle
 	name    *widget.Label
+	mem     *canvas.Text
 	count   *canvas.Text
 	objects []fyne.CanvasObject
 }
@@ -432,7 +524,18 @@ func (r *sessionItemRenderer) Layout(size fyne.Size) {
 	r.count.Resize(cm)
 	r.count.Move(fyne.NewPos(countX, (size.Height-cm.Height)/2))
 
-	nameW := countX - x
+	// The count column is as wide as two digits, so the memory figures line
+	// up down the list whatever each row's count is.
+	memRight := size.Width - sessionRowPadX - fyne.Max(cm.Width, sessionCountW) - sessionRowPadX
+	nameEnd := countX
+	if r.item.mem != "" {
+		mm := r.mem.MinSize()
+		r.mem.Resize(mm)
+		r.mem.Move(fyne.NewPos(memRight-mm.Width, (size.Height-mm.Height)/2))
+		nameEnd = memRight - mm.Width
+	}
+
+	nameW := nameEnd - x
 	if nameW < 0 {
 		nameW = 0
 	}

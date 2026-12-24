@@ -69,7 +69,7 @@ func TestScopeOOMKilled(t *testing.T) {
 				t.Fatal(err)
 			}
 			pid := cmd.Process.Pid
-			scope := isolateChild("test", pid)
+			scope := isolateChild("test", "tab-1/p2", pid)
 			if scope == "" {
 				_ = cmd.Process.Kill()
 				_ = cmd.Wait()
@@ -105,5 +105,43 @@ func TestScopeOOMKilled(t *testing.T) {
 				t.Fatalf("scopeOOMKilled = %v, want %v", got, tc.wantKill)
 			}
 		})
+	}
+}
+
+func TestTabsMemory(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	scope := isolateChild("test", "tab-mem/p2", cmd.Process.Pid)
+	if scope == "" {
+		t.Skip("systemd user manager refused a transient scope")
+	}
+	defer releaseScope(scope)
+
+	// A split pane ("tab-mem/p2") counts towards its tab; the move into the
+	// scope is asynchronous, so poll.
+	var n int64
+	var ok bool
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if n, ok = tabsMemory([]string{"other", "tab-mem"}); ok {
+			break
+		}
+	}
+	// The reading itself can be 0: memory a process touched before the move
+	// stays charged to the cgroup it came from.
+	if !ok || n < 0 {
+		t.Fatalf("tabsMemory = %d ok=%v, want a reading", n, ok)
+	}
+	if _, ok := tabsMemory([]string{"other"}); ok {
+		t.Error("a tab without a scope reported memory")
+	}
+	releaseScope(scope)
+	if _, ok := tabsMemory([]string{"tab-mem"}); ok {
+		t.Error("a released scope still reported memory")
 	}
 }
