@@ -120,8 +120,10 @@ func TestFindSDK(t *testing.T) {
 	}
 	_ = os.MkdirAll(home+"/.android/avd/pixel.avd", 0o755)
 	_ = os.WriteFile(home+"/.android/avd/pixel.avd/config.ini", []byte("hw.cpu.ncore = 2\nhw.ramSize=3072M\n"), 0o644)
-	if got := fmt.Sprint(sdk.boost("pixel", 10<<20, 16)); got != "[-memory 4096 -cores 4]" {
-		t.Errorf("boost = %s", got)
+	for freeGB, want := range map[int]string{10: "[-memory 6144 -cores 4]", 7: "[-memory 4096 -cores 4]"} {
+		if got := fmt.Sprint(sdk.boost("pixel", freeGB<<20, 16)); got != want {
+			t.Errorf("boost with %d GB free = %s, want %s", freeGB, got, want)
+		}
 	}
 	if got := sdk.boost("pixel", 5<<20, 4); len(got) > 0 {
 		t.Errorf("boost on a small computer = %v", got)
@@ -228,6 +230,9 @@ func TestRealEmulator(t *testing.T) {
 	save("before-tap")
 	act(Step{Action: "click", X: x, Y: y})
 	_, _, _ = s.Look()
+	// Short of memory, Android ends apps, and at worst the one under test.
+	short, _ := s.shell(context.Background(), "echo $(logcat -b events -d | grep -c am_low_memory) times low on memory, $(logcat -b events -d | grep -c am_proc_died) processes ended, $(grep MemTotal /proc/meminfo)")
+	t.Log(strings.TrimSpace(short))
 	if !strings.Contains(s.Status(), "SearchActivity") {
 		save("no-search")
 		out, _ := s.shell(context.Background(), "logcat -b events -v time -d | grep -E 'am_proc_died|am_kill|am_crash|am_anr|am_wtf|wm_finish|wm_destroy|wm_task_|wm_resume|wm_set_resumed|wm_relaunch|am_low|wm_stop|user_' | tail -60")

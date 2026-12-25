@@ -110,9 +110,10 @@ func listAVDs(dir string) []string {
 
 // boost gives an emulator set up with little memory or few cores more of them,
 // for this run, if the computer can spare it. Recent Android versions don't
-// hold up with 3 GB: they keep killing apps, the one under test included.
+// hold up with 3 GB: they keep killing apps, the one under test included. With
+// 4 GB that still happens now and then, right after starting.
 func (sdk androidSDK) boost(avd string, freeKB, cpus int) []string {
-	const ramMB, cores = 4096, 4
+	const cores = 4
 	conf := map[string]int{}
 	data, _ := os.ReadFile(filepath.Join(sdk.avds, avd+".avd", "config.ini"))
 	for _, line := range strings.Split(string(data), "\n") {
@@ -124,8 +125,11 @@ func (sdk androidSDK) boost(avd string, freeKB, cpus int) []string {
 		}
 	}
 	var args []string
-	if ram := conf["hw.ramSize"]; ram > 0 && ram < ramMB && freeKB/1024 > ramMB+2048 {
-		args = append(args, "-memory", strconv.Itoa(ramMB))
+	for _, ramMB := range []int{6144, 4096} {
+		if ram := conf["hw.ramSize"]; ram > 0 && ram < ramMB && freeKB/1024 > ramMB+2048 {
+			args = append(args, "-memory", strconv.Itoa(ramMB))
+			break
+		}
 	}
 	if n := conf["hw.cpu.ncore"]; n > 0 && n < cores && cpus >= 2*cores {
 		args = append(args, "-cores", strconv.Itoa(cores))

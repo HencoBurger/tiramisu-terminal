@@ -176,7 +176,7 @@ app-debug.apk, start it, and check the sign-up form"*.
   reach a server are not undone.
 - Phones and emulators you started yourself are never touched.
 - Starting takes 30–60 seconds; running the app again after that is quick. It
-  needs about 4 GB of free memory.
+  needs about 4 GB of free memory, and uses 6 GB if there is plenty.
 - The stage asks for the graphics card (`-gpu host`). On Linux the emulator often
   falls back to the CPU by itself, which is slow; the same flag helps emulators
   you start by hand.
