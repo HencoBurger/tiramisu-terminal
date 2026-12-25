@@ -56,7 +56,7 @@ func TestStageOverMCP(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stage_look","arguments":{}}}`)
-	if n := len(r[2]["tools"].([]any)); n != 6 {
+	if n := len(r[2]["tools"].([]any)); n != 7 {
 		t.Fatalf("%d tools", n)
 	}
 	if r[3]["isError"] != true {

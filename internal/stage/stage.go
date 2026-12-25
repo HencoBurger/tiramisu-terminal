@@ -163,9 +163,13 @@ type Step struct {
 	DX     int    `json:"dx"`     // wheel notches, right is positive
 	DY     int    `json:"dy"`     // wheel notches, down is positive
 	Text   string `json:"text"`
-	Keys   string `json:"keys"` // a chord such as "ctrl+shift+t"
-	URL    string `json:"url"`  // goto
-	MS     int    `json:"ms"`   // wait; click: how long to hold it
+	// Secret names what to type instead of Text. Filling that in is up to the
+	// caller, which also sets Private.
+	Secret  string   `json:"secret"`
+	Private *Private `json:"-"`
+	Keys    string   `json:"keys"` // a chord such as "ctrl+shift+t"
+	URL     string   `json:"url"`  // goto
+	MS      int      `json:"ms"`   // wait; click: how long to hold it
 }
 
 // check rejects a step before any step of its batch has run.

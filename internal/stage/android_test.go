@@ -246,6 +246,23 @@ func TestRealEmulator(t *testing.T) {
 	lap("typed")
 	save("typed")
 
+	// A secret arrives whole and doesn't stay on the clipboard.
+	const secret = "Kw-Horse_7&x!teh Pass"
+	act(Step{Action: "key", Keys: "ctrl+a"}, Step{Action: "type", Text: secret, Private: &Private{Password: true}})
+	s.LetGo()
+	elements(`"` + secret + `"`)
+	save("secret")
+	act(Step{Action: "key", Keys: "ctrl+a"}, Step{Action: "key", Keys: "backspace"})
+	if _, err := s.shell(ctx, "input keyevent KEYCODE_PASTE"); err != nil {
+		t.Error(err)
+	}
+	time.Sleep(time.Second)
+	if out, err := s.Elements(); err != nil || strings.Contains(out, "Horse") {
+		t.Errorf("the secret can still be pasted (%v):\n%s", err, out)
+	}
+	act(Step{Action: "type", Text: "é☃1234"})
+	lap("secret")
+
 	// The user takes over: live keys, their clipboard, then a finger.
 	input := func(ins ...Input) {
 		t.Helper()

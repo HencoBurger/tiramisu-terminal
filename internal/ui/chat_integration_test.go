@@ -23,6 +23,7 @@ func TestOllamaChatEndToEnd(t *testing.T) {
 
 	t.Setenv("HOME", t.TempDir())
 	a := app.NewApp()
+	a.KeepSecretsInMemory()
 	app.Startup(a, context.Background())
 
 	st := &TabState{

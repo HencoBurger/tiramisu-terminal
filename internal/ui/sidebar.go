@@ -457,6 +457,7 @@ func (it *sessionItem) TappedSecondary(e *fyne.PointEvent) {
 	items = append(items,
 		fyne.NewMenuItemSeparator(),
 		colourItem,
+		fyne.NewMenuItem("Secrets…", func() { u.showSecrets(id, name) }),
 		fyne.NewMenuItem("Rename…", func() { u.promptRenameSession(id, name, nil) }),
 		fyne.NewMenuItem("Delete…", func() { u.confirmDeleteSession(id, name) }),
 	)

@@ -113,6 +113,7 @@ func newShellForTest(t *testing.T, names ...string) (*UI, map[string]string) {
 	win.Resize(fyne.NewSize(1100, 640))
 
 	a := app.NewApp()
+	a.KeepSecretsInMemory()
 	ids := map[string]string{}
 	for _, n := range names {
 		ws, err := a.CreateWindowSession(n, "")

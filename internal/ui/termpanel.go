@@ -536,6 +536,7 @@ func (p *termPane) boot(cols, rows int) {
 	}
 	// Lets `tiramisu mcp`, run by the Claude CLI in here, reach this window.
 	extraEnv = append(extraEnv, t.ui.app.StageEnv(p.id)...)
+	extraEnv = append(extraEnv, t.ui.app.SecretEnv(t.ui.sessionOf(p.id), true)...)
 	debugf("term %s boot cols=%d rows=%d argv=%v", p.id, cols, rows, argv)
 	if err := t.ui.app.TerminalStartCmd(p.id, cols, rows, t.tab.WorkDir, argv, extraEnv); err != nil {
 		p.writeDisplay([]byte("\r\n\x1b[31mfailed to start shell: " + err.Error() + "\x1b[0m\r\n"))

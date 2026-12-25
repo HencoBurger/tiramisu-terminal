@@ -15,6 +15,7 @@ import (
 func TestScrollbackRoundTrip(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	a := app.NewApp()
+	a.KeepSecretsInMemory()
 	u := &UI{app: a, sessionView: &sessionView{}}
 
 	st := &TabState{ID: "tab-scrollback-test", Type: "terminal"}

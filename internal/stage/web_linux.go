@@ -496,8 +496,56 @@ func (s *web) Act(ctx context.Context, steps []Step) error {
 			addr, _ := webURL(st.URL)
 			return s.navigate(ctx, addr)
 		}
+		if st.Private != nil {
+			if err := s.checkPrivate(ctx, st.Private); err != nil {
+				return err
+			}
+		}
 		return s.screen.do(st, ctx.Done())
 	})
+}
+
+// checkPrivate makes sure that a secret goes where it belongs. It asks in a
+// world of its own, where the page's scripts can't meddle with the answer.
+func (s *web) checkPrivate(ctx context.Context, p *Private) error {
+	if d := s.dialog(); d != "" {
+		return errors.New("the page is showing a dialog, answer that first")
+	}
+	page := s.front(ctx)
+	if page == nil {
+		return errors.New("no page is open")
+	}
+	var tree struct {
+		Tree struct {
+			Frame struct {
+				ID string `json:"id"`
+			} `json:"frame"`
+		} `json:"frameTree"`
+	}
+	var world struct {
+		ID int `json:"executionContextId"`
+	}
+	var res struct {
+		Result struct {
+			Value focusedField `json:"value"`
+		} `json:"result"`
+		Exception *cdpException `json:"exceptionDetails"`
+	}
+	err := s.cdp.call(ctx, page.session, "Page.getFrameTree", nil, &tree)
+	if err == nil {
+		err = s.cdp.call(ctx, page.session, "Page.createIsolatedWorld", object{"frameId": tree.Tree.Frame.ID}, &world)
+	}
+	if err == nil {
+		err = s.cdp.call(ctx, page.session, "Runtime.evaluate",
+			object{"expression": focusedFieldJS, "contextId": world.ID, "returnByValue": true}, &res)
+	}
+	if err == nil && res.Exception != nil {
+		err = errors.New(res.Exception.String())
+	}
+	if err != nil {
+		return fmt.Errorf("the page couldn't be checked, so the secret wasn't typed: %w", err)
+	}
+	return p.check(res.Result.Value)
 }
 
 func (s *web) Status() string {

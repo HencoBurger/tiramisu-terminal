@@ -102,8 +102,16 @@ func (u *UI) confirmDeleteSession(id, name string) {
 			if v := u.viewFor(id); v != nil {
 				u.stopSession(v)
 			}
-			_ = u.app.DeleteWindowSession(id)
-			u.sidebar.reload()
+			// The keyring may have to ask the user to unlock it.
+			go func() {
+				err := u.app.DeleteWindowSession(id)
+				u.do(func() {
+					u.sidebar.reload()
+					if err != nil {
+						dialog.ShowError(err, u.win)
+					}
+				})
+			}()
 		}, u.win).Show()
 }
 

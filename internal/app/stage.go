@@ -134,11 +134,19 @@ func (a *App) stageCall(ctx context.Context, req stage.Request) (stage.Reply, er
 		rep.Text = news + rep.Text
 		return rep, err
 	}
+	if req.Tool == "stage_secrets" {
+		text, err := a.listSecrets(req.Owner)
+		return stage.Reply{Text: text}, err
+	}
 	turn, err := a.claudesTurn(req.Owner)
 	if err != nil {
 		return stage.Reply{}, err
 	}
 	rep, err := a.stageTool(turn, req)
+	rep.Text = a.hideSecrets(req.Owner, rep.Text)
+	if err != nil {
+		err = errors.New(a.hideSecrets(req.Owner, err.Error()))
+	}
 	if turn.Err() != nil {
 		// Whatever was seen may be the user's doing.
 		return stage.Reply{}, fmt.Errorf("%w. What you were doing was cut short", errStageTaken)
@@ -194,7 +202,15 @@ func (a *App) stageTool(turn context.Context, req stage.Request) (stage.Reply, e
 		if err := json.Unmarshal(req.Args, &args); err != nil {
 			return stage.Reply{}, err
 		}
-		if err := s.Act(turn, args.Steps); err != nil {
+		private, err := a.fillSecrets(req.Owner, args.Steps)
+		if err != nil {
+			return stage.Reply{}, err
+		}
+		err = s.Act(turn, args.Steps)
+		if private {
+			s.LetGo() // it may have gone by way of the clipboard
+		}
+		if err != nil {
 			return stage.Reply{}, err
 		}
 		return stageView(s, image.Rectangle{})
@@ -280,6 +296,11 @@ func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 	defer h.ending.Done()
 
 	own := old
+	session, _, err := a.ownerSecrets(req.Owner)
+	if err != nil {
+		log.Printf("[secrets] %v", err) // the app may well do without
+	}
+	req.Env = append(req.Env, a.SecretEnv(session, false)...)
 	opts := stage.Options{
 		Command: args.Command, URL: args.URL, Dark: args.Dark, WorkDir: args.Cwd, Env: req.Env,
 		Width: args.Width, Height: args.Height, AVD: args.Android, Keep: args.Keep,

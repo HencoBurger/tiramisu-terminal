@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -150,6 +152,11 @@ type App struct {
 	// OpenDirDialog is the host UI's directory picker, injected by each entry
 	// point (Wails runtime dialog / Fyne dialog). May be nil in headless use.
 	OpenDirDialog func() (string, error)
+	// SessionOf returns the id of the window session a terminal pane is in, or
+	// "". The host UI sets it; it is called from any goroutine.
+	SessionOf func(owner string) string
+
+	secrets sessionSecrets
 
 	sessions         map[string]*ClaudeSession
 	sessMu           sync.RWMutex
@@ -645,7 +652,13 @@ func (a *App) DeleteWindowSession(id string) error {
 	if err != nil {
 		return err
 	}
-	return os.Remove(filepath.Join(dir, id+".json"))
+	if err := os.Remove(filepath.Join(dir, id+".json")); err != nil {
+		return err
+	}
+	if err := a.SetSessionSecrets(id, nil); err != nil && !errors.Is(err, errNoKeyring) {
+		return fmt.Errorf("the session is deleted, but its secrets are still in your keyring: %w", err)
+	}
+	return nil
 }
 
 func (a *App) GetEffectiveConfig() EffectiveConfig {

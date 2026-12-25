@@ -147,6 +147,36 @@ to Claude** when you are done.
 - Click the picture to give it the keyboard. It then gets every shortcut, so use
   the mouse to go to another tab. On a phone, Esc is Back and Home is Home.
 
+### Logins and keys
+
+Right-click a session in the sidebar and choose *Secrets…* to store logins and
+keys with it. They are kept in the system keyring (GNOME Keyring, KWallet, …),
+not in Tiramisu's own files, and are deleted with the session.
+
+Claude gets their names and usernames (`stage_secrets`). To sign in, it names the
+secret and Tiramisu types the value. On web pages that only works
+
+- on the website you gave, or on this computer if you gave none,
+- over https, unless you put `http://` in front of the website,
+- for the password of a login, in a password field.
+
+In desktop and Android apps there is no such check: a password typed into a
+field that shows its text can be seen in Claude's next screenshot.
+
+A secret can also be passed as an environment variable:
+
+- *To the app on the stage*: for an API key your dev server needs. If the app
+  prints it, Tiramisu replaces it in what Claude reads.
+- *To the app and the terminals*: also for the Claude CLI and what it runs, so
+  **Claude can read it**. It applies to terminals opened afterwards.
+
+A login is passed as two variables: `NAME` holds the password and
+`NAME_USERNAME` the username.
+
+This keeps values out of Claude's conversation in normal use. It isn't a wall:
+Claude can change the app under test, and that app does get the value. Use test
+accounts and test keys, not your own.
+
 ### Web apps
 
 The same tools open a web page in Chrome (Chromium, Edge and Brave work too). For

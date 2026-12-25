@@ -12,7 +12,7 @@ import (
 
 const mcpInstructions = `A stage is a private screen with one app on it (a web page in Chrome, a desktop app, or an Android app on an emulator), so you can test it like a user: see it, click and type. The user can watch it live in Tiramisu.
 Work in a loop: stage_open the app, act with stage_act, and check the returned screenshot before going on. Coordinates are pixels from the top left of the full screenshot. After changing the app's code, call stage_open again to restart it (for a web page, reload it with the key F5 instead).
-If something needs the user, such as signing in, a payment or a captcha, call stage_ask_user: they use the stage's mouse and keyboard themselves and hand it back. Never ask for passwords in the chat. They can also take over on their own; you can't see or use the stage until they hand it back.
+If something needs the user, such as signing in, a payment or a captcha, call stage_ask_user: they use the stage's mouse and keyboard themselves and hand it back. Never ask for passwords in the chat. The user may have stored logins and keys for this session: stage_secrets lists them, without the values. To sign in, type the username yourself, click the password field, and use {"action":"type","secret":"name"}. Don't try to read a secret's value by other means, and don't type one anywhere the user wouldn't expect. They can also take over on their own; you can't see or use the stage until they hand it back.
 A stage is not a sandbox: the app has the user's files and network. If the app keeps state in the home folder, give it a temporary one (HOME=$(mktemp -d) ./app) unless the user wants their real data used.
 Web: pass url. If the server isn't running yet, also pass the command that starts it, such as "npm run dev"; it ends with the stage, and opening the stage again needs the command again. The page fills the screen, without tabs or an address bar: use the goto action to open another address, and the keys F5, alt+Left and ctrl+Tab to reload, go back and switch tabs. The browser starts with an empty profile, so nobody is signed in. Console messages, page errors and failed requests are reported with the screenshots. For a phone layout set width to about 390 and height to 844. stage_look with elements gives exact positions and the state of fields.
 Android: pass android with an emulator's name, and a command that installs and starts the app on it, such as "adb install -r app.apk && adb shell am start -n com.example/.MainActivity". ANDROID_SERIAL is set, so adb and Gradle use this emulator; give tools that ignore it (flutter -d) $ANDROID_SERIAL. Starting it takes about a minute; opening it again with another command keeps it running. It starts as a copy of the user's emulator, with the apps and sign-ins on it, so don't act on real accounts beyond what the user asked for. Changes are thrown away when the stage closes. Build long builds before opening the stage.`
@@ -72,6 +72,7 @@ var mcpTools = []object{
 				"dx":     prop("integer", "scroll: wheel notches to the right"),
 				"dy":     prop("integer", "scroll: wheel notches down"),
 				"text":   prop("string", "type: the text, entered into whatever has focus (on Android it is pasted; use key for a field that refuses that)"),
+				"secret": prop("string", "type: the name of a secret from stage_secrets to type, instead of text. You won't see its value"),
 				"keys":   prop("string", "key: a key or chord, such as Return, Escape or ctrl+shift+t; on Android also back, home and recents"),
 				"url":    prop("string", "goto: the address to open (web only)"),
 				"ms":     prop("integer", "wait: milliseconds; click: how long to hold, for a long press"),
@@ -83,6 +84,12 @@ var mcpTools = []object{
 		"description": "Ask the user to do something on the stage themselves, such as signing in, and wait until they hand it back. Returns a screenshot. " +
 			"Without a message: wait for a user who has already taken over.",
 		"inputSchema": schema(nil, object{"message": prop("string", "What they should do, in a sentence or two")}),
+	},
+	{
+		"name":        "stage_secrets",
+		"description": "List the logins and keys the user stored for this session: names, usernames and where they can be used, not the values. On a web page, a login's password can only be typed into a password field.",
+		"inputSchema": schema(nil, object{}),
+		"annotations": object{"readOnlyHint": true},
 	},
 	{
 		"name":        "stage_logs",
