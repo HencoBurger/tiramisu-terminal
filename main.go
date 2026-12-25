@@ -7,13 +7,18 @@ package main
 import (
 	"context"
 	_ "embed"
+	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"sync"
+	"syscall"
 
 	"fyne.io/fyne/v2"
 	fyneapp "fyne.io/fyne/v2/app"
 
 	"tiramisu/internal/app"
+	"tiramisu/internal/stage"
 	"tiramisu/internal/ui"
 )
 
@@ -25,6 +30,16 @@ import (
 var appIcon []byte
 
 func main() {
+	// The MCP server the Claude CLI starts. Before anything else: it must not
+	// truncate the running window's log, and stdout carries the protocol.
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		if err := stage.ServeMCP(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "tiramisu mcp:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	f, err := os.OpenFile("tiramisu-fyne.log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err == nil {
 		log.SetOutput(f)
@@ -43,9 +58,20 @@ func main() {
 	win.Resize(fyne.NewSize(1400, 900))
 
 	u := ui.New(fa, win, a)
+	var once sync.Once
+	shutdown := func() { once.Do(u.Shutdown) }
 	win.SetCloseIntercept(func() {
-		u.Shutdown()
+		shutdown()
 		win.Close()
 	})
+	// Fyne ends its loop on SIGINT and SIGTERM without closing the window; a
+	// hangup is made to do the same.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() {
+		<-hup
+		fyne.Do(fa.Quit)
+	}()
 	u.Start()
+	shutdown() // the loop ended some other way than closing the window
 }

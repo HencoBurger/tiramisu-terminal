@@ -161,6 +161,7 @@ type App struct {
 	askMu            sync.Mutex
 	terminals        map[string]*PTYSession
 	termMu           sync.RWMutex
+	stages           stageHost // see stage.go
 	globalConfig     GlobalConfig
 	globalConfigPath string
 	// configMu guards globalConfig writes from agent goroutines (the trust
@@ -339,6 +340,8 @@ func (a *App) shutdown(ctx context.Context) {
 			log.Printf("error closing terminal %s: %v", t.id, err)
 		}
 	}
+
+	a.closeStages()
 
 	a.watcherMu.Lock()
 	if a.watcher != nil {

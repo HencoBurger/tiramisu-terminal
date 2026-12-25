@@ -146,6 +146,8 @@ func (it *tabItem) typeGlyph() string {
 		return "❯ "
 	case "ide":
 		return "✎ "
+	case "stage":
+		return "▣ "
 	default:
 		return "" // chat: no glyph
 	}

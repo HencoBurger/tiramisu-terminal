@@ -15,3 +15,5 @@ func isolateSelf() {}
 func scopeOOMKilled(scope string, ps *os.ProcessState) bool { return false }
 
 func releaseScope(scope string) {}
+
+func killScope(scope string) {}

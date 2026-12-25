@@ -1,0 +1,325 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"tiramisu/internal/stage"
+)
+
+// Stages: private screens the Claude CLI in a terminal opens apps on, to test
+// them (see package stage). `tiramisu mcp`, started by the CLI, forwards its
+// tool calls to this process over a unix socket, and the stages live here so
+// the window can show them and clean them up.
+
+// stageHost holds the socket and one stage per terminal pane.
+type stageHost struct {
+	mu       sync.Mutex
+	listener net.Listener
+	dir      string // private directory holding the socket
+	failed   bool   // the socket couldn't be made: don't retry per terminal
+	closing  bool
+	open     map[string]*ownedStage
+	// opening serializes stage_open per owner; a close cancels one under way.
+	opening map[string]context.CancelFunc
+	ending  sync.WaitGroup // stages being torn down
+}
+
+type ownedStage struct {
+	*stage.Stage
+	scopes []string
+}
+
+// StageEnv returns the environment that lets a terminal's programs reach this
+// window's stages, starting the socket on first use. Empty if that fails.
+func (a *App) StageEnv(owner string) []string {
+	h := &a.stages
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.listener == nil {
+		if h.failed || h.closing {
+			return nil
+		}
+		if err := h.listen(a); err != nil {
+			log.Printf("[stage] no socket, stages are off: %v", err)
+			h.failed = true
+			return nil
+		}
+	}
+	return []string{
+		stage.SockEnv + "=" + h.listener.Addr().String(),
+		stage.OwnerEnv + "=" + owner,
+	}
+}
+
+// listen is called with h.mu held.
+func (h *stageHost) listen(a *App) error {
+	// The directory is private to the user, which is what guards the socket.
+	dir, err := os.MkdirTemp(os.Getenv("XDG_RUNTIME_DIR"), "tiramisu-")
+	if err != nil {
+		if dir, err = os.MkdirTemp("", "tiramisu-"); err != nil {
+			return err
+		}
+	}
+	l, err := net.Listen("unix", filepath.Join(dir, "stage.sock"))
+	if err != nil {
+		os.RemoveAll(dir)
+		return err
+	}
+	h.listener, h.dir = l, dir
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go a.serveStageCall(conn)
+		}
+	}()
+	return nil
+}
+
+func (a *App) serveStageCall(conn net.Conn) {
+	defer conn.Close()
+	var req stage.Request
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := json.NewDecoder(conn).Decode(&req); err != nil {
+		return
+	}
+	rep, err := a.stageCall(req)
+	if err != nil {
+		rep = stage.Reply{Error: err.Error()}
+	}
+	_ = json.NewEncoder(conn).Encode(rep)
+}
+
+func (a *App) stageCall(req stage.Request) (stage.Reply, error) {
+	if len(req.Args) == 0 {
+		req.Args = json.RawMessage("{}")
+	}
+	if req.Tool == "stage_open" {
+		return a.stageOpen(req)
+	}
+	if req.Tool == "stage_close" {
+		a.StageClose(req.Owner)
+		return stage.Reply{Text: "The stage is closed."}, nil
+	}
+	s := a.Stage(req.Owner)
+	if s == nil {
+		return stage.Reply{}, errors.New("no stage is open: call stage_open first")
+	}
+	switch req.Tool {
+	case "stage_look":
+		var args struct {
+			Region []int `json:"region"`
+		}
+		if err := json.Unmarshal(req.Args, &args); err != nil {
+			return stage.Reply{}, err
+		}
+		var region image.Rectangle
+		if args.Region != nil {
+			r := args.Region
+			if len(r) != 4 || r[2] <= 0 || r[3] <= 0 {
+				return stage.Reply{}, errors.New("region is [x, y, width, height]")
+			}
+			region = image.Rect(r[0], r[1], r[0]+r[2], r[1]+r[3])
+		}
+		return stageView(s, region)
+	case "stage_act":
+		var args struct {
+			Steps []stage.Step `json:"steps"`
+		}
+		if err := json.Unmarshal(req.Args, &args); err != nil {
+			return stage.Reply{}, err
+		}
+		if err := s.Act(args.Steps); err != nil {
+			return stage.Reply{}, err
+		}
+		return stageView(s, image.Rectangle{})
+	case "stage_logs":
+		args := struct {
+			Lines int `json:"lines"`
+		}{100}
+		if err := json.Unmarshal(req.Args, &args); err != nil {
+			return stage.Reply{}, err
+		}
+		out := s.Logs(max(1, min(args.Lines, 1000)))
+		if out == "" {
+			out = "(no output)"
+		}
+		return stage.Reply{Text: s.Status() + "\n\n" + out}, nil
+	}
+	return stage.Reply{}, fmt.Errorf("unknown tool %q", req.Tool)
+}
+
+// stageView is a screenshot plus what a screenshot doesn't show.
+func stageView(s *stage.Stage, region image.Rectangle) (stage.Reply, error) {
+	f, settled, err := s.Look()
+	if err != nil {
+		return stage.Reply{}, err
+	}
+	png, err := f.PNG(region)
+	if err != nil {
+		return stage.Reply{}, err
+	}
+	text := s.Status()
+	if !settled {
+		text += "\nThe screen was still changing when this was taken."
+	}
+	if out := s.NewLogs(15); out != "" {
+		if len(out) > 3000 {
+			out = "…" + out[len(out)-3000:]
+		}
+		text += "\nNew output from the app:\n" + out
+	}
+	return stage.Reply{Text: text, PNG: png}, nil
+}
+
+func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
+	var args struct {
+		Command string `json:"command"`
+		Cwd     string `json:"cwd"`
+		Width   int    `json:"width"`
+		Height  int    `json:"height"`
+		Timeout int    `json:"timeout_seconds"`
+	}
+	if err := json.Unmarshal(req.Args, &args); err != nil {
+		return stage.Reply{}, err
+	}
+	if args.Cwd == "" {
+		args.Cwd = req.Dir
+	} else if !filepath.IsAbs(args.Cwd) {
+		args.Cwd = filepath.Join(req.Dir, args.Cwd)
+	}
+
+	h := &a.stages
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.mu.Lock()
+	if h.closing {
+		h.mu.Unlock()
+		return stage.Reply{}, errors.New("Tiramisu is closing")
+	}
+	if h.opening[req.Owner] != nil {
+		h.mu.Unlock()
+		return stage.Reply{}, errors.New("a stage is already being opened")
+	}
+	if h.opening == nil {
+		h.opening, h.open = map[string]context.CancelFunc{}, map[string]*ownedStage{}
+	}
+	h.opening[req.Owner] = cancel
+	h.ending.Add(1) // shutdown waits for this open to finish or unwind
+	old := h.open[req.Owner]
+	h.mu.Unlock()
+	defer h.ending.Done()
+
+	if old != nil {
+		old.Close()
+	}
+	var scopes []string
+	s, err := stage.Open(ctx, stage.Options{
+		Command: args.Command, WorkDir: args.Cwd, Env: req.Env,
+		Width: args.Width, Height: args.Height,
+		Timeout: time.Duration(args.Timeout) * time.Second,
+		OnProcess: func(pid int) {
+			if sc := isolateChild("stage", req.Owner, pid); sc != "" {
+				scopes = append(scopes, sc)
+			}
+		},
+	})
+	h.mu.Lock()
+	delete(h.opening, req.Owner)
+	aborted := ctx.Err() != nil
+	if err == nil && !aborted {
+		own := &ownedStage{s, scopes}
+		h.open[req.Owner] = own
+		h.ending.Add(1)
+		go a.reapStage(req.Owner, own)
+	}
+	h.mu.Unlock()
+	if err != nil || aborted {
+		if s != nil {
+			s.Close()
+		}
+		releaseStageScopes(scopes)
+		if err == nil {
+			err = errors.New("the stage was closed while it was opening")
+		}
+		return stage.Reply{}, err
+	}
+	a.safeEmit("stage:opened", req.Owner)
+	return stageView(s, image.Rectangle{})
+}
+
+// reapStage tidies up after a stage, whatever ended it.
+func (a *App) reapStage(owner string, s *ownedStage) {
+	h := &a.stages
+	defer h.ending.Done()
+	<-s.Done()
+	h.mu.Lock()
+	if h.open[owner] == s {
+		delete(h.open, owner)
+	}
+	h.mu.Unlock()
+	releaseStageScopes(s.scopes)
+}
+
+func releaseStageScopes(scopes []string) {
+	for _, sc := range scopes {
+		killScope(sc)
+		releaseScope(sc)
+	}
+}
+
+// Stage returns the stage a terminal has open, or nil.
+func (a *App) Stage(owner string) *stage.Stage {
+	a.stages.mu.Lock()
+	defer a.stages.mu.Unlock()
+	if s := a.stages.open[owner]; s != nil {
+		return s.Stage
+	}
+	return nil
+}
+
+// StageClose ends a terminal's stage, if it has one, without waiting for it.
+func (a *App) StageClose(owner string) {
+	h := &a.stages
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cancel := h.opening[owner]; cancel != nil {
+		cancel()
+	}
+	if s := h.open[owner]; s != nil {
+		delete(h.open, owner)
+		go s.Close() // reapStage does the rest
+	}
+}
+
+// closeStages ends every stage and waits until they are gone.
+func (a *App) closeStages() {
+	h := &a.stages
+	h.mu.Lock()
+	h.closing = true
+	if h.listener != nil {
+		h.listener.Close()
+		os.RemoveAll(h.dir)
+	}
+	for _, cancel := range h.opening {
+		cancel()
+	}
+	for owner, s := range h.open {
+		delete(h.open, owner)
+		go s.Close()
+	}
+	h.mu.Unlock()
+	h.ending.Wait()
+}

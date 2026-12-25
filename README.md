@@ -22,6 +22,7 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 - **Stop a tab without closing it** — right-click a tab → Stop ends its processes and frees their memory but keeps the tab; Start brings it back (a terminal with its scrollback or resumed Claude session). Stopped tabs stay stopped across restarts
 - **Quiet tabs are dimmed** — a terminal sitting at its prompt, or a stopped tab, is drawn greyed so the tabs in use stand out
 - **Session drawer** — every named session in a drawer that slides over the side of the window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped; running sessions show the memory their tabs hold (Linux with systemd)
+- **Stages** — Claude can open a desktop app on a private virtual screen, see it, click and type in it, while you watch live in a tab next to its terminal (Linux; see [Stages](#stages-let-claude-test-your-app))
 - **Permission modes, model selection, profiles, themes** — configurable globally and per session
 
 ## Tech Stack
@@ -100,6 +101,36 @@ with one tab of that type. `TIRAMISU_DEV_WORKDIR` sets its working directory and
 ```bash
 TIRAMISU_DEV_TAB=ide TIRAMISU_DEV_WORKDIR="$PWD" TIRAMISU_DEBUG=1 go run .
 ```
+
+## Stages: let Claude test your app
+
+A stage is a virtual screen of its own with one app on it. The Claude CLI in a
+terminal tab gets tools to open an app there, take screenshots, use the mouse
+and keyboard, and read the app's output — without touching your desktop, mouse
+or keyboard. A read-only **Stage** tab next to the terminal shows it live.
+
+Setup, once:
+
+```bash
+sudo apt install xvfb
+claude mcp add --scope user tiramisu -- /full/path/to/tiramisu mcp
+```
+
+If you use several Claude accounts, run the second command once for each, with
+its `CLAUDE_CONFIG_DIR`. Then open a **new** terminal tab, start `claude`, and
+ask it to test your app, for example: *"open the app with `./myapp` on the stage
+and check that the save dialog works"*. Outside Tiramisu the server offers no
+tools, so registering it for every project is harmless.
+
+Good to know:
+
+- Closing the Stage tab, its **Stop** button, or closing the terminal ends the app.
+- **It is not a sandbox.** The app runs as you, with your files and network. Ask
+  for a temporary home folder (`HOME=$(mktemp -d) ./myapp`) to keep it away from
+  your real data.
+- Apps must run on X11 (most do; Wayland-only ones don't) and draw with software
+  OpenGL. They get a D-Bus session of their own, so they can't reach your
+  desktop's keyring or an already running copy of themselves.
 
 ## Desktop integration (Ubuntu / GNOME icon & launcher)
 

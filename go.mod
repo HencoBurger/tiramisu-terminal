@@ -12,6 +12,7 @@ require (
 	github.com/fyne-io/terminal v0.0.0-20260618170948-86c23cc49e34
 	github.com/godbus/dbus/v5 v5.1.0
 	github.com/google/uuid v1.6.0
+	github.com/jezek/xgb v1.3.1
 	github.com/neovim/go-client v1.2.1
 	golang.org/x/image v0.24.0
 )

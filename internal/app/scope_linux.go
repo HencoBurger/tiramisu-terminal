@@ -280,6 +280,19 @@ func scopeResult(mgr dbus.BusObject, scope string) (result, state string, err er
 	return result, state, err
 }
 
+// killScope ends whatever is still running in a scope.
+func killScope(scope string) {
+	mgr, ok := scopeManager()
+	if scope == "" || !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), scopeCallTimeout)
+	defer cancel()
+	// Errors are expected: a scope with nothing left in it is already gone.
+	_ = mgr.CallWithContext(ctx, "org.freedesktop.systemd1.Manager.KillUnit", 0,
+		scope, "all", int32(syscall.SIGKILL)).Err
+}
+
 // releaseScope forgets a finished tab scope. A scope that ended in failure
 // (oom-kill) stays loaded so its result can be read; this lets systemd drop it.
 func releaseScope(scope string) {

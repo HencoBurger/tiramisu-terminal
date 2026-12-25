@@ -11,7 +11,8 @@ import (
 // ConvMode mirrors the frontend ConvMode ('build' | 'plan' | 'brainstorm').
 type ConvMode = string
 
-// TabType mirrors the frontend TabType ('chat' | 'terminal' | 'ide').
+// TabType mirrors the frontend TabType ('chat' | 'terminal' | 'ide'),
+// plus "stage": the live view of a terminal's stage (see stagepanel.go).
 type TabType = string
 
 // ToolUse is one tool invocation within an assistant message.
@@ -81,6 +82,9 @@ type TabState struct {
 	// IDE tabs.
 	OpenFiles  []string
 	ActiveFile string
+
+	// Stage tabs (never saved): the terminal whose stage this tab shows.
+	StageOwner string
 
 	// Terminal tabs (transient — never persisted).
 	InitialCommand string

@@ -111,6 +111,13 @@ func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
 			}
 		}
 	}))
+	u.unsub = append(u.unsub, a.Bus.Subscribe("stage:opened", func(args []any) {
+		if len(args) == 1 {
+			if owner, ok := args[0].(string); ok {
+				u.do(func() { u.showStageTab(owner) })
+			}
+		}
+	}))
 	return u
 }
 
@@ -406,6 +413,8 @@ func (u *UI) buildContent(st *TabState) TabContent {
 		return newTerminalPanel(u, st)
 	case "ide":
 		return newIDEPanel(u, st)
+	case "stage":
+		return newStagePanel(u, st)
 	default:
 		return newChatPanel(u, st)
 	}
@@ -739,6 +748,9 @@ func (u *UI) flushSave() {
 	for _, s := range snaps {
 		configs := make([]app.TabConfig, 0, len(s.tabs))
 		for _, t := range s.tabs {
+			if t.State.Type == "stage" {
+				continue // its app doesn't outlive the window
+			}
 			t.content.persistState()
 			configs = append(configs, t.State.toConfig())
 		}

@@ -1,0 +1,200 @@
+package stage
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"sync"
+)
+
+const mcpInstructions = `A stage is a private virtual screen that runs one desktop app, so you can test it like a user: see it, click and type. The user can watch it live in Tiramisu.
+Work in a loop: stage_open the app, act with stage_act, and check the returned screenshot before going on. Coordinates are pixels from the top left of the full screenshot. After changing the app's code, call stage_open again to restart it.
+A stage is not a sandbox: the app has the user's files and network. If the app keeps state in the home folder, give it a temporary one (HOME=$(mktemp -d) ./app) unless the user wants their real data used.`
+
+type object = map[string]any
+
+func prop(typ, desc string) object { return object{"type": typ, "description": desc} }
+
+func schema(required []string, props object) object {
+	s := object{"type": "object", "properties": props}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
+var mcpTools = []object{
+	{
+		"name": "stage_open",
+		"description": "Start a desktop app on this terminal's stage and return a screenshot. " +
+			"Replaces the app already there. Works with apps that run on X11.",
+		"inputSchema": schema([]string{"command"}, object{
+			"command":         prop("string", "Shell command that starts the app, in the foreground"),
+			"cwd":             prop("string", "Directory to run it in (default: the current one)"),
+			"width":           prop("integer", "Screen width, 320-1920 (default 1280)"),
+			"height":          prop("integer", "Screen height, 320-1200 (default 800)"),
+			"timeout_seconds": prop("integer", "How long to wait for the first window (default 30, max 300); raise it if the command builds first"),
+		}),
+	},
+	{
+		"name":        "stage_look",
+		"description": "Wait for the screen to stop changing and return a screenshot with the list of windows.",
+		"inputSchema": schema(nil, object{
+			"region": object{"type": "array", "items": object{"type": "integer"}, "minItems": 4, "maxItems": 4,
+				"description": "[x, y, width, height] to return only part of the screen"},
+		}),
+		"annotations": object{"readOnlyHint": true},
+	},
+	{
+		"name": "stage_act",
+		"description": "Use the mouse and keyboard, then return a screenshot once the screen stops changing. " +
+			"Steps run in order; batch the ones that don't depend on seeing a result in between.",
+		"inputSchema": schema([]string{"steps"}, object{
+			"steps": object{"type": "array", "minItems": 1, "maxItems": maxSteps, "items": schema([]string{"action"}, object{
+				"action": object{"type": "string", "enum": []string{"click", "move", "drag", "scroll", "type", "key", "wait"}},
+				"x":      prop("integer", "click, move, scroll, drag start"),
+				"y":      prop("integer", "click, move, scroll, drag start"),
+				"to_x":   prop("integer", "drag end"),
+				"to_y":   prop("integer", "drag end"),
+				"button": object{"type": "string", "enum": []string{"left", "middle", "right"}},
+				"count":  prop("integer", "click: 2 for a double click; key: number of presses"),
+				"dx":     prop("integer", "scroll: wheel notches to the right"),
+				"dy":     prop("integer", "scroll: wheel notches down"),
+				"text":   prop("string", "type: the text, typed into whatever has focus"),
+				"keys":   prop("string", "key: a key or chord, such as Return, Escape or ctrl+shift+t"),
+				"ms":     prop("integer", "wait: milliseconds"),
+			})},
+		}),
+	},
+	{
+		"name":        "stage_logs",
+		"description": "Return the last lines the app printed (stdout and stderr) and whether it is still running.",
+		"inputSchema": schema(nil, object{"lines": prop("integer", "How many lines (default 100, max 1000)")}),
+		"annotations": object{"readOnlyHint": true},
+	},
+	{
+		"name":        "stage_close",
+		"description": "End the app and its stage.",
+		"inputSchema": schema(nil, object{}),
+	},
+}
+
+// ServeMCP is an MCP server on stdin/stdout whose tools drive the stage of the
+// Tiramisu terminal it runs in. Started anywhere else it offers no tools, so
+// it can be registered for every project.
+func ServeMCP(in io.Reader, out io.Writer) error {
+	sock, owner := os.Getenv(SockEnv), os.Getenv(OwnerEnv)
+	tools := mcpTools
+	if sock == "" || owner == "" {
+		tools = []object{}
+	}
+
+	var outMu sync.Mutex
+	enc := json.NewEncoder(out)
+	send := func(id json.RawMessage, key string, v any) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		_ = enc.Encode(object{"jsonrpc": "2.0", "id": id, key: v})
+	}
+	fail := func(id json.RawMessage, code int, msg string) {
+		send(id, "error", object{"code": code, "message": msg})
+	}
+
+	// Tool calls run off the read loop so that pings are answered meanwhile.
+	var calls sync.WaitGroup
+	defer calls.Wait()
+	r := bufio.NewReader(in)
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 1 {
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if json.Unmarshal(line, &msg) != nil {
+				fail(json.RawMessage("null"), -32700, "parse error")
+			} else if len(msg.ID) > 0 && msg.Method != "" { // notifications need no answer
+				switch msg.Method {
+				case "initialize":
+					var p struct {
+						ProtocolVersion string `json:"protocolVersion"`
+					}
+					_ = json.Unmarshal(msg.Params, &p)
+					res := object{
+						"protocolVersion": negotiate(p.ProtocolVersion),
+						"capabilities":    object{"tools": object{}},
+						"serverInfo":      object{"name": "tiramisu", "version": "1"},
+					}
+					if len(tools) > 0 {
+						res["instructions"] = mcpInstructions
+					}
+					send(msg.ID, "result", res)
+				case "ping":
+					send(msg.ID, "result", object{})
+				case "tools/list":
+					send(msg.ID, "result", object{"tools": tools})
+				case "tools/call":
+					var p struct {
+						Name string          `json:"name"`
+						Args json.RawMessage `json:"arguments"`
+					}
+					if json.Unmarshal(msg.Params, &p) != nil || !hasTool(tools, p.Name) {
+						fail(msg.ID, -32602, "unknown tool")
+						break
+					}
+					calls.Add(1)
+					go func() {
+						defer calls.Done()
+						dir, _ := os.Getwd()
+						rep, err := call(sock, Request{Owner: owner, Tool: p.Name, Args: p.Args, Dir: dir, Env: os.Environ()})
+						if err != nil {
+							rep = Reply{Error: err.Error()}
+						}
+						send(msg.ID, "result", toolResult(rep))
+					}()
+				default:
+					fail(msg.ID, -32601, "method not found")
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// negotiate answers with the client's protocol version when it is one this
+// server speaks, else the newest of those.
+func negotiate(v string) string {
+	switch v {
+	case "2024-11-05", "2025-03-26", "2025-06-18":
+		return v
+	}
+	return "2025-06-18"
+}
+
+func hasTool(tools []object, name string) bool {
+	for _, t := range tools {
+		if t["name"] == name {
+			return true
+		}
+	}
+	return false
+}
+
+func toolResult(rep Reply) object {
+	if rep.Error != "" {
+		return object{"isError": true, "content": []object{{"type": "text", "text": rep.Error}}}
+	}
+	content := []object{{"type": "text", "text": rep.Text}}
+	if len(rep.PNG) > 0 {
+		content = append(content, object{"type": "image", "mimeType": "image/png", "data": rep.PNG})
+	}
+	return object{"content": content}
+}
