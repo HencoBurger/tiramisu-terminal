@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-func openTestApp(t *testing.T, mode, prefix string) *Stage {
+func openTestApp(t *testing.T, mode, prefix string) *desktop {
 	t.Helper()
 	if _, err := exec.LookPath("Xvfb"); err != nil {
 		t.Skip("Xvfb not installed")
@@ -30,11 +30,11 @@ func openTestApp(t *testing.T, mode, prefix string) *Stage {
 	if !strings.Contains(s.Status(), "stage test app") {
 		t.Fatalf("no window: %s\n%s", s.Status(), s.Logs(50))
 	}
-	return s
+	return s.(*desktop)
 }
 
 // waitLogs waits until the app has printed all of want, in order.
-func waitLogs(t *testing.T, s *Stage, want ...string) {
+func waitLogs(t *testing.T, s Stage, want ...string) {
 	t.Helper()
 	joined := strings.Join(want, "\n")
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
@@ -114,10 +114,10 @@ func TestOpenWaitsForDrawing(t *testing.T) {
 // Tiramisu can run on a stage itself. The outer stage must leave the inner
 // display alone, or the inner app loses it before it can clean up.
 func TestNestedServerIsNotMarked(t *testing.T) {
-	t.Setenv("XAUTHORITY", "/outer")
+	t.Setenv(markEnv, "outer")
 	s := openTestApp(t, "1", "")
-	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", s.server.Process.Pid))
-	if err != nil || bytes.Contains(env, []byte("XAUTHORITY=")) {
+	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", s.server.pid()))
+	if err != nil || bytes.Contains(env, []byte(markEnv+"=outer")) {
 		t.Fatalf("marked, or unreadable (%v)", err)
 	}
 }
@@ -149,12 +149,12 @@ func TestSettleGivesUp(t *testing.T) {
 func TestCloseEndsEverything(t *testing.T) {
 	// A helper that ignores SIGTERM, in a session of its own.
 	s := openTestApp(t, "1", `setsid sh -c 'trap "" TERM; while :; do sleep 0.2; done' & `)
-	if len(s.processes()) < 3 {
-		t.Fatalf("processes = %v", s.processes())
+	if len(markedProcs(s.app.mark)) < 3 {
+		t.Fatalf("processes = %v", markedProcs(s.app.mark))
 	}
-	server := s.server.Process.Pid
+	server := s.server.pid()
 	s.Close()
-	if left := s.processes(); len(left) > 0 {
+	if left := markedProcs(s.app.mark); len(left) > 0 {
 		t.Fatalf("still running: %v", left)
 	}
 	if _, err := os.Stat(fmt.Sprintf("/proc/%d", server)); err == nil {
@@ -180,7 +180,7 @@ func TestCloseIsPolite(t *testing.T) {
 
 func TestDisplayDeathClosesStage(t *testing.T) {
 	s := openTestApp(t, "1", "")
-	_ = s.server.Process.Kill()
+	_ = s.server.cmd.Process.Kill()
 	select {
 	case <-s.Done():
 	case <-time.After(10 * time.Second):
@@ -204,8 +204,8 @@ func TestAppThatFails(t *testing.T) {
 }
 
 func TestStageEnv(t *testing.T) {
-	env := strings.Join(stageEnv([]string{"A=1", "DISPLAY=:0", "WAYLAND_DISPLAY=wayland-0", SockEnv + "=x"}, 7, "/a"), "\n")
-	for _, bad := range []string{":0", "WAYLAND", SockEnv} {
+	env := strings.Join(stageEnv([]string{"A=1", "DISPLAY=:0", "WAYLAND_DISPLAY=wayland-0"}, 7, "/a"), "\n")
+	for _, bad := range []string{":0", "WAYLAND"} {
 		if strings.Contains(env, bad) {
 			t.Errorf("%s leaked into\n%s", bad, env)
 		}

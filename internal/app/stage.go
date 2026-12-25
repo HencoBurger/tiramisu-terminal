@@ -35,8 +35,8 @@ type stageHost struct {
 }
 
 type ownedStage struct {
-	*stage.Stage
-	scopes []string
+	stage.Stage
+	scopes []string // guarded by stageHost.mu
 }
 
 // StageEnv returns the environment that lets a terminal's programs reach this
@@ -120,7 +120,8 @@ func (a *App) stageCall(req stage.Request) (stage.Reply, error) {
 	switch req.Tool {
 	case "stage_look":
 		var args struct {
-			Region []int `json:"region"`
+			Region   []int `json:"region"`
+			Elements bool  `json:"elements"`
 		}
 		if err := json.Unmarshal(req.Args, &args); err != nil {
 			return stage.Reply{}, err
@@ -133,7 +134,15 @@ func (a *App) stageCall(req stage.Request) (stage.Reply, error) {
 			}
 			region = image.Rect(r[0], r[1], r[0]+r[2], r[1]+r[3])
 		}
-		return stageView(s, region)
+		rep, err := stageView(s, region)
+		if err == nil && args.Elements {
+			list, err := s.Elements()
+			if err != nil {
+				list = err.Error() // the screenshot is still of use
+			}
+			rep.Text += "\n" + list
+		}
+		return rep, err
 	case "stage_act":
 		var args struct {
 			Steps []stage.Step `json:"steps"`
@@ -162,12 +171,12 @@ func (a *App) stageCall(req stage.Request) (stage.Reply, error) {
 }
 
 // stageView is a screenshot plus what a screenshot doesn't show.
-func stageView(s *stage.Stage, region image.Rectangle) (stage.Reply, error) {
+func stageView(s stage.Stage, region image.Rectangle) (stage.Reply, error) {
 	f, settled, err := s.Look()
 	if err != nil {
 		return stage.Reply{}, err
 	}
-	png, err := f.PNG(region)
+	png, err := s.Zoom(f, region)
 	if err != nil {
 		return stage.Reply{}, err
 	}
@@ -191,6 +200,8 @@ func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 		Width   int    `json:"width"`
 		Height  int    `json:"height"`
 		Timeout int    `json:"timeout_seconds"`
+		Android string `json:"android"`
+		Keep    bool   `json:"keep_changes"`
 	}
 	if err := json.Unmarshal(req.Args, &args); err != nil {
 		return stage.Reply{}, err
@@ -222,25 +233,39 @@ func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 	h.mu.Unlock()
 	defer h.ending.Done()
 
-	if old != nil {
-		old.Close()
-	}
-	var scopes []string
-	s, err := stage.Open(ctx, stage.Options{
+	own := old
+	opts := stage.Options{
 		Command: args.Command, WorkDir: args.Cwd, Env: req.Env,
-		Width: args.Width, Height: args.Height,
+		Width: args.Width, Height: args.Height, AVD: args.Android, Keep: args.Keep,
 		Timeout: time.Duration(args.Timeout) * time.Second,
 		OnProcess: func(pid int) {
 			if sc := isolateChild("stage", req.Owner, pid); sc != "" {
-				scopes = append(scopes, sc)
+				h.mu.Lock()
+				own.scopes = append(own.scopes, sc)
+				h.mu.Unlock()
 			}
 		},
-	})
+	}
+	if old != nil {
+		if done, err := stage.Rerun(ctx, old.Stage, opts); done || err != nil {
+			h.mu.Lock()
+			delete(h.opening, req.Owner)
+			h.mu.Unlock()
+			if err != nil {
+				return stage.Reply{}, err
+			}
+			a.safeEmit("stage:opened", req.Owner)
+			return stageView(old, image.Rectangle{})
+		}
+		old.Close()
+	}
+	own = &ownedStage{}
+	s, err := stage.Open(ctx, opts)
 	h.mu.Lock()
 	delete(h.opening, req.Owner)
 	aborted := ctx.Err() != nil
 	if err == nil && !aborted {
-		own := &ownedStage{s, scopes}
+		own.Stage = s
 		h.open[req.Owner] = own
 		h.ending.Add(1)
 		go a.reapStage(req.Owner, own)
@@ -250,7 +275,7 @@ func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 		if s != nil {
 			s.Close()
 		}
-		releaseStageScopes(scopes)
+		releaseStageScopes(own.scopes)
 		if err == nil {
 			err = errors.New("the stage was closed while it was opening")
 		}
@@ -269,8 +294,9 @@ func (a *App) reapStage(owner string, s *ownedStage) {
 	if h.open[owner] == s {
 		delete(h.open, owner)
 	}
+	scopes := s.scopes
 	h.mu.Unlock()
-	releaseStageScopes(s.scopes)
+	releaseStageScopes(scopes)
 }
 
 func releaseStageScopes(scopes []string) {
@@ -281,7 +307,7 @@ func releaseStageScopes(scopes []string) {
 }
 
 // Stage returns the stage a terminal has open, or nil.
-func (a *App) Stage(owner string) *stage.Stage {
+func (a *App) Stage(owner string) stage.Stage {
 	a.stages.mu.Lock()
 	defer a.stages.mu.Unlock()
 	if s := a.stages.open[owner]; s != nil {

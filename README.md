@@ -22,7 +22,7 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 - **Stop a tab without closing it** — right-click a tab → Stop ends its processes and frees their memory but keeps the tab; Start brings it back (a terminal with its scrollback or resumed Claude session). Stopped tabs stay stopped across restarts
 - **Quiet tabs are dimmed** — a terminal sitting at its prompt, or a stopped tab, is drawn greyed so the tabs in use stand out
 - **Session drawer** — every named session in a drawer that slides over the side of the window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped; running sessions show the memory their tabs hold (Linux with systemd)
-- **Stages** — Claude can open a desktop app on a private virtual screen, see it, click and type in it, while you watch live in a tab next to its terminal (Linux; see [Stages](#stages-let-claude-test-your-app))
+- **Stages** — Claude can open a desktop app on a private virtual screen, or an Android app on an emulator, see it, click and type in it, while you watch live in a tab next to its terminal (Linux; see [Stages](#stages-let-claude-test-your-app))
 - **Permission modes, model selection, profiles, themes** — configurable globally and per session
 
 ## Tech Stack
@@ -131,6 +131,29 @@ Good to know:
 - Apps must run on X11 (most do; Wayland-only ones don't) and draw with software
   OpenGL. They get a D-Bus session of their own, so they can't reach your
   desktop's keyring or an already running copy of themselves.
+
+### Android apps
+
+The same tools drive an Android emulator, with no window on your desktop. You
+need the Android SDK and at least one emulator (AVD); nothing else to set up. For
+example: *"open the app on the stage with the Android emulator `my_avd`: install
+app-debug.apk, start it, and check the sign-up form"*.
+
+- The stage starts **its own copy** of the emulator, with the apps and sign-ins
+  on it. What happens there is thrown away when the stage closes, unless you ask
+  Claude to keep the changes. Sign-ins are real, though: actions in an app that
+  reach a server are not undone.
+- Phones and emulators you started yourself are never touched.
+- Starting takes 30–60 seconds; running the app again after that is quick. It
+  needs about 4 GB of free memory.
+- The stage asks for the graphics card (`-gpu host`). On Linux the emulator often
+  falls back to the CPU by itself, which is slow; the same flag helps emulators
+  you start by hand.
+- If you change accounts with a separate `HOME`, start `adb` from your real home
+  folder, or the emulator rejects it.
+
+To run the test against a real emulator:
+`TIRAMISU_TEST_AVD=my_avd go test -run RealEmulator -v ./internal/stage`
 
 ## Desktop integration (Ubuntu / GNOME icon & launcher)
 

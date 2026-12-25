@@ -20,10 +20,7 @@ func init() {
 	xgb.Logger = log.New(io.Discard, "", 0)
 }
 
-const (
-	stepGap = 30 * time.Millisecond // between input events that apps tell apart
-	keyGap  = 8 * time.Millisecond
-)
+const keyGap = 8 * time.Millisecond
 
 // screen is a connection to the stage's X server. There is no window manager
 // on it, so screen also does the little that apps need one for: giving new
@@ -218,9 +215,11 @@ func (s *screen) release(button byte) error {
 	return s.fake(xproto.ButtonRelease, button, 0, 0)
 }
 
-func (s *screen) clickButton(button byte, count int) error {
+func (s *screen) clickButton(button byte, count int, hold time.Duration) error {
 	for i := 0; i < count; i++ {
-		if err := errors.Join(s.press(button), s.release(button)); err != nil {
+		err := s.press(button)
+		time.Sleep(hold)
+		if err = errors.Join(err, s.release(button)); err != nil {
 			return err
 		}
 		time.Sleep(stepGap)
@@ -240,7 +239,7 @@ func (s *screen) do(st Step) error {
 		}
 		s.focusAt(st.X, st.Y)
 		time.Sleep(stepGap)
-		return s.clickButton(button, count)
+		return s.clickButton(button, count, time.Duration(st.MS)*time.Millisecond)
 	case "drag":
 		if err := s.moveTo(st.X, st.Y); err != nil {
 			return err
@@ -266,9 +265,9 @@ func (s *screen) do(st Step) error {
 		time.Sleep(stepGap)
 		wheel := func(n int, back, forward byte) error {
 			if n < 0 {
-				return s.clickButton(back, -n)
+				return s.clickButton(back, -n, 0)
 			}
-			return s.clickButton(forward, n)
+			return s.clickButton(forward, n, 0)
 		}
 		return errors.Join(wheel(st.DY, 4, 5), wheel(st.DX, 6, 7))
 	case "type":

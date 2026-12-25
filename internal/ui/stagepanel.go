@@ -75,12 +75,15 @@ func (p *stagePanel) onClose() {
 func (p *stagePanel) follow(quit <-chan struct{}) {
 	tick := time.NewTicker(stageFrameInterval)
 	defer tick.Stop()
-	var shown *stage.Stage
+	var shown stage.Stage
+	title := ""
 	var last *stage.Frame
 	for {
 		s := p.ui.app.Stage(p.owner)
-		if s != shown {
-			shown, last = s, nil
+		if s != shown || s != nil && s.Title() != title {
+			if shown, last, title = s, nil, ""; s != nil {
+				title = s.Title()
+			}
 			p.update(quit, func() { p.showStage(s) })
 		}
 		if s != nil {
@@ -112,13 +115,14 @@ func (p *stagePanel) update(quit <-chan struct{}, fn func()) {
 	})
 }
 
-func (p *stagePanel) showStage(s *stage.Stage) {
+func (p *stagePanel) showStage(s stage.Stage) {
 	if s == nil {
 		p.status.SetText("No app is running here. It appears when Claude opens one.")
 		p.stop.Disable()
 		return
 	}
-	p.status.SetText(fmt.Sprintf("%s  ·  %d×%d  ·  view only", s.Command, s.Width, s.Height))
+	w, h := s.Size()
+	p.status.SetText(fmt.Sprintf("%s  ·  %d×%d  ·  view only", s.Title(), w, h))
 	p.stop.Enable()
 }
 

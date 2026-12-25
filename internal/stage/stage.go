@@ -1,9 +1,10 @@
-// Package stage gives an AI session a private screen: a virtual X display with
-// one app on it, plus eyes (screen capture) and hands (mouse and keyboard).
+// Package stage gives an AI session a private screen with an app on it, plus
+// eyes (screen capture) and hands (mouse or touch, and keyboard). The screen is
+// a virtual X display for desktop apps, or an Android emulator without a window.
 //
-// A stage never touches the user's own desktop: the display, its auth cookie
-// and the app's D-Bus session are the stage's own. It is not a sandbox — the
-// app still runs as the user, with the user's files and network.
+// A stage never touches the user's own desktop, nor a phone or emulator that it
+// didn't start itself. It is not a sandbox: what runs on the host still runs as
+// the user, with the user's files and network.
 package stage
 
 import (
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +28,8 @@ const (
 	maxHeight     = 1200
 
 	defaultOpenTimeout = 30 * time.Second
-	maxOpenTimeout     = 5 * time.Minute
+	androidOpenTimeout = 3 * time.Minute
+	maxOpenTimeout     = 15 * time.Minute // it may include a build
 
 	// The picture must hold still for settleQuiet to count as settled; that is
 	// shorter than a text cursor's blink, so a blinking cursor still settles.
@@ -35,27 +38,76 @@ const (
 	settleMax   = 5 * time.Second
 	drawMax     = 5 * time.Second // for a new window to show something
 
+	stepGap  = 30 * time.Millisecond // between input events that apps tell apart
 	maxSteps = 50
 	maxWait  = 30 * time.Second
+	maxHold  = 10 * time.Second
 	maxLog   = 256 * 1024
 )
 
 // ErrClosed is returned by calls on a stage that has been closed.
 var ErrClosed = errors.New("the stage is closed")
 
+// Stage is an open stage. Its methods may be called from any goroutine.
+type Stage interface {
+	Title() string // what is on it, for people
+	// Size is the size of a Capture, and the space Step coordinates are in.
+	Size() (w, h int)
+	// Done is closed once the stage is gone and everything on it has ended.
+	Done() <-chan struct{}
+	// Closed reports whether the stage is closed or closing.
+	Closed() bool
+	// Capture takes a picture of the screen as it is now.
+	Capture() (*Frame, error)
+	// Look waits for the picture to hold still, up to a limit, and returns it.
+	Look() (f *Frame, settled bool, err error)
+	// Zoom returns part of the screen as a PNG, as sharp as the stage can: from
+	// f, or from a new capture at full resolution.
+	Zoom(f *Frame, r image.Rectangle) ([]byte, error)
+	// Elements lists what is on the screen as text, with coordinates.
+	Elements() (string, error)
+	// Act performs the steps in order. Nothing runs unless every step is valid.
+	Act(steps []Step) error
+	// Logs returns the last lines the app printed.
+	Logs(lines int) string
+	// NewLogs returns the end of what the app printed since the last call.
+	NewLogs(lines int) string
+	// Status describes the app and its windows in a few lines.
+	Status() string
+	// Close ends the stage and returns when everything on it is gone.
+	Close()
+}
+
 // Options says what to put on a new stage.
 type Options struct {
-	Command string        // run by /bin/sh -c
+	Command string        // run by /bin/sh -c; optional on Android
 	WorkDir string        // "" is the current directory
 	Env     []string      // base environment; the stage overrides the display variables
 	Width   int           // 0 is the default size
 	Height  int           //
 	Timeout time.Duration // how long to wait for the first window; 0 is the default
+	// AVD names an Android emulator to open instead of a desktop display. Its
+	// saved state is left alone unless Keep is set.
+	AVD  string
+	Keep bool
 	// OnProcess, if set, is told about each process the stage starts.
 	OnProcess func(pid int)
 }
 
 func (o *Options) normalize() error {
+	if o.Env == nil {
+		o.Env = os.Environ()
+	}
+	if o.Timeout <= 0 {
+		o.Timeout = defaultOpenTimeout
+		if o.AVD != "" {
+			o.Timeout = androidOpenTimeout
+		}
+	}
+	o.Timeout = min(o.Timeout, maxOpenTimeout)
+	if o.AVD != "" {
+		return nil // it has a size of its own, and is of use without a command
+	}
 	if strings.TrimSpace(o.Command) == "" {
 		return errors.New("command is required")
 	}
@@ -69,10 +121,6 @@ func (o *Options) normalize() error {
 		return fmt.Errorf("size %dx%d is out of range (%dx%d to %dx%d)",
 			o.Width, o.Height, minSide, minSide, maxWidth, maxHeight)
 	}
-	if o.Timeout <= 0 {
-		o.Timeout = defaultOpenTimeout
-	}
-	o.Timeout = min(o.Timeout, maxOpenTimeout)
 	return nil
 }
 
@@ -89,7 +137,7 @@ type Step struct {
 	DY     int    `json:"dy"`     // wheel notches, down is positive
 	Text   string `json:"text"`
 	Keys   string `json:"keys"` // a chord such as "ctrl+shift+t"
-	MS     int    `json:"ms"`
+	MS     int    `json:"ms"`   // wait; click: how long to hold it
 }
 
 // check rejects a step before any step of its batch has run.
@@ -107,6 +155,9 @@ func (st Step) check(w, h int) error {
 	case "click":
 		if _, err := buttonCode(st.Button); err != nil {
 			return err
+		}
+		if st.MS < 0 || time.Duration(st.MS)*time.Millisecond > maxHold {
+			return fmt.Errorf("a click can be held for at most %d ms", maxHold.Milliseconds())
 		}
 		return inside(st.X, st.Y)
 	case "move":
@@ -144,6 +195,43 @@ func (st Step) check(w, h int) error {
 	return fmt.Errorf("unknown action %q", st.Action)
 }
 
+// runSteps checks all steps, then performs them with do.
+func runSteps(ctx context.Context, steps []Step, check, do func(Step) error) error {
+	if len(steps) == 0 || len(steps) > maxSteps {
+		return fmt.Errorf("give between 1 and %d steps", maxSteps)
+	}
+	for i, st := range steps {
+		if err := check(st); err != nil {
+			return fmt.Errorf("step %d: %w (nothing was done)", i+1, err)
+		}
+	}
+	for i, st := range steps {
+		if ctx.Err() != nil {
+			return ErrClosed
+		}
+		pause := stepGap
+		if st.Action == "wait" {
+			pause = time.Duration(st.MS) * time.Millisecond
+		} else if err := do(st); err != nil {
+			return fmt.Errorf("step %d: %w", i+1, err)
+		}
+		if !sleep(ctx, pause) {
+			return ErrClosed
+		}
+	}
+	return nil
+}
+
+// sleep pauses, and reports false if ctx ended meanwhile.
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-time.After(d):
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func buttonCode(name string) (byte, error) {
 	switch name {
 	case "", "left":
@@ -156,10 +244,11 @@ func buttonCode(name string) (byte, error) {
 	return 0, fmt.Errorf("unknown button %q", name)
 }
 
-// Frame is one capture of the screen, in the server's BGRX byte order.
+// Frame is one capture of the screen, four bytes per pixel.
 type Frame struct {
 	W, H int
 	pix  []byte
+	rgba bool // the byte order: RGBA from the emulator, BGRX from X
 }
 
 // Same reports whether two captures show the same picture.
@@ -180,8 +269,12 @@ func (f *Frame) black() bool {
 // Image converts the capture to an image.
 func (f *Frame) Image() *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, f.W, f.H))
+	r, b := 2, 0
+	if f.rgba {
+		r, b = 0, 2
+	}
 	for i := 0; i+3 < len(f.pix) && i+3 < len(img.Pix); i += 4 {
-		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = f.pix[i+2], f.pix[i+1], f.pix[i], 0xff
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = f.pix[i+r], f.pix[i+1], f.pix[i+b], 0xff
 	}
 	return img
 }
@@ -202,9 +295,9 @@ func (f *Frame) PNG(r image.Rectangle) ([]byte, error) {
 	return b.Bytes(), err
 }
 
-// settleFrames captures until the picture holds still for settleQuiet or limit
+// settleFrames captures until the picture holds still for a while or limit
 // passes, and returns the last capture and whether it held still.
-func settleFrames(ctx context.Context, limit time.Duration, capture func() (*Frame, error)) (*Frame, bool, error) {
+func settleFrames(ctx context.Context, quiet, limit time.Duration, capture func() (*Frame, error)) (*Frame, bool, error) {
 	last, err := capture()
 	if err != nil {
 		return nil, false, err
@@ -227,7 +320,7 @@ func settleFrames(ctx context.Context, limit time.Duration, capture func() (*Fra
 		if !f.Same(last) {
 			last, still = f, now
 		}
-		if now.Sub(still) >= settleQuiet {
+		if now.Sub(still) >= quiet {
 			return last, true, nil
 		}
 		if now.Sub(start) >= limit {
