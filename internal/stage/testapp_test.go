@@ -2,6 +2,7 @@ package stage
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -24,6 +25,11 @@ func TestMain(m *testing.M) {
 }
 
 func testApp(mode string) error {
+	if mode == "serve" {
+		return http.ListenAndServe(os.Args[1], http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, "<!doctype html><title>Served</title>")
+		}))
+	}
 	conn, err := xgb.NewConn()
 	if err != nil {
 		return err

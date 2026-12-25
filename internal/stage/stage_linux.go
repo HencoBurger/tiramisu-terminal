@@ -15,6 +15,13 @@ func Open(ctx context.Context, o Options) (Stage, error) {
 		}
 		return s, nil
 	}
+	if o.URL != "" {
+		s, err := openWeb(ctx, o)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
 	s, err := openDesktop(ctx, o)
 	if err != nil {
 		return nil, err

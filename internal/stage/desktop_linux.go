@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,12 +24,14 @@ type desktop struct {
 	command string
 	w, h    int
 
-	dir    string // private directory holding the auth file
-	auth   string
-	screen *screen
-	server *proc
-	app    *proc
-	logs   logBuffer
+	dir     string // private directory holding the auth file
+	auth    string
+	display int
+	screen  *screen
+	server  *proc
+	app     *proc
+	service *proc // what a browser on the display is looking at, if ours
+	logs    logBuffer
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -39,6 +42,23 @@ type desktop struct {
 }
 
 func openDesktop(ctx context.Context, o Options) (*desktop, error) {
+	s, err := newDesktop(o)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.startDisplay(o); err == nil {
+		err = s.startApp(o, &s.logs)
+	}
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	s.awaitWindow(ctx, o.Timeout)
+	return s, nil
+}
+
+// newDesktop prepares a stage that has nothing running yet.
+func newDesktop(o Options) (*desktop, error) {
 	if _, err := exec.LookPath("Xvfb"); err != nil {
 		return nil, errors.New("Xvfb is not installed (Debian/Ubuntu: sudo apt install xvfb)")
 	}
@@ -51,19 +71,10 @@ func openDesktop(ctx context.Context, o Options) (*desktop, error) {
 		dir: dir, auth: filepath.Join(dir, "Xauthority"), done: make(chan struct{}),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	if err := s.start(o); err != nil {
-		s.Close()
-		return nil, err
-	}
-	go func() { // the display is gone: end the app too
-		<-s.server.done
-		s.Close()
-	}()
-	s.awaitWindow(ctx, o.Timeout)
 	return s, nil
 }
 
-func (s *desktop) start(o Options) error {
+func (s *desktop) startDisplay(o Options) error {
 	cookie := make([]byte, 16)
 	if _, err := rand.Read(cookie); err != nil {
 		return err
@@ -71,21 +82,19 @@ func (s *desktop) start(o Options) error {
 	if err := os.WriteFile(s.auth, xauthEntry(cookie), 0o600); err != nil {
 		return err
 	}
-	display, err := s.startServer()
-	if err != nil {
+	var err error
+	if s.display, err = s.startServer(); err != nil {
 		return err
 	}
+	go func() { // the display is gone: end the app too
+		<-s.server.done
+		s.Close()
+	}()
 	if o.OnProcess != nil {
 		o.OnProcess(s.server.pid())
 	}
-	if s.screen, err = dialScreen(display, hex.EncodeToString(cookie)); err != nil {
+	if s.screen, err = dialScreen(s.display, hex.EncodeToString(cookie)); err != nil {
 		return fmt.Errorf("connect to the virtual display: %w", err)
-	}
-	if err := s.startApp(o, display); err != nil {
-		return err
-	}
-	if o.OnProcess != nil {
-		o.OnProcess(s.app.pid())
 	}
 	return nil
 }
@@ -157,7 +166,8 @@ func stageEnv(base []string, display int, auth string) []string {
 		"ELECTRON_OZONE_PLATFORM_HINT=x11", "LIBGL_ALWAYS_SOFTWARE=1")
 }
 
-func (s *desktop) startApp(o Options, display int) error {
+// startApp runs the command on the display. It gets files as descriptors 3 on.
+func (s *desktop) startApp(o Options, out io.Writer, files ...*os.File) error {
 	argv := []string{"/bin/sh", "-c", o.Command}
 	// On the user's own bus, a single-instance app would hand over to the copy
 	// already open on their desktop instead of starting here.
@@ -166,10 +176,14 @@ func (s *desktop) startApp(o Options, display int) error {
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = o.WorkDir
-	cmd.Env = stageEnv(o.Env, display, s.auth)
+	cmd.Env = stageEnv(o.Env, s.display, s.auth)
+	cmd.ExtraFiles = files
 	var err error
-	if s.app, err = startProc(cmd, s.dir+"/app", &s.logs, false); err != nil {
+	if s.app, err = startProc(cmd, s.dir+"/app", out, false); err != nil {
 		return fmt.Errorf("start the app: %w", err)
+	}
+	if o.OnProcess != nil {
+		o.OnProcess(s.app.pid())
 	}
 	return nil
 }
@@ -226,7 +240,7 @@ func (s *desktop) Look() (f *Frame, settled bool, err error) {
 func (s *desktop) Zoom(f *Frame, r image.Rectangle) ([]byte, error) { return f.PNG(r) }
 
 func (s *desktop) Elements() (string, error) {
-	return "", errors.New("elements are only available on Android; use the screenshot")
+	return "", errors.New("elements are only available for web pages and Android; use the screenshot")
 }
 
 func (s *desktop) Act(steps []Step) error {
@@ -267,9 +281,17 @@ func (s *desktop) Close() {
 		go func() {
 			defer close(s.done)
 			s.cancel()
-			if s.app != nil {
-				s.app.stop()
+			var stops sync.WaitGroup
+			for _, p := range []*proc{s.app, s.service} {
+				if p != nil {
+					stops.Add(1)
+					go func() {
+						defer stops.Done()
+						p.stop()
+					}()
+				}
 			}
+			stops.Wait()
 			if s.screen != nil {
 				s.screen.conn.Close()
 			}

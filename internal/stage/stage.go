@@ -1,6 +1,7 @@
 // Package stage gives an AI session a private screen with an app on it, plus
 // eyes (screen capture) and hands (mouse or touch, and keyboard). The screen is
-// a virtual X display for desktop apps, or an Android emulator without a window.
+// a virtual X display for desktop apps and web pages, or an Android emulator
+// without a window.
 //
 // A stage never touches the user's own desktop, nor a phone or emulator that it
 // didn't start itself. It is not a sandbox: what runs on the host still runs as
@@ -28,6 +29,7 @@ const (
 	maxHeight     = 1200
 
 	defaultOpenTimeout = 30 * time.Second
+	serverOpenTimeout  = time.Minute
 	androidOpenTimeout = 3 * time.Minute
 	maxOpenTimeout     = 15 * time.Minute // it may include a build
 
@@ -80,12 +82,16 @@ type Stage interface {
 
 // Options says what to put on a new stage.
 type Options struct {
-	Command string        // run by /bin/sh -c; optional on Android
+	Command string        // run by /bin/sh -c; optional with AVD or URL
 	WorkDir string        // "" is the current directory
 	Env     []string      // base environment; the stage overrides the display variables
 	Width   int           // 0 is the default size
 	Height  int           //
 	Timeout time.Duration // how long to wait for the first window; 0 is the default
+	// URL is a web page to open in a browser with a new profile. Command, if
+	// set, is then the server for it, and is ended with the stage.
+	URL  string
+	Dark bool // what the page is told of the user's taste in colours
 	// AVD names an Android emulator to open instead of a desktop display. Its
 	// saved state is left alone unless Keep is set.
 	AVD  string
@@ -98,8 +104,23 @@ func (o *Options) normalize() error {
 	if o.Env == nil {
 		o.Env = os.Environ()
 	}
+	if o.URL != "" {
+		if o.AVD != "" {
+			return errors.New("give either url or android, not both")
+		}
+		u, err := webURL(o.URL)
+		if err != nil {
+			return err
+		}
+		if o.URL = u; o.Command != "" && !strings.HasPrefix(u, "http") {
+			return errors.New("a command to serve the page needs an http address")
+		}
+	}
 	if o.Timeout <= 0 {
 		o.Timeout = defaultOpenTimeout
+		if o.URL != "" && o.Command != "" {
+			o.Timeout = serverOpenTimeout
+		}
 		if o.AVD != "" {
 			o.Timeout = androidOpenTimeout
 		}
@@ -108,7 +129,7 @@ func (o *Options) normalize() error {
 	if o.AVD != "" {
 		return nil // it has a size of its own, and is of use without a command
 	}
-	if strings.TrimSpace(o.Command) == "" {
+	if strings.TrimSpace(o.Command) == "" && o.URL == "" {
 		return errors.New("command is required")
 	}
 	if o.Width == 0 {
@@ -126,7 +147,7 @@ func (o *Options) normalize() error {
 
 // Step is one input action.
 type Step struct {
-	Action string `json:"action"` // click, move, drag, scroll, type, key, wait
+	Action string `json:"action"` // click, move, drag, scroll, type, key, wait; goto for web pages
 	X      int    `json:"x"`
 	Y      int    `json:"y"`
 	ToX    int    `json:"to_x"`
@@ -137,6 +158,7 @@ type Step struct {
 	DY     int    `json:"dy"`     // wheel notches, down is positive
 	Text   string `json:"text"`
 	Keys   string `json:"keys"` // a chord such as "ctrl+shift+t"
+	URL    string `json:"url"`  // goto
 	MS     int    `json:"ms"`   // wait; click: how long to hold it
 }
 
@@ -191,6 +213,9 @@ func (st Step) check(w, h int) error {
 			return fmt.Errorf("wait needs ms between 1 and %d", maxWait.Milliseconds())
 		}
 		return nil
+	}
+	if st.Action == "goto" {
+		return errors.New("goto is for a stage opened with url")
 	}
 	return fmt.Errorf("unknown action %q", st.Action)
 }

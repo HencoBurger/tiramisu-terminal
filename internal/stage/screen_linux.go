@@ -161,6 +161,10 @@ func (s *screen) fit(id xproto.Window) {
 	}
 	x, y, w, h := int(g.X), int(g.Y), int(g.Width), int(g.Height)
 	nw, nh := min(w, s.w), min(h, s.h)
+	// Chrome leaves out a pixel when it is to fill the screen.
+	if w == s.w-1 && h == s.h-1 {
+		nw, nh = s.w, s.h
+	}
 	nx, ny := max(0, min(x, s.w-nw)), max(0, min(y, s.h-nh))
 	if nx == x && ny == y && nw == w && nh == h {
 		return

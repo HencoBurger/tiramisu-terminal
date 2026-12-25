@@ -196,6 +196,8 @@ func stageView(s stage.Stage, region image.Rectangle) (stage.Reply, error) {
 func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 	var args struct {
 		Command string `json:"command"`
+		URL     string `json:"url"`
+		Dark    bool   `json:"dark"`
 		Cwd     string `json:"cwd"`
 		Width   int    `json:"width"`
 		Height  int    `json:"height"`
@@ -235,7 +237,7 @@ func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 
 	own := old
 	opts := stage.Options{
-		Command: args.Command, WorkDir: args.Cwd, Env: req.Env,
+		Command: args.Command, URL: args.URL, Dark: args.Dark, WorkDir: args.Cwd, Env: req.Env,
 		Width: args.Width, Height: args.Height, AVD: args.Android, Keep: args.Keep,
 		Timeout: time.Duration(args.Timeout) * time.Second,
 		OnProcess: func(pid int) {

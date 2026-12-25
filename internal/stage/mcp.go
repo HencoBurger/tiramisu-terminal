@@ -9,9 +9,10 @@ import (
 	"sync"
 )
 
-const mcpInstructions = `A stage is a private screen with one app on it, a desktop app or an Android app on an emulator, so you can test it like a user: see it, click and type. The user can watch it live in Tiramisu.
-Work in a loop: stage_open the app, act with stage_act, and check the returned screenshot before going on. Coordinates are pixels from the top left of the full screenshot. After changing the app's code, call stage_open again to restart it.
+const mcpInstructions = `A stage is a private screen with one app on it (a web page in Chrome, a desktop app, or an Android app on an emulator), so you can test it like a user: see it, click and type. The user can watch it live in Tiramisu.
+Work in a loop: stage_open the app, act with stage_act, and check the returned screenshot before going on. Coordinates are pixels from the top left of the full screenshot. After changing the app's code, call stage_open again to restart it (for a web page, reload it with the key F5 instead).
 A stage is not a sandbox: the app has the user's files and network. If the app keeps state in the home folder, give it a temporary one (HOME=$(mktemp -d) ./app) unless the user wants their real data used.
+Web: pass url. If the server isn't running yet, also pass the command that starts it, such as "npm run dev"; it ends with the stage, and opening the stage again needs the command again. The page fills the screen, without tabs or an address bar: use the goto action to open another address, and the keys F5, alt+Left and ctrl+Tab to reload, go back and switch tabs. The browser starts with an empty profile, so nobody is signed in. Console messages, page errors and failed requests are reported with the screenshots. For a phone layout set width to about 390 and height to 844. stage_look with elements gives exact positions and the state of fields.
 Android: pass android with an emulator's name, and a command that installs and starts the app on it, such as "adb install -r app.apk && adb shell am start -n com.example/.MainActivity". ANDROID_SERIAL is set, so adb and Gradle use this emulator; give tools that ignore it (flutter -d) $ANDROID_SERIAL. Starting it takes about a minute; opening it again with another command keeps it running. It starts as a copy of the user's emulator, with the apps and sign-ins on it, so don't act on real accounts beyond what the user asked for. Changes are thrown away when the stage closes. Build long builds before opening the stage.`
 
 type object = map[string]any
@@ -30,15 +31,17 @@ var mcpTools = []object{
 	{
 		"name": "stage_open",
 		"description": "Start an app on this terminal's stage and return a screenshot. Replaces the app already there. " +
-			"Runs desktop apps (X11), or Android apps when android is given.",
+			"Opens a web page when url is given, an Android app when android is given, and otherwise a desktop app (X11).",
 		"inputSchema": schema(nil, object{
-			"command":         prop("string", "Shell command that starts the app. Desktop: required, in the foreground. Android: runs on this computer, to install and start the app"),
+			"command":         prop("string", "Shell command that starts the app. Desktop: required, in the foreground. Web: the server for url, if it isn't running yet. Android: runs on this computer, to install and start the app"),
+			"url":             prop("string", "Web page to open in Chrome, such as http://localhost:3000"),
+			"dark":            prop("boolean", "Web: tell the page that the user prefers dark colours (default false)"),
 			"android":         prop("string", "Name of the Android emulator (AVD) to use; a wrong name returns the list"),
 			"keep_changes":    prop("boolean", "Android: save what happens on the emulator to the user's own copy (default false; only if the user asks for it)"),
 			"cwd":             prop("string", "Directory to run it in (default: the current one)"),
-			"width":           prop("integer", "Desktop: screen width, 320-1920 (default 1280)"),
-			"height":          prop("integer", "Desktop: screen height, 320-1200 (default 800)"),
-			"timeout_seconds": prop("integer", "How long to wait for the app to show (default 30, Android 180, max 900); raise it if the command builds first"),
+			"width":           prop("integer", "Desktop and web: screen width, 320-1920 (default 1280)"),
+			"height":          prop("integer", "Desktop and web: screen height, 320-1200 (default 800)"),
+			"timeout_seconds": prop("integer", "How long to wait for the app to show (default 30, web with a command 60, Android 180, max 900); raise it if the command builds first"),
 		}),
 	},
 	{
@@ -47,7 +50,7 @@ var mcpTools = []object{
 		"inputSchema": schema(nil, object{
 			"region": object{"type": "array", "items": object{"type": "integer"}, "minItems": 4, "maxItems": 4,
 				"description": "[x, y, width, height] to return only part of the screen; on Android at full resolution, for small text"},
-			"elements": prop("boolean", "Android: also list the elements on the screen with text and coordinates. Takes a few seconds"),
+			"elements": prop("boolean", "Web and Android: also list the elements on the screen with their text, state and coordinates"),
 		}),
 		"annotations": object{"readOnlyHint": true},
 	},
@@ -57,7 +60,7 @@ var mcpTools = []object{
 			"Steps run in order; batch the ones that don't depend on seeing a result in between.",
 		"inputSchema": schema([]string{"steps"}, object{
 			"steps": object{"type": "array", "minItems": 1, "maxItems": maxSteps, "items": schema([]string{"action"}, object{
-				"action": object{"type": "string", "enum": []string{"click", "move", "drag", "scroll", "type", "key", "wait"}},
+				"action": object{"type": "string", "enum": []string{"click", "move", "drag", "scroll", "type", "key", "wait", "goto"}},
 				"x":      prop("integer", "click, move, scroll, drag start"),
 				"y":      prop("integer", "click, move, scroll, drag start"),
 				"to_x":   prop("integer", "drag end"),
@@ -68,6 +71,7 @@ var mcpTools = []object{
 				"dy":     prop("integer", "scroll: wheel notches down"),
 				"text":   prop("string", "type: the text, entered into whatever has focus (on Android it is pasted; use key for a field that refuses that)"),
 				"keys":   prop("string", "key: a key or chord, such as Return, Escape or ctrl+shift+t; on Android also back, home and recents"),
+				"url":    prop("string", "goto: the address to open (web only)"),
 				"ms":     prop("integer", "wait: milliseconds; click: how long to hold, for a long press"),
 			})},
 		}),

@@ -22,7 +22,7 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 - **Stop a tab without closing it** — right-click a tab → Stop ends its processes and frees their memory but keeps the tab; Start brings it back (a terminal with its scrollback or resumed Claude session). Stopped tabs stay stopped across restarts
 - **Quiet tabs are dimmed** — a terminal sitting at its prompt, or a stopped tab, is drawn greyed so the tabs in use stand out
 - **Session drawer** — every named session in a drawer that slides over the side of the window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped; running sessions show the memory their tabs hold (Linux with systemd)
-- **Stages** — Claude can open a desktop app on a private virtual screen, or an Android app on an emulator, see it, click and type in it, while you watch live in a tab next to its terminal (Linux; see [Stages](#stages-let-claude-test-your-app))
+- **Stages** — Claude can open a web page in Chrome, a desktop app on a private virtual screen, or an Android app on an emulator, see it, click and type in it, while you watch live in a tab next to its terminal (Linux; see [Stages](#stages-let-claude-test-your-app))
 - **Permission modes, model selection, profiles, themes** — configurable globally and per session
 
 ## Tech Stack
@@ -131,6 +131,22 @@ Good to know:
 - Apps must run on X11 (most do; Wayland-only ones don't) and draw with software
   OpenGL. They get a D-Bus session of their own, so they can't reach your
   desktop's keyring or an already running copy of themselves.
+
+### Web apps
+
+The same tools open a web page in Chrome (Chromium, Edge and Brave work too). For
+example: *"start `npm run dev` on the stage, open http://localhost:3000 and check
+the sign-up form, also at phone width"*.
+
+- The browser is separate from yours: it starts with an **empty profile**, so
+  nobody is signed in, and the profile is deleted when the stage closes. Downloads
+  go there as well.
+- Claude also gets the page's console messages, script errors and failed requests,
+  and a list of the buttons, links and fields with their positions.
+- If Claude started the server, it ends with the stage. A server that was already
+  running is left alone.
+- A phone width shows the phone layout, but it is still desktop Chrome with a
+  mouse. Contents of frames from another site are seen in screenshots only.
 
 ### Android apps
 
