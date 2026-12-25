@@ -56,7 +56,7 @@ func TestStageOverMCP(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stage_look","arguments":{}}}`)
-	if n := len(r[2]["tools"].([]any)); n != 5 {
+	if n := len(r[2]["tools"].([]any)); n != 6 {
 		t.Fatalf("%d tools", n)
 	}
 	if r[3]["isError"] != true {
@@ -95,7 +95,7 @@ func TestQuitWhileStageOpens(t *testing.T) {
 	a := NewApp()
 	got := make(chan error, 1)
 	go func() {
-		_, err := a.stageCall(stage.Request{Owner: "t", Tool: "stage_open", Args: json.RawMessage(`{"command":"sleep 60"}`)})
+		_, err := a.stageCall(context.Background(), stage.Request{Owner: "t", Tool: "stage_open", Args: json.RawMessage(`{"command":"sleep 60"}`)})
 		got <- err
 	}()
 	time.Sleep(500 * time.Millisecond)

@@ -107,7 +107,7 @@ TIRAMISU_DEV_TAB=ide TIRAMISU_DEV_WORKDIR="$PWD" TIRAMISU_DEBUG=1 go run .
 A stage is a virtual screen of its own with one app on it. The Claude CLI in a
 terminal tab gets tools to open an app there, take screenshots, use the mouse
 and keyboard, and read the app's output — without touching your desktop, mouse
-or keyboard. A read-only **Stage** tab next to the terminal shows it live.
+or keyboard. A **Stage** tab next to the terminal shows it live.
 
 Setup, once:
 
@@ -131,6 +131,21 @@ Good to know:
 - Apps must run on X11 (most do; Wayland-only ones don't) and draw with software
   OpenGL. They get a D-Bus session of their own, so they can't reach your
   desktop's keyring or an already running copy of themselves.
+
+### Take over and hand back
+
+**Take over**, in the Stage tab, lets you use the app with your own mouse and
+keyboard, for example to sign in. What Claude was doing there stops. **Hand back
+to Claude** when you are done.
+
+- Claude can ask you to take over. You get a notification, the tab's dot changes,
+  and the tab says what Claude needs. *No thanks* tells it to go on without you.
+- While you have control, Claude can't see the stage. It does see what is on it
+  when you hand it back, and afterwards the app's output from in between.
+- Pasting uses your own clipboard; what you pasted is cleared from the stage when
+  you hand it back.
+- Click the picture to give it the keyboard. It then gets every shortcut, so use
+  the mouse to go to another tab. On a phone, Esc is Back and Home is Home.
 
 ### Web apps
 

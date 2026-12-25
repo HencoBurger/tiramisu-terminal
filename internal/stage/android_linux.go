@@ -172,10 +172,16 @@ type android struct {
 	cancel context.CancelFunc
 	actMu  sync.Mutex
 
-	mu         sync.Mutex
-	command    string
-	app        *proc // the command last run on the host
-	logs       *logBuffer
+	mu      sync.Mutex
+	command string
+	app     *proc // the command last run on the host
+	logs    *logBuffer
+	// Guarded by actMu:
+	turn             context.Context // of the Act or Input under way
+	finger           bool            // the user's, on the screen
+	fingerX, fingerY int
+	pasted           bool
+
 	lastFront  string // the window in front at the last look
 	crashSince string // device time up to which crashes have been reported
 	runs       int
@@ -589,14 +595,92 @@ func (s *android) Elements() (string, error) {
 	return describeUI([]byte(out), s.scale)
 }
 
-func (s *android) Act(steps []Step) error {
+func (s *android) Act(ctx context.Context, steps []Step) error {
 	s.actMu.Lock()
 	defer s.actMu.Unlock()
+	ctx, end := turn(s.ctx, ctx)
+	defer end()
+	s.turn = ctx
 	check := func(st Step) error { return st.checkAndroid(s.w, s.h) }
-	err := runSteps(s.ctx, steps, check, s.do)
-	sleep(s.ctx, androidReact)
+	err := runSteps(s.turn, steps, check, s.do)
+	sleep(s.turn, androidReact)
 	return err
 }
+
+// Input is quicker than Act but less sure: the user sees what arrives.
+func (s *android) Input(in Input) error {
+	if err := in.check(s.w, s.h); err != nil {
+		return err
+	}
+	s.actMu.Lock()
+	defer s.actMu.Unlock()
+	if s.Closed() {
+		return ErrClosed
+	}
+	s.turn = s.ctx
+	finger := func(down bool) error {
+		s.finger = down
+		s.fingerX, s.fingerY = in.X, in.Y
+		return s.grpc.touch(s.ctx, in.X*s.scale+s.scale/2, in.Y*s.scale+s.scale/2, down)
+	}
+	switch in.Kind {
+	case InputDown:
+		if in.Button == "right" {
+			return s.grpc.key(s.ctx, "GoBack")
+		}
+		return finger(true)
+	case InputMove:
+		if s.finger {
+			return finger(true)
+		}
+		return nil
+	case InputUp:
+		if s.finger {
+			return finger(false)
+		}
+		return nil
+	case InputScroll:
+		return errors.Join(s.scroll(in.X, in.Y, in.DY, true), s.scroll(in.X, in.Y, in.DX, false))
+	case InputKey:
+		if key, ok := emulatorKeys[strings.ToLower(in.Keys)]; ok {
+			return s.grpc.key(s.ctx, key)
+		}
+		return s.do(Step{Action: "key", Keys: in.Keys})
+	case InputText:
+		if strings.IndexFunc(in.Text, func(r rune) bool { return r < ' ' || r > '~' }) < 0 {
+			return s.grpc.text(s.ctx, in.Text)
+		}
+		return s.paste(in.Text) // the emulator types nothing else
+	case InputPaste:
+		return s.paste(in.Text)
+	}
+	return errors.New("unknown input")
+}
+
+// emulatorKeys are the keys it takes without adb, which is slow.
+var emulatorKeys = map[string]string{
+	"escape": "GoBack", "home": "GoHome", "return": "Enter", "backspace": "Backspace", "tab": "Tab", "delete": "Delete",
+	"left": "ArrowLeft", "right": "ArrowRight", "up": "ArrowUp", "down": "ArrowDown", "end": "End",
+}
+
+func (s *android) LetGo() {
+	s.actMu.Lock()
+	defer s.actMu.Unlock()
+	if s.Closed() {
+		return
+	}
+	if s.finger {
+		s.finger = false
+		_ = s.grpc.touch(s.ctx, s.fingerX*s.scale, s.fingerY*s.scale, false)
+	}
+	if s.pasted {
+		s.pasted = false
+		_ = s.grpc.setClipboard(s.ctx, "")
+	}
+}
+
+// Phone tells the user interface that Escape is Back here, and Home is Home.
+func (s *android) Phone() bool { return true }
 
 func (s *android) do(st Step) error {
 	count := max(st.Count, 1)
@@ -607,7 +691,7 @@ func (s *android) do(st Step) error {
 			if err := s.swipe(st.X, st.Y, st.X, st.Y, hold, 0); err != nil {
 				return err
 			}
-			sleep(s.ctx, 80*time.Millisecond)
+			sleep(s.turn, 80*time.Millisecond)
 		}
 		return nil
 	case "drag":
@@ -627,7 +711,7 @@ func (s *android) do(st Step) error {
 }
 
 func (s *android) input(cmd string) error {
-	if out, err := s.shell(s.ctx, cmd); err != nil {
+	if out, err := s.shell(s.turn, cmd); err != nil {
 		return fmt.Errorf("%v: %s", err, lastLines(out, 3))
 	}
 	return nil
@@ -637,26 +721,26 @@ func (s *android) input(cmd string) error {
 // finger is lifted whatever goes wrong, or the device would think it still down.
 func (s *android) swipe(x1, y1, x2, y2 int, took, rest time.Duration) (err error) {
 	at := func(x, y int, down bool) error {
-		return s.grpc.touch(context.WithoutCancel(s.ctx), x*s.scale+s.scale/2, y*s.scale+s.scale/2, down)
+		return s.grpc.touch(context.WithoutCancel(s.turn), x*s.scale+s.scale/2, y*s.scale+s.scale/2, down)
 	}
 	if err := at(x1, y1, true); err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, at(x2, y2, false)) }()
 	if x1 == x2 && y1 == y2 {
-		sleep(s.ctx, took)
+		sleep(s.turn, took)
 		return nil
 	}
 	const hops = 20
 	for i := 1; i <= hops; i++ {
-		if !sleep(s.ctx, took/hops) {
+		if !sleep(s.turn, took/hops) {
 			return ErrClosed
 		}
 		if err := at(x1+(x2-x1)*i/hops, y1+(y2-y1)*i/hops, true); err != nil {
 			return err
 		}
 	}
-	sleep(s.ctx, rest)
+	sleep(s.turn, rest)
 	return nil
 }
 
@@ -697,9 +781,9 @@ func (s *android) scroll(x, y, notches int, vertical bool) error {
 func (s *android) typeText(text string) error {
 	// The keyboard shows that a field tapped just before is ready. Some never
 	// bring one up, so the wait is short.
-	_, _ = s.shell(s.ctx, "timeout 3 sh -c 'until dumpsys input_method | grep mInputShown=true >/dev/null; do sleep 0.2; done'")
+	_, _ = s.shell(s.turn, "timeout 3 sh -c 'until dumpsys input_method | grep mInputShown=true >/dev/null; do sleep 0.2; done'")
 	// Reading the screen's elements before the text has landed can cut it short.
-	defer sleep(s.ctx, typeLanding)
+	defer sleep(s.turn, typeLanding)
 	for i, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		if i > 0 {
 			if err := s.input("input keyevent KEYCODE_ENTER"); err != nil {
@@ -715,16 +799,21 @@ func (s *android) typeText(text string) error {
 			}
 			continue
 		}
-		if err := s.grpc.setClipboard(s.ctx, line); err != nil {
+		if err := s.paste(line); err != nil {
 			return err
 		}
-		sleep(s.ctx, clipboardSync)
-		if err := s.input("input keyevent KEYCODE_PASTE"); err != nil {
-			return err
-		}
-		sleep(s.ctx, clipboardSync) // before the next line replaces it
+		sleep(s.turn, clipboardSync) // before the next line replaces it
 	}
 	return nil
+}
+
+func (s *android) paste(text string) error {
+	s.pasted = true
+	if err := s.grpc.setClipboard(s.turn, text); err != nil {
+		return err
+	}
+	sleep(s.turn, clipboardSync)
+	return s.input("input keyevent KEYCODE_PASTE")
 }
 
 func (s *android) Logs(lines int) string {

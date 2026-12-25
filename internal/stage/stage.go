@@ -68,8 +68,14 @@ type Stage interface {
 	Zoom(f *Frame, r image.Rectangle) ([]byte, error)
 	// Elements lists what is on the screen as text, with coordinates.
 	Elements() (string, error)
-	// Act performs the steps in order. Nothing runs unless every step is valid.
-	Act(steps []Step) error
+	// Act performs the steps in order, until ctx ends. Nothing runs unless every
+	// step is valid.
+	Act(ctx context.Context, steps []Step) error
+	// Input passes on what the user does, once an Act under way is done.
+	Input(in Input) error
+	// LetGo ends the user's turn: it releases what they still hold down and
+	// clears what they had on the stage's clipboard from their own.
+	LetGo()
 	// Logs returns the last lines the app printed.
 	Logs(lines int) string
 	// NewLogs returns the end of what the app printed since the last call.
@@ -255,6 +261,13 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// turn derives a context for one Act: it ends with the stage's or the call's.
+func turn(stage, call context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(stage)
+	stop := context.AfterFunc(call, cancel)
+	return ctx, func() { stop(); cancel() }
 }
 
 func buttonCode(name string) (byte, error) {

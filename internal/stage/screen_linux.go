@@ -29,6 +29,7 @@ type screen struct {
 	conn *xgb.Conn
 	root xproto.Window
 	w, h int
+	live live
 
 	keyMu   sync.Mutex
 	keymap  map[uint32]keyPos
@@ -147,6 +148,8 @@ func (s *screen) manageWindows() {
 				s.fit(ev.Window)
 				s.focusTop()
 			}
+		case xproto.SelectionRequestEvent:
+			s.serveClipboard(ev)
 		case xproto.UnmapNotifyEvent, xproto.DestroyNotifyEvent:
 			s.focusTop()
 		}
@@ -231,7 +234,8 @@ func (s *screen) clickButton(button byte, count int, hold time.Duration) error {
 	return nil
 }
 
-func (s *screen) do(st Step) error {
+// do performs a step; stop, unless nil, cuts a long one short.
+func (s *screen) do(st Step, stop <-chan struct{}) error {
 	count := max(st.Count, 1)
 	button, _ := buttonCode(st.Button)
 	switch st.Action {
@@ -279,7 +283,11 @@ func (s *screen) do(st Step) error {
 			if err := s.chord([]uint32{runeKeysym(r)}); err != nil {
 				return err
 			}
-			time.Sleep(keyGap)
+			select {
+			case <-stop:
+				return ErrClosed
+			case <-time.After(keyGap):
+			}
 		}
 		return nil
 	case "key":

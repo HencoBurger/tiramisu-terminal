@@ -180,7 +180,7 @@ func TestRealEmulator(t *testing.T) {
 	}
 	act := func(steps ...Step) {
 		t.Helper()
-		if err := s.Act(steps); err != nil {
+		if err := s.Act(context.Background(), steps); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -230,6 +230,8 @@ func TestRealEmulator(t *testing.T) {
 	_, _, _ = s.Look()
 	if !strings.Contains(s.Status(), "SearchActivity") {
 		save("no-search")
+		out, _ := s.shell(context.Background(), "logcat -b events -v time -d | grep -E 'am_proc_died|am_kill|am_crash|am_anr|am_wtf|wm_finish|wm_destroy|wm_task_|wm_resume|wm_set_resumed|wm_relaunch|am_low|wm_stop|user_' | tail -60")
+		t.Log(out)
 		t.Fatalf("search did not open: %s", s.Status())
 	}
 	act(Step{Action: "type", Text: `it's $HOME %s`})
@@ -238,6 +240,34 @@ func TestRealEmulator(t *testing.T) {
 	elements(`it's $HOME %sé☃1234`)
 	lap("typed")
 	save("typed")
+
+	// The user takes over: live keys, their clipboard, then a finger.
+	input := func(ins ...Input) {
+		t.Helper()
+		for _, in := range ins {
+			if err := s.Input(in); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sleep(context.Background(), 1500*time.Millisecond)
+	}
+	input(Input{Kind: InputText, Text: "Abx"}, Input{Kind: InputKey, Keys: "backspace"}, Input{Kind: InputPaste, Text: "ünd"})
+	elements("é☃1234Abünd")
+	input(Input{Kind: InputKey, Keys: "escape"}, Input{Kind: InputKey, Keys: "home"})
+	if st := s.Status(); !strings.Contains(st, "Launcher") {
+		t.Errorf("Home didn't go home: %s", st)
+	}
+	w, h := s.Size()
+	input(Input{Kind: InputDown, X: w / 2, Y: h * 3 / 4, Button: "left"})
+	for i := 1; i <= 10; i++ {
+		if err := s.Input(Input{Kind: InputMove, X: w / 2, Y: h*3/4 - i*h/20}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input(Input{Kind: InputUp, X: w / 2, Y: h / 4})
+	save("user-swiped")
+	s.LetGo()
+	lap("user")
 
 	act(Step{Action: "key", Keys: "home"})
 	time.Sleep(time.Second)

@@ -118,6 +118,24 @@ func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
 			}
 		}
 	}))
+	u.unsub = append(u.unsub, a.Bus.Subscribe("stage:control", func(args []any) {
+		if len(args) == 1 {
+			if owner, ok := args[0].(string); ok {
+				u.do(func() { u.noteStageControl(owner) })
+			}
+		}
+	}))
+	u.unsub = append(u.unsub, a.Bus.Subscribe("stage:asks", func(args []any) {
+		if len(args) == 2 {
+			owner, _ := args[0].(string)
+			message, _ := args[1].(string)
+			u.do(func() {
+				if t := u.stageTab(owner); t != nil {
+					u.notify(t.State, "Claude asks you to: "+message)
+				}
+			})
+		}
+	}))
 	return u
 }
 

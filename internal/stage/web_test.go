@@ -56,6 +56,7 @@ func testSite(t *testing.T) string {
 		}
 	}
 	mux.HandleFunc("/{$}", page(testPage))
+	mux.HandleFunc("/login", page(`<title>Login</title><input aria-label="User" autofocus>`))
 	mux.HandleFunc("/second", page("<title>Second</title><h1>Terms</h1>"))
 	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(1500 * time.Millisecond)
@@ -129,7 +130,7 @@ func (t webTester) click(element string) {
 // act returns once the screen has settled, as the tool does.
 func (t webTester) act(steps ...Step) *Frame {
 	t.Helper()
-	if err := t.s.Act(steps); err != nil {
+	if err := t.s.Act(context.Background(), steps); err != nil {
 		t.Fatal(err)
 	}
 	f, settled, err := t.s.Look()
@@ -206,7 +207,7 @@ func TestWeb(t *testing.T) {
 	if _, err := s.Elements(); err == nil {
 		t.Error("elements listed behind a dialog")
 	}
-	if err := s.Act([]Step{{Action: "goto", URL: site}}); err == nil {
+	if err := s.Act(context.Background(), []Step{{Action: "goto", URL: site}}); err == nil {
 		t.Error("went elsewhere behind a dialog")
 	}
 	w.act(Step{Action: "key", Keys: "Return"})
@@ -228,10 +229,10 @@ func TestWeb(t *testing.T) {
 	w.has("elements", w.list(), "The very end", "0 px below")
 	w.act(Step{Action: "goto", URL: strings.TrimPrefix(site, "http://") + "/second"})
 	w.has("status", s.Status(), `Page: "Second"`)
-	if err := s.Act([]Step{{Action: "goto", URL: "http://localhost:1"}}); err == nil || !strings.Contains(err.Error(), "ERR_") {
+	if err := s.Act(context.Background(), []Step{{Action: "goto", URL: "http://localhost:1"}}); err == nil || !strings.Contains(err.Error(), "ERR_") {
 		t.Errorf("no error from a dead address: %v", err)
 	}
-	if err := s.Act([]Step{{Action: "goto", URL: "javascript:alert(1)"}}); err == nil {
+	if err := s.Act(context.Background(), []Step{{Action: "goto", URL: "javascript:alert(1)"}}); err == nil {
 		t.Error("ran a script address")
 	}
 
@@ -246,6 +247,18 @@ func TestWeb(t *testing.T) {
 	if _, err := os.Stat(s.dir); err == nil {
 		t.Error("left the profile behind")
 	}
+}
+
+// Keys reach the page without a click on it first.
+func TestWebKeyboardFocus(t *testing.T) {
+	t.Parallel()
+	site := testSite(t)
+	s := openTestWeb(t, Options{URL: site + "/login"})
+	w := webTester{t, s}
+	w.act(Step{Action: "type", Text: "robin"})
+	w.has("elements", w.list(), `value "robin"`)
+	w.act(Step{Action: "goto", URL: site + "/login"}, Step{Action: "type", Text: "again"})
+	w.has("elements", w.list(), `value "again"`)
 }
 
 // A phone's width is less than Chrome's windows normally go.

@@ -169,6 +169,18 @@ func (c *emuClient) touch(ctx context.Context, x, y int, down bool) error {
 	return err
 }
 
+// key presses and releases a key, by its name in browsers.
+func (c *emuClient) key(ctx context.Context, name string) error {
+	_, err := c.call(ctx, "sendKey", pbBytes(pbInt(nil, 2, 2), 4, []byte(name)))
+	return err
+}
+
+// text types printable ASCII.
+func (c *emuClient) text(ctx context.Context, s string) error {
+	_, err := c.call(ctx, "sendKey", pbBytes(nil, 5, []byte(s)))
+	return err
+}
+
 func (c *emuClient) setClipboard(ctx context.Context, text string) error {
 	_, err := c.call(ctx, "setClipboard", pbBytes(nil, 1, []byte(text)))
 	return err

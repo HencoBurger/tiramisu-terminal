@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +39,7 @@ type stageHost struct {
 type ownedStage struct {
 	stage.Stage
 	scopes []string // guarded by stageHost.mu
+	stageTurn
 }
 
 // StageEnv returns the environment that lets a terminal's programs reach this
@@ -95,17 +98,58 @@ func (a *App) serveStageCall(conn net.Conn) {
 	if err := json.NewDecoder(conn).Decode(&req); err != nil {
 		return
 	}
-	rep, err := a.stageCall(req)
+	// The connection ends early if Claude is interrupted.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = conn.SetReadDeadline(time.Time{})
+	go func() {
+		_, _ = io.Copy(io.Discard, conn)
+		cancel()
+	}()
+	rep, err := a.stageCall(ctx, req)
 	if err != nil {
 		rep = stage.Reply{Error: err.Error()}
 	}
 	_ = json.NewEncoder(conn).Encode(rep)
 }
 
-func (a *App) stageCall(req stage.Request) (stage.Reply, error) {
+// stageCall runs one tool for Claude. Only waiting for the user ends with ctx;
+// anything else is finished, and its reply lost, if Claude is interrupted.
+func (a *App) stageCall(ctx context.Context, req stage.Request) (stage.Reply, error) {
 	if len(req.Args) == 0 {
 		req.Args = json.RawMessage("{}")
 	}
+	if req.Tool == "stage_ask_user" {
+		var args struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(req.Args, &args); err != nil {
+			return stage.Reply{}, err
+		}
+		news, err := a.stageAsk(ctx, req.Owner, strings.TrimSpace(args.Message))
+		if err != nil {
+			return stage.Reply{}, err
+		}
+		rep, err := a.stageCall(ctx, stage.Request{Owner: req.Owner, Tool: "stage_look"})
+		rep.Text = news + rep.Text
+		return rep, err
+	}
+	turn, err := a.claudesTurn(req.Owner)
+	if err != nil {
+		return stage.Reply{}, err
+	}
+	rep, err := a.stageTool(turn, req)
+	if turn.Err() != nil {
+		// Whatever was seen may be the user's doing.
+		return stage.Reply{}, fmt.Errorf("%w. What you were doing was cut short", errStageTaken)
+	}
+	if err == nil && len(rep.PNG) > 0 {
+		rep.Text = a.stageNews(req.Owner) + rep.Text
+	}
+	return rep, err
+}
+
+func (a *App) stageTool(turn context.Context, req stage.Request) (stage.Reply, error) {
 	if req.Tool == "stage_open" {
 		return a.stageOpen(req)
 	}
@@ -150,7 +194,7 @@ func (a *App) stageCall(req stage.Request) (stage.Reply, error) {
 		if err := json.Unmarshal(req.Args, &args); err != nil {
 			return stage.Reply{}, err
 		}
-		if err := s.Act(args.Steps); err != nil {
+		if err := s.Act(turn, args.Steps); err != nil {
 			return stage.Reply{}, err
 		}
 		return stageView(s, image.Rectangle{})

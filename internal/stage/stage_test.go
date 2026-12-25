@@ -58,7 +58,7 @@ func TestSeeAndClick(t *testing.T) {
 	if c := before.Image().RGBAAt(600, 400); c.R != 0xff || c.B != 0 {
 		t.Fatalf("colour before the click = %v, want red", c)
 	}
-	if err := s.Act([]Step{{Action: "click", X: 123, Y: 45, Count: 2}, {Action: "scroll", X: 50, Y: 60, DY: -1}}); err != nil {
+	if err := s.Act(context.Background(), []Step{{Action: "click", X: 123, Y: 45, Count: 2}, {Action: "scroll", X: 50, Y: 60, DY: -1}}); err != nil {
 		t.Fatal(err)
 	}
 	waitLogs(t, s, "press 1 at 123,45", "release 1 at 123,45", "press 1 at 123,45", "release 1 at 123,45", "press 4 at 50,60")
@@ -76,7 +76,7 @@ func TestSeeAndClick(t *testing.T) {
 	if img, err := png.Decode(bytes.NewReader(data)); err != nil || img.Bounds().Dx() != 100 || img.Bounds().Dy() != 50 {
 		t.Fatalf("region: %v %v", img, err)
 	}
-	if err := s.Act([]Step{{Action: "drag", X: 10, Y: 10, ToX: 200, ToY: 100}}); err != nil {
+	if err := s.Act(context.Background(), []Step{{Action: "drag", X: 10, Y: 10, ToX: 200, ToY: 100}}); err != nil {
 		t.Fatal(err)
 	}
 	waitLogs(t, s, "press 1 at 10,10", "release 1 at 200,100")
@@ -86,7 +86,7 @@ func TestType(t *testing.T) {
 	s := openTestApp(t, "1", "")
 	// é is on no key of the default layout, nor is the snowman.
 	const text = "aB!é☃\n"
-	if err := s.Act([]Step{{Action: "type", Text: text}, {Action: "key", Keys: "ctrl+t"}}); err != nil {
+	if err := s.Act(context.Background(), []Step{{Action: "type", Text: text}, {Action: "key", Keys: "ctrl+t"}}); err != nil {
 		t.Fatal(err)
 	}
 	waitLogs(t, s, "key 74 ctrl=true")
@@ -124,7 +124,7 @@ func TestNestedServerIsNotMarked(t *testing.T) {
 
 func TestInvalidBatchDoesNothing(t *testing.T) {
 	s := openTestApp(t, "1", "")
-	err := s.Act([]Step{{Action: "click", X: 5, Y: 5}, {Action: "click", X: 5000, Y: 5}})
+	err := s.Act(context.Background(), []Step{{Action: "click", X: 5, Y: 5}, {Action: "click", X: 5000, Y: 5}})
 	if err == nil || !strings.Contains(err.Error(), "step 2") {
 		t.Fatalf("err = %v", err)
 	}

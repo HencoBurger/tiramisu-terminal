@@ -2,6 +2,7 @@ package stage
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 
 const mcpInstructions = `A stage is a private screen with one app on it (a web page in Chrome, a desktop app, or an Android app on an emulator), so you can test it like a user: see it, click and type. The user can watch it live in Tiramisu.
 Work in a loop: stage_open the app, act with stage_act, and check the returned screenshot before going on. Coordinates are pixels from the top left of the full screenshot. After changing the app's code, call stage_open again to restart it (for a web page, reload it with the key F5 instead).
+If something needs the user, such as signing in, a payment or a captcha, call stage_ask_user: they use the stage's mouse and keyboard themselves and hand it back. Never ask for passwords in the chat. They can also take over on their own; you can't see or use the stage until they hand it back.
 A stage is not a sandbox: the app has the user's files and network. If the app keeps state in the home folder, give it a temporary one (HOME=$(mktemp -d) ./app) unless the user wants their real data used.
 Web: pass url. If the server isn't running yet, also pass the command that starts it, such as "npm run dev"; it ends with the stage, and opening the stage again needs the command again. The page fills the screen, without tabs or an address bar: use the goto action to open another address, and the keys F5, alt+Left and ctrl+Tab to reload, go back and switch tabs. The browser starts with an empty profile, so nobody is signed in. Console messages, page errors and failed requests are reported with the screenshots. For a phone layout set width to about 390 and height to 844. stage_look with elements gives exact positions and the state of fields.
 Android: pass android with an emulator's name, and a command that installs and starts the app on it, such as "adb install -r app.apk && adb shell am start -n com.example/.MainActivity". ANDROID_SERIAL is set, so adb and Gradle use this emulator; give tools that ignore it (flutter -d) $ANDROID_SERIAL. Starting it takes about a minute; opening it again with another command keeps it running. It starts as a copy of the user's emulator, with the apps and sign-ins on it, so don't act on real accounts beyond what the user asked for. Changes are thrown away when the stage closes. Build long builds before opening the stage.`
@@ -77,6 +79,12 @@ var mcpTools = []object{
 		}),
 	},
 	{
+		"name": "stage_ask_user",
+		"description": "Ask the user to do something on the stage themselves, such as signing in, and wait until they hand it back. Returns a screenshot. " +
+			"Without a message: wait for a user who has already taken over.",
+		"inputSchema": schema(nil, object{"message": prop("string", "What they should do, in a sentence or two")}),
+	},
+	{
 		"name":        "stage_logs",
 		"description": "Return the last lines the app printed (stdout and stderr) and whether it is still running.",
 		"inputSchema": schema(nil, object{"lines": prop("integer", "How many lines (default 100, max 1000)")}),
@@ -113,6 +121,19 @@ func ServeMCP(in io.Reader, out io.Writer) error {
 	// Tool calls run off the read loop so that pings are answered meanwhile.
 	var calls sync.WaitGroup
 	defer calls.Wait()
+	// Waiting for the user ends when the client cancels it or is gone.
+	var waitMu sync.Mutex
+	waiting := map[string]context.CancelFunc{}
+	cancelWait := func(id string) {
+		waitMu.Lock()
+		defer waitMu.Unlock()
+		for w, cancel := range waiting {
+			if id == "" || id == w {
+				cancel()
+			}
+		}
+	}
+	defer cancelWait("")
 	r := bufio.NewReader(in)
 	for {
 		line, err := r.ReadBytes('\n')
@@ -124,6 +145,13 @@ func ServeMCP(in io.Reader, out io.Writer) error {
 			}
 			if json.Unmarshal(line, &msg) != nil {
 				fail(json.RawMessage("null"), -32700, "parse error")
+			} else if msg.Method == "notifications/cancelled" {
+				var p struct {
+					ID json.RawMessage `json:"requestId"`
+				}
+				if json.Unmarshal(msg.Params, &p) == nil && len(p.ID) > 0 {
+					cancelWait(string(p.ID))
+				}
 			} else if len(msg.ID) > 0 && msg.Method != "" { // notifications need no answer
 				switch msg.Method {
 				case "initialize":
@@ -153,11 +181,23 @@ func ServeMCP(in io.Reader, out io.Writer) error {
 						fail(msg.ID, -32602, "unknown tool")
 						break
 					}
+					ctx, cancel := context.WithCancel(context.Background())
+					if p.Name == "stage_ask_user" {
+						waitMu.Lock()
+						waiting[string(msg.ID)] = cancel
+						waitMu.Unlock()
+					}
 					calls.Add(1)
 					go func() {
 						defer calls.Done()
+						defer func() {
+							waitMu.Lock()
+							delete(waiting, string(msg.ID))
+							waitMu.Unlock()
+							cancel()
+						}()
 						dir, _ := os.Getwd()
-						rep, err := call(sock, Request{Owner: owner, Tool: p.Name, Args: p.Args, Dir: dir, Env: os.Environ()})
+						rep, err := call(ctx, sock, Request{Owner: owner, Tool: p.Name, Args: p.Args, Dir: dir, Env: os.Environ()})
 						if err != nil {
 							rep = Reply{Error: err.Error()}
 						}

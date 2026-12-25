@@ -390,6 +390,8 @@ func (s *web) navigate(ctx context.Context, addr string) error {
 	if page == nil {
 		return errors.New("no page is open")
 	}
+	// A new browser has the keyboard in its address bar, which is out of sight.
+	_ = s.cdp.call(ctx, page.session, "Page.bringToFront", nil, nil)
 	// Going elsewhere would answer it unseen.
 	if d := s.dialog(); d != "" {
 		return fmt.Errorf("the page is showing a dialog, answer that first: %s", d)
@@ -477,9 +479,11 @@ func (s *web) Elements() (string, error) {
 	return "Elements, with their centre:\n" + list, nil
 }
 
-func (s *web) Act(steps []Step) error {
+func (s *web) Act(ctx context.Context, steps []Step) error {
 	s.actMu.Lock()
 	defer s.actMu.Unlock()
+	ctx, end := turn(s.ctx, ctx)
+	defer end()
 	check := func(st Step) error {
 		if st.Action == "goto" {
 			_, err := webURL(st.URL)
@@ -487,12 +491,12 @@ func (s *web) Act(steps []Step) error {
 		}
 		return st.check(s.w, s.h)
 	}
-	return runSteps(s.ctx, steps, check, func(st Step) error {
+	return runSteps(ctx, steps, check, func(st Step) error {
 		if st.Action == "goto" {
 			addr, _ := webURL(st.URL)
-			return s.navigate(s.ctx, addr)
+			return s.navigate(ctx, addr)
 		}
-		return s.screen.do(st)
+		return s.screen.do(st, ctx.Done())
 	})
 }
 

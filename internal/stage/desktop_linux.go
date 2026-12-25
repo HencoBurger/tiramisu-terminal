@@ -243,11 +243,34 @@ func (s *desktop) Elements() (string, error) {
 	return "", errors.New("elements are only available for web pages and Android; use the screenshot")
 }
 
-func (s *desktop) Act(steps []Step) error {
+func (s *desktop) Act(ctx context.Context, steps []Step) error {
 	s.actMu.Lock()
 	defer s.actMu.Unlock()
+	ctx, end := turn(s.ctx, ctx)
+	defer end()
 	check := func(st Step) error { return st.check(s.w, s.h) }
-	return runSteps(s.ctx, steps, check, s.screen.do)
+	return runSteps(ctx, steps, check, func(st Step) error { return s.screen.do(st, ctx.Done()) })
+}
+
+func (s *desktop) Input(in Input) error {
+	if err := in.check(s.w, s.h); err != nil {
+		return err
+	}
+	s.actMu.Lock()
+	defer s.actMu.Unlock()
+	if s.Closed() {
+		return ErrClosed
+	}
+	return s.screen.input(in)
+}
+
+func (s *desktop) LetGo() {
+	s.actMu.Lock()
+	defer s.actMu.Unlock()
+	if !s.Closed() {
+		_ = s.screen.letGo()
+		s.screen.clearClipboard()
+	}
 }
 
 func (s *desktop) Logs(lines int) string { return s.logs.tail(lines) }

@@ -1,6 +1,7 @@
 package stage
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -30,12 +31,14 @@ type Reply struct {
 	Error string `json:"error,omitempty"`
 }
 
-func call(sock string, req Request) (Reply, error) {
+// call gives up when ctx ends, which tells the other side too.
+func call(ctx context.Context, sock string, req Request) (Reply, error) {
 	conn, err := net.DialTimeout("unix", sock, 5*time.Second)
 	if err != nil {
 		return Reply{}, fmt.Errorf("Tiramisu is not reachable (was it restarted? open a new terminal tab): %w", err)
 	}
 	defer conn.Close()
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return Reply{}, err
 	}

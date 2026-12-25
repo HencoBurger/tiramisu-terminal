@@ -5,50 +5,75 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"tiramisu/internal/app"
 	"tiramisu/internal/stage"
 )
 
 // stageFrameInterval paces the live view. Unchanged frames aren't redrawn.
 const stageFrameInterval = 150 * time.Millisecond
 
-// stagePanel is a read-only live view of the stage a terminal's Claude session
-// is testing an app on. It follows the terminal, not one stage: when Claude
+// stageHandsInterval is for when the user is using the stage themselves.
+const stageHandsInterval = 40 * time.Millisecond
+
+// stagePanel is a live view of the stage a terminal's Claude session is testing
+// an app on. The user can take it over, and hand it back. It follows the terminal, not one stage: when Claude
 // restarts the app, the same tab shows the new one.
 type stagePanel struct {
 	ui    *UI
 	owner string
 
 	root   fyne.CanvasObject
-	img    *canvas.Image
+	screen *stageScreen
 	status *widget.Label
+	bar    *fyne.Container
+	take   *widget.Button // Take over, or Hand back
 	stop   *widget.Button
+	ask    *fyne.Container // what Claude wants the user to do
+	asking *widget.Label
+	no     *widget.Button
+
+	shown   stage.Stage
+	control app.StageControl
 
 	watch chan struct{} // closed to end the running watcher; nil while hidden
 }
 
 func newStagePanel(u *UI, st *TabState) *stagePanel {
 	p := &stagePanel{ui: u, owner: st.StageOwner}
-	p.img = canvas.NewImageFromImage(nil)
-	p.img.FillMode = canvas.ImageFillContain
+	p.screen = newStageScreen()
 	p.status = widget.NewLabel("")
 	p.status.Truncation = fyne.TextTruncateEllipsis
 	p.stop = widget.NewButtonWithIcon("Stop", theme.MediaStopIcon(), func() { u.app.StageClose(p.owner) })
 	p.stop.Importance = widget.LowImportance
-	bar := container.New(layout.NewBorderLayout(nil, nil, nil, p.stop), p.stop, p.status)
-	p.root = container.NewBorder(bar, nil, nil, nil, p.img)
+	p.take = widget.NewButton("Take over", p.takeOrHandBack)
+	buttons := container.NewHBox(p.take, p.stop)
+	p.bar = container.New(layout.NewBorderLayout(nil, nil, nil, buttons), buttons, p.status)
+
+	p.asking = widget.NewLabel("")
+	p.asking.Wrapping = fyne.TextWrapWord
+	p.no = widget.NewButton("No thanks", func() { go u.app.StageHandBack(p.owner) })
+	noBox := container.NewVBox(p.no)
+	p.ask = container.New(layout.NewBorderLayout(nil, nil, nil, noBox), noBox, p.asking)
+	p.ask.Hide()
+	p.root = container.NewBorder(container.NewVBox(p.bar, p.ask), nil, nil, nil, p.screen)
 	p.showStage(nil)
 	return p
 }
 
 func (p *stagePanel) Object() fyne.CanvasObject { return p.root }
-func (p *stagePanel) focus()                    {}
-func (p *stagePanel) persistState()             {}
+
+func (p *stagePanel) focus() {
+	if p.control.Taken {
+		p.ui.win.Canvas().Focus(p.screen)
+	}
+}
+
+func (p *stagePanel) persistState() {}
 
 func (p *stagePanel) onShow() {
 	if p.watch != nil {
@@ -68,15 +93,17 @@ func (p *stagePanel) onHide() {
 // onClose ends the stage: closing its tab is how the user dismisses it.
 func (p *stagePanel) onClose() {
 	p.onHide()
+	p.screen.end(func() {})
 	p.ui.app.StageClose(p.owner)
 }
 
 // follow redraws the view until quit is closed.
 func (p *stagePanel) follow(quit <-chan struct{}) {
-	tick := time.NewTicker(stageFrameInterval)
+	tick := time.NewTimer(0)
 	defer tick.Stop()
 	var shown stage.Stage
 	title := ""
+	var control app.StageControl
 	var last *stage.Frame
 	for {
 		s := p.ui.app.Stage(p.owner)
@@ -86,16 +113,24 @@ func (p *stagePanel) follow(quit <-chan struct{}) {
 			}
 			p.update(quit, func() { p.showStage(s) })
 		}
+		pace := stageFrameInterval
+		if c := p.ui.app.StageControl(p.owner); c != control {
+			control = c
+			p.update(quit, p.refreshControl)
+		}
+		if control.Taken {
+			pace = stageHandsInterval
+		}
 		if s != nil {
 			if f, err := s.Capture(); err == nil && !f.Same(last) {
 				last = f
 				img := f.Image()
 				p.update(quit, func() {
-					p.img.Image = img
-					p.img.Refresh()
+					p.screen.show(img)
 				})
 			}
 		}
+		tick.Reset(pace)
 		select {
 		case <-quit:
 			return
@@ -116,14 +151,114 @@ func (p *stagePanel) update(quit <-chan struct{}, fn func()) {
 }
 
 func (p *stagePanel) showStage(s stage.Stage) {
+	p.shown = s
+	p.refreshControl()
+}
+
+// refreshControl brings the panel in line with whose turn it is.
+func (p *stagePanel) refreshControl() {
+	s := p.shown
+	was := p.control.Taken
+	p.control = p.ui.app.StageControl(p.owner)
 	if s == nil {
+		p.control = app.StageControl{}
+	}
+	if p.control.Taken {
+		p.screen.begin(func(in stage.Input) {
+			if err := p.ui.app.StageInput(p.owner, in); err != nil {
+				debugf("[stage] input: %v", err)
+			}
+		})
+	} else if was {
+		p.screen.end(func() {})
+	}
+	p.take.SetText("Take over")
+	p.take.Importance = widget.LowImportance
+	if p.control.Taken {
+		p.take.SetText("Hand back to Claude")
+		p.take.Importance = widget.HighImportance
+	} else if p.control.Ask != "" {
+		p.take.Importance = widget.HighImportance
+	}
+	p.take.Refresh()
+	p.bar.Refresh() // its size has changed
+	if p.control.Ask != "" {
+		p.asking.SetText("Claude asks you to: " + p.control.Ask)
+		if p.control.Taken {
+			p.no.Hide()
+		} else {
+			p.no.Show()
+		}
+		p.ask.Show()
+	} else {
+		p.ask.Hide()
+	}
+	if s == nil {
+		p.screen.w, p.screen.h = 0, 0
+		p.take.Disable()
 		p.status.SetText("No app is running here. It appears when Claude opens one.")
 		p.stop.Disable()
 		return
 	}
 	w, h := s.Size()
-	p.status.SetText(fmt.Sprintf("%s  ·  %d×%d  ·  view only", s.Title(), w, h))
+	p.screen.w, p.screen.h = w, h
+	who := "Claude has control"
+	if p.control.Taken {
+		who = "You have control, Claude can't see this"
+		if ph, ok := s.(interface{ Phone() bool }); ok && ph.Phone() {
+			who += "  ·  Esc is Back, Home is Home"
+		}
+	}
+	p.status.SetText(fmt.Sprintf("%s  ·  %s  ·  %d×%d", who, s.Title(), w, h))
+	p.take.Enable()
 	p.stop.Enable()
+}
+
+func (p *stagePanel) takeOrHandBack() {
+	if p.control.Taken {
+		p.take.Disable() // until it is done
+		p.screen.end(func() { p.ui.app.StageHandBack(p.owner) })
+		return
+	}
+	if err := p.ui.app.StageTakeOver(p.owner); err != nil {
+		debugf("[stage] take over: %v", err)
+		return
+	}
+	p.refreshControl()
+	p.focus()
+}
+
+// stageTab returns the tab that shows a terminal's stage, or nil.
+func (u *UI) stageTab(owner string) *Tab {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, v := range u.views {
+		for _, t := range v.tabs {
+			if t.State.Type == "stage" && t.State.StageOwner == owner && !t.State.Stopped {
+				return t
+			}
+		}
+	}
+	return nil
+}
+
+// noteStageControl marks the tab of a stage where Claude waits for the user.
+func (u *UI) noteStageControl(owner string) {
+	t := u.stageTab(owner)
+	if t == nil {
+		return
+	}
+	status := StatusIdle
+	if c := u.app.StageControl(owner); c.Ask != "" {
+		status = StatusWaiting
+	}
+	u.mu.Lock()
+	changed := t.State.Status != status
+	t.State.Status = status
+	u.mu.Unlock()
+	if changed {
+		u.refreshTabBar()
+	}
 }
 
 // showStageTab makes sure the stage of a terminal has a tab, right after the
