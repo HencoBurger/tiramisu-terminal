@@ -86,3 +86,54 @@ func TestFilterRealSTEndsString(t *testing.T) {
 		t.Fatalf("filter = %q, want %q (✳ after the ST is ordinary text)", got, want)
 	}
 }
+
+// Claude CLI draws its lines as one ─ and "repeat that". The emulator repeated
+// the last ASCII character instead.
+func TestRepeatOfNonASCII(t *testing.T) {
+	line := strings.Repeat("─", 9)
+	for name, c := range map[string]struct{ in, want string }{
+		"line":          {"f(x)\r\n─\x1b[8b", line},
+		"ascii":         {"é\r\n-\x1b[8b", "---------"},
+		"no count":      {")\r\n─\x1b[b", "──"},
+		"zero":          {")\r\n─\x1b[0b", "──"},
+		"colour before": {")\r\n\x1b[38;5;244m─\x1b[8b\x1b[m end", line + " end"},
+		"colour within": {")\r\n─\x1b[1m\x1b[8b", line},
+		"charset":       {")\r\n─\x1b(B\x1b[8b", line},
+		"last of many":  {")\r\n╭─\x1b[2b╮", "╭───╮"},
+		"accent":        {")\r\nxé\x1b[2b", "xééé"},
+		"wide":          {")\r\n語\x1b[2b", "語 語 語"},
+		"other csi":     {")\r\n─\x1b[3Cx\x1b[2D\x1b[1Cy", "─   y"},
+	} {
+		for _, split := range []bool{false, true} { // PTY reads end anywhere
+			v := newTestView()
+			go v.replyLoop()
+			if split {
+				for _, b := range []byte(c.in) {
+					v.emWrite([]byte{b})
+				}
+			} else {
+				v.emWrite([]byte(c.in))
+			}
+			got := screenRow(v, 1)
+			v.em.Close()
+			if got != c.want {
+				t.Errorf("%s (split %v): %q, want %q", name, split, got, c.want)
+			}
+		}
+	}
+}
+
+// Nothing but REPs and titles is changed, however the output is cut up.
+func TestFilterPassesTheRestThrough(t *testing.T) {
+	in := "a─\x1b[1;31mb\x1b[?25l\x1b\x1b[H\x1b(B\x1b7é\x1b[2\x1b[K\x1b[12\x18x\x1bP1$r\x1b\\\x1b]0;t\x1b\\-\x1b[4b\x1b[123456789b\x1b[31m"
+	for _, step := range []int{1, 3, len(in)} {
+		var f stFilter
+		var out []byte
+		for i := 0; i < len(in); i += step {
+			out = append(out, f.filter([]byte(in[i:min(i+step, len(in))]))...)
+		}
+		if string(out) != in {
+			t.Errorf("in steps of %d:\n%q, want\n%q", step, out, in)
+		}
+	}
+}
