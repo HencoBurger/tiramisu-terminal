@@ -181,8 +181,8 @@ func (it *tabItem) CreateRenderer() fyne.WidgetRenderer {
 	tabName, status, claudeLive := st.Name, st.Status, st.Type == "terminal" && st.ClaudeLive
 	stopped := st.Stopped
 	// Quiet: nothing is going on in the tab — it is stopped, or a terminal at
-	// its prompt. Drawn dimmed so the tabs in use stand out.
-	quiet := stopped || (st.Type == "terminal" && st.ShellIdle)
+	// its prompt or not started yet. Drawn dimmed so the tabs in use stand out.
+	quiet := stopped || (st.Type == "terminal" && (st.ShellIdle || st.Dormant))
 	st.mu.Unlock()
 
 	lifted := it.ui.dragging == it.tab

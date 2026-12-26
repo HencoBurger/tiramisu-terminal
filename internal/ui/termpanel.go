@@ -151,6 +151,9 @@ type paneNode struct {
 
 func newTerminalPanel(u *UI, st *TabState) *terminalPanel {
 	t := &terminalPanel{ui: u, tab: st}
+	st.mu.Lock()
+	st.Dormant = true // until the first show boots the shell
+	st.mu.Unlock()
 	primary := t.newPane(st.ID)
 	t.panes = []*termPane{primary}
 	t.tree = &paneNode{pane: primary}
@@ -231,6 +234,13 @@ func (t *terminalPanel) onShow() {
 	// Seeing the tab acknowledges a finished dot (a command's or Claude's).
 	if s := t.tab.Status; s == StatusDone || s == StatusError {
 		t.tab.setStatus(StatusIdle)
+		t.ui.refreshTabBar()
+	}
+	t.tab.mu.Lock()
+	woke := t.tab.Dormant
+	t.tab.Dormant = false
+	t.tab.mu.Unlock()
+	if woke {
 		t.ui.refreshTabBar()
 	}
 	t.mu.Lock()

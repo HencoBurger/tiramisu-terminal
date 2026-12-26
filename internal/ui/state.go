@@ -97,6 +97,9 @@ type TabState struct {
 	// Terminal tabs (transient): nothing is running under the tab's shells —
 	// it sits at a prompt. Kept up to date by terminalPanel.syncClaude.
 	ShellIdle bool
+	// Terminal tabs (transient): the tab hasn't been shown since the window
+	// opened, so its shell hasn't been started yet.
+	Dormant bool
 	// Stopped tabs (persisted) keep their place in the tab bar but run no
 	// process; see UI.stopTab.
 	Stopped bool

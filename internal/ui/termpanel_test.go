@@ -124,3 +124,21 @@ func TestClaudeTabStatus(t *testing.T) {
 		}
 	}
 }
+
+// A terminal that hasn't been shown since the window opened has no shell yet:
+// its tab is marked dormant (drawn dimmed) until the first show.
+func TestTerminalDormantUntilShown(t *testing.T) {
+	u, ids := newShellForTest(t, "api")
+	u.selectSession(ids["api"])
+	settle()
+	st := &TabState{ID: "term-dormant", Type: "terminal", Name: "sh"}
+	p := newTerminalPanel(u, st)
+	defer p.onClose()
+	if !st.Dormant {
+		t.Fatal("a terminal that was never shown is not dormant")
+	}
+	p.onShow()
+	if st.Dormant {
+		t.Fatal("the terminal is still dormant after being shown")
+	}
+}
