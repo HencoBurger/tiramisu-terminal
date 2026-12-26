@@ -58,14 +58,27 @@ func TestHistoryView(t *testing.T) {
 
 	// With a session on screen, its own entries come first.
 	u.sessionView.session = &app.WindowSession{ID: ids["web"]}
+	if h = newHistoryView(u); len(h.where.Options) != 2 {
+		t.Errorf("no tab is on screen, but there is a choice of %q", h.where.Options)
+	}
+	u.tabs = []*Tab{{State: &TabState{ID: "t1", Type: "terminal", Name: "server"}, content: newStoppedPanel(u, &TabState{})}}
+	u.active = 0
 	h = newHistoryView(u)
-	h.all = []app.InputEntry{{Text: "a", Session: ids["api"]}, {Text: "w", Session: ids["web"]}, {Text: "?"}, {Text: "gone", Session: "gone"}}
-	h.filter()
-	if len(h.shown) != 1 || h.shown[0].Text != "w" || !strings.Contains(h.text.Text, "web") {
+	h.tabs["t1"] = "server" // this view isn't among the running ones
+	h.all = []app.InputEntry{
+		{Text: "a", Session: ids["api"]}, {Text: "w", Session: ids["web"], Tab: "t2"}, {Text: "?"},
+		{Text: "gone", Session: "gone"}, {Text: "mine", Session: ids["web"], Tab: "t1"},
+	}
+	h.where.SetSelected(thisTab)
+	if len(h.shown) != 1 || h.shown[0].Text != "mine" || !strings.Contains(h.text.Text, "server") {
+		t.Errorf("%+v %q", h.shown, h.text.Text)
+	}
+	h.where.SetSelected(thisSession)
+	if len(h.shown) != 2 || h.shown[0].Text != "w" || !strings.Contains(h.text.Text, "a closed tab") || !strings.Contains(h.text.Text, "web") {
 		t.Errorf("%+v %q", h.shown, h.text.Text)
 	}
 	h.where.SetSelected(allSessions)
-	if len(h.shown) != 4 {
+	if len(h.shown) != 5 {
 		t.Errorf("%+v", h.shown)
 	}
 	h.pick(3)

@@ -39,9 +39,10 @@ type InputEntry struct {
 	Kind InputKind `json:"kind"`
 	Text string    `json:"text"`
 	Dir  string    `json:"dir,omitempty"`
-	// Session is the window session it was entered in; "" if unknown. Claude is
-	// the CLI's own session.
+	// Session and Tab are the ids of the window session and the tab in it that it
+	// was entered in; "" if unknown. Claude is the CLI's own session.
 	Session string `json:"session,omitempty"`
+	Tab     string `json:"tab,omitempty"`
 	Claude  string `json:"claude,omitempty"`
 }
 
@@ -131,7 +132,7 @@ func (a *App) RecordInput(kind InputKind, id, text, dir string, at time.Time) {
 	}
 	e := InputEntry{At: at.UnixMilli(), Kind: kind, Text: a.hideSecrets(id, text), Dir: dir}
 	if a.SessionOf != nil {
-		e.Session = a.SessionOf(id)
+		e.Session, e.Tab = a.SessionOf(id), tabOfPane(id)
 	}
 	h, err := a.openHistory()
 	if err == nil {
@@ -143,10 +144,29 @@ func (a *App) RecordInput(kind InputKind, id, text, dir string, at time.Time) {
 	}
 }
 
-// claudeLinks tells which window session a session of the Claude CLI is in.
+// inputPlace is a tab of a window session.
+type inputPlace struct{ session, tab string }
+
+// fill completes what isn't known of where a prompt was entered.
+func (p inputPlace) fill(e *InputEntry) {
+	if e.Session == "" {
+		e.Session = p.session
+	}
+	if e.Tab == "" && e.Session == p.session {
+		e.Tab = p.tab
+	}
+}
+
+// tabOfPane is the tab a terminal pane ("<tab>" or "<tab>/p<n>") is in.
+func tabOfPane(id string) string {
+	tab, _, _ := strings.Cut(id, "/")
+	return tab
+}
+
+// claudeLinks tells where a session of the Claude CLI is.
 type claudeLinks struct {
 	mu   sync.Mutex
-	seen map[string]string
+	seen map[string]inputPlace
 }
 
 // LinkClaudeSession notes that the user entered something in a Claude CLI, in
@@ -159,18 +179,18 @@ func (a *App) LinkClaudeSession(claude, id string) {
 		a.links.mu.Lock()
 		defer a.links.mu.Unlock()
 		if a.links.seen == nil {
-			a.links.seen = map[string]string{}
+			a.links.seen = map[string]inputPlace{}
 		}
-		a.links.seen[claude] = session
+		a.links.seen[claude] = inputPlace{session, tabOfPane(id)}
 	}
 }
 
 var resumeRe = regexp.MustCompile(`--resume ([0-9a-fA-F-]+)`)
 
-// claudeLinks returns the window session by Claude session: of what was entered
+// claudeLinks returns the places by Claude session: of what was entered
 // since the start, and of the conversations open in saved tabs.
-func (a *App) claudeLinks() map[string]string {
-	links := map[string]string{}
+func (a *App) claudeLinks() map[string]inputPlace {
+	links := map[string]inputPlace{}
 	if dir, err := a.sessionsDir(); err == nil {
 		files, _ := filepath.Glob(filepath.Join(globQuote(dir), "*.json"))
 		for _, f := range files {
@@ -181,7 +201,7 @@ func (a *App) claudeLinks() map[string]string {
 			}
 			for _, t := range ws.Tabs {
 				if m := resumeRe.FindStringSubmatch(t.ResumeCommand); m != nil {
-					links[m[1]] = ws.ID
+					links[m[1]] = inputPlace{ws.ID, t.ID}
 				}
 			}
 		}
@@ -203,8 +223,8 @@ func (a *App) InputHistory() ([]InputEntry, error) {
 	list, err := h.load()
 	links := a.claudeLinks() // for prompts from before they were noted
 	for i, e := range list {
-		if e.Session == "" && e.Claude != "" {
-			list[i].Session = links[e.Claude]
+		if e.Claude != "" {
+			links[e.Claude].fill(&list[i])
 		}
 	}
 	slices.SortStableFunc(list, func(x, y InputEntry) int { return int(y.At - x.At) })
@@ -223,7 +243,7 @@ func (a *App) DeleteInput(e InputEntry) error {
 		return err
 	}
 	return replaceFile(h.path, encodeInputs(slices.DeleteFunc(list, func(x InputEntry) bool {
-		x.Session = e.Session // which may have been filled in
+		x.Session, x.Tab = e.Session, e.Tab // which may have been filled in
 		return x == e
 	})))
 }
@@ -283,7 +303,7 @@ func (a *App) CopyClaudeHistory() {
 	data, _ := json.Marshal(copied)
 	links := a.claudeLinks()
 	for i, e := range fresh {
-		fresh[i].Session = links[e.Claude]
+		links[e.Claude].fill(&fresh[i])
 	}
 	if err := h.append(fresh); err != nil {
 		log.Printf("[history] %v", err)

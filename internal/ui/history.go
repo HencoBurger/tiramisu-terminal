@@ -17,15 +17,15 @@ var historyKinds = []struct {
 	kind  app.InputKind
 }{{"Everything", ""}, {"Claude", app.InputClaude}, {"Terminal", app.InputShell}, {"Chat", app.InputChat}}
 
-const thisSession, allSessions = "This session", "All sessions"
+const thisTab, thisSession, allSessions = "This tab", "This session", "All sessions"
 
 // historyView lists what the user has entered, to look it up and use it again.
 type historyView struct {
 	ui     *UI
 	target *termView // the terminal to enter a text in again; may be nil
 
-	session string            // the one on screen; "" if there is none
-	names   map[string]string // of sessions, by id
+	session, tab string            // on screen; "" if there is none, or nothing is entered there
+	names, tabs  map[string]string // of sessions, and of the open tabs, by id
 
 	all, shown []app.InputEntry
 	picked     int // in shown; -1 is none
@@ -50,7 +50,7 @@ func (u *UI) showHistory() {
 }
 
 func newHistoryView(u *UI) *historyView {
-	h := &historyView{ui: u, picked: -1, names: map[string]string{}}
+	h := &historyView{ui: u, picked: -1, names: map[string]string{}, tabs: map[string]string{}}
 	if u.session != nil {
 		h.session = u.session.ID
 	}
@@ -58,7 +58,17 @@ func newHistoryView(u *UI) *historyView {
 	for _, s := range sessions {
 		h.names[s.ID] = s.Name
 	}
+	u.mu.Lock()
+	for _, v := range u.views {
+		for _, t := range v.tabs {
+			h.tabs[t.State.ID] = t.State.Name
+		}
+	}
+	u.mu.Unlock()
 	if t := u.activeTab(); t != nil {
+		if t.State.Type == "terminal" || t.State.Type == "chat" {
+			h.tab = t.State.ID
+		}
 		if tp, ok := t.content.(*terminalPanel); ok {
 			if p := tp.activePane(); p != nil {
 				h.target = p.view
@@ -103,7 +113,11 @@ func newHistoryView(u *UI) *historyView {
 	h.kind = widget.NewSelect(names, nil)
 	h.kind.SetSelected(names[0])
 	h.kind.OnChanged = func(string) { h.filter() }
-	h.where = widget.NewSelect([]string{thisSession, allSessions}, nil)
+	places := []string{thisSession, allSessions}
+	if h.session != "" && h.tab != "" {
+		places = append([]string{thisTab}, places...)
+	}
+	h.where = widget.NewSelect(places, nil)
 	h.where.SetSelected(thisSession)
 	if h.session == "" {
 		h.where.SetSelected(allSessions)
@@ -148,7 +162,7 @@ func (h *historyView) filter() {
 	words := strings.Fields(strings.ToLower(h.search.Text))
 	h.shown = nil
 	for _, e := range h.all {
-		if h.where.Selected == thisSession && e.Session != h.session {
+		if h.where.Selected != allSessions && e.Session != h.session || h.where.Selected == thisTab && e.Tab != h.tab {
 			continue
 		}
 		if (kind == "" || e.Kind == kind) && hasWords(strings.ToLower(e.Text), words) {
@@ -189,6 +203,11 @@ func (h *historyView) pick(i int) {
 	}
 	e := h.shown[i]
 	where := string(e.Kind)
+	if name := h.tabs[e.Tab]; name != "" {
+		where = name + "  ·  " + where
+	} else if e.Tab != "" {
+		where = "a closed tab  ·  " + where
+	}
 	if name := h.names[e.Session]; name != "" {
 		where = name + "  ·  " + where
 	} else if e.Session != "" {

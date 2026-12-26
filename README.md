@@ -297,7 +297,8 @@ Everything you enter is kept, so you can find it and use it again: prompts to th
 Claude CLI, commands in terminals, and messages in chat tabs. Open it with
 **+ → History…** or `Ctrl+Shift+H`. Search, pick an entry, and **Copy** it or
 **Put in terminal**, which types it without pressing Enter. It shows what you
-entered in the session on screen; choose *All sessions* to search everything.
+entered in the session on screen; choose *This tab* for less, or *All sessions* to
+search everything.
 
 - It is kept in `~/.tiramisu/history.jsonl`, which only you can read. Nothing is
   sent anywhere.

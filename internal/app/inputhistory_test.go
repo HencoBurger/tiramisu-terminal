@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -146,7 +147,7 @@ func TestInputHistoryFromSeveralWindows(t *testing.T) {
 
 func TestInputHistorySessions(t *testing.T) {
 	a, dir := historyApp(t)
-	a.SessionOf = func(id string) string { return "of-" + id }
+	a.SessionOf = func(id string) string { return "of-" + id[:1] }
 	enter := func(at int64, text, claude string) {
 		line, _ := json.Marshal(map[string]any{"display": text, "timestamp": at, "project": "/p", "sessionId": claude})
 		f, err := os.OpenFile(filepath.Join(dir, "history.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -166,8 +167,9 @@ func TestInputHistorySessions(t *testing.T) {
 			if e.Kind == InputClaude && e.Dir != "/p" {
 				continue // of a Claude running on this computer
 			}
-			if w, ok := want[e.Text]; ok && e.Session != w {
-				t.Errorf("%q is of session %q, want %q", e.Text, e.Session, w)
+			got := strings.Trim(e.Session+" "+e.Tab, " ")
+			if w, ok := want[e.Text]; ok && got != w {
+				t.Errorf("%q is of %q, want %q", e.Text, got, w)
 			}
 			delete(want, e.Text)
 		}
@@ -177,17 +179,17 @@ func TestInputHistorySessions(t *testing.T) {
 	}
 	enter(1000, "old", "aaaa-1111")
 	enter(1001, "older, in no tab", "bbbb-2222")
-	a.LinkClaudeSession("cccc-3333", "x")
+	a.LinkClaudeSession("cccc-3333", "x/p2")
 	enter(1002, "now", "cccc-3333")
-	a.RecordInput(InputShell, "y", "ls", "", time.Now())
-	check(map[string]string{"old": "", "older, in no tab": "", "now": "of-x", "ls": "of-y"})
+	a.RecordInput(InputShell, "y/p3", "ls", "", time.Now())
+	check(map[string]string{"old": "", "older, in no tab": "", "now": "of-x x", "ls": "of-y y"})
 
 	// A tab turns out to have the old conversation.
 	ws := WindowSession{ID: "shop", Tabs: []TabConfig{{ID: "t", ResumeCommand: "env 'HOME=/h' claude --resume aaaa-1111"}}}
 	if err := a.SaveWindowSessionFile(ws); err != nil {
 		t.Fatal(err)
 	}
-	check(map[string]string{"old": "shop", "older, in no tab": "", "now": "of-x"})
+	check(map[string]string{"old": "shop t", "older, in no tab": "", "now": "of-x x"})
 
 	// Which session was filled in doesn't get in the way of removing it.
 	list, _ := a.InputHistory()
