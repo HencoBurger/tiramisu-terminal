@@ -101,6 +101,9 @@ type GlobalConfig struct {
 	// (Fyne's styled RichText cannot be selected); the per-message toggle
 	// then flips into the styled view instead.
 	PlainChatText bool `json:"plainChatText,omitempty"`
+	// DisableInputHistory stops recording what the user enters (see
+	// inputhistory.go).
+	DisableInputHistory bool `json:"disableInputHistory,omitempty"`
 	// StageChecks are the projects in which Claude is reminded to test its
 	// changes on a stage (see stagecheck.go), by canonical folder.
 	StageChecks map[string]bool `json:"stageChecks,omitempty"`
@@ -173,6 +176,7 @@ type App struct {
 	termMu           sync.RWMutex
 	stages           stageHost // see stage.go
 	checks           stageChecks
+	links            claudeLinks
 	globalConfig     GlobalConfig
 	globalConfigPath string
 	// configMu guards globalConfig writes from agent goroutines (the trust
@@ -220,6 +224,7 @@ func (a *App) startup(ctx context.Context) {
 	a.loadGlobalConfig()
 	a.migrateOldConfig()
 	a.cleanupOrphanScrollback()
+	go a.CopyClaudeHistory() // see inputhistory.go
 }
 
 // Startup and Shutdown expose the lifecycle hooks as package functions rather

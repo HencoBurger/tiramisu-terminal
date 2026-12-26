@@ -65,6 +65,9 @@ func (u *UI) showSettings() {
 	termNotify := widget.NewCheck("Notify when long terminal commands finish", nil)
 	termNotify.SetChecked(!cfg.DisableTermNotify)
 
+	record := widget.NewCheck("Record what I enter in terminals and chats (+ menu → History)", nil)
+	record.SetChecked(!cfg.DisableInputHistory)
+
 	general := labeledForm(
 		formRow{"Notification sound", soundSel},
 		formRow{"Permission mode", permSel},
@@ -75,6 +78,7 @@ func (u *UI) showSettings() {
 	general.Add(plainChat)
 	general.Add(pasteWarn)
 	general.Add(termNotify)
+	general.Add(record)
 
 	limits := labeledForm(
 		formRow{"Context budget (tokens, 0=auto)", ctxBudget},
@@ -314,6 +318,8 @@ func (u *UI) showSettings() {
 		cfg.PlainChatText = plainChat.Checked
 		cfg.DisablePasteWarning = !pasteWarn.Checked
 		cfg.DisableTermNotify = !termNotify.Checked
+		u.app.CopyClaudeHistory() // up to now, by the old setting
+		cfg.DisableInputHistory = !record.Checked
 		cfg.CustomInstructions = customInstr.Text
 		cfg.ContextBudgetTokens = atoiOr(ctxBudget.Text, 0)
 		cfg.MaxToolOutputChars = atoiOr(maxToolOut.Text, 0)

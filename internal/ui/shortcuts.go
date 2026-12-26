@@ -20,6 +20,7 @@ func (u *UI) actionHandlers() map[string]func() {
 		"switch-session":  func() { u.showSessionSwitcher() },
 		"toggle-sessions": func() { u.sidebar.toggle() },
 		"claude-session":  func() { u.showClaudeSessionPicker() },
+		"history":         func() { u.showHistory() },
 		"split-right":     func() { u.splitActivePane(true) },
 		"split-down":      func() { u.splitActivePane(false) },
 		"close-pane":      func() { u.closeActivePane() },
@@ -35,6 +36,7 @@ func (u *UI) installShortcuts() {
 	handlers := u.actionHandlers()
 	bindings := effectiveKeybindings(u.app.GetGlobalConfig().Keybindings)
 
+	u.shortcutFuncs = map[string]func(){}
 	for action, spec := range bindings {
 		fn, ok := handlers[action]
 		if !ok {
@@ -48,6 +50,7 @@ func (u *UI) installShortcuts() {
 		sc := &desktop.CustomShortcut{KeyName: chord.Key, Modifier: chord.Mod}
 		f := fn
 		c.AddShortcut(sc, func(fyne.Shortcut) { f() })
+		u.shortcutFuncs[sc.ShortcutName()] = f
 		u.installedShortcuts = append(u.installedShortcuts, sc)
 	}
 
@@ -59,6 +62,16 @@ func (u *UI) installShortcuts() {
 		c.AddShortcut(sc, func(fyne.Shortcut) { u.setActive(idx) })
 		u.installedShortcuts = append(u.installedShortcuts, sc)
 	}
+}
+
+// runShortcut runs the action a shortcut is bound to, for a widget that gets the
+// shortcuts itself. It reports whether there is one.
+func (u *UI) runShortcut(sc fyne.Shortcut) bool {
+	f := u.shortcutFuncs[sc.ShortcutName()]
+	if f != nil {
+		f()
+	}
+	return f != nil
 }
 
 // reinstallShortcuts swaps to the current config's bindings: it removes exactly

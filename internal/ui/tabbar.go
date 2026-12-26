@@ -112,6 +112,8 @@ func (tb *tabBar) showAddMenu() {
 		u.newClaudeMenuItem(),
 		fyne.NewMenuItem("Open Claude Session…", func() { u.showClaudeSessionPicker() }),
 		fyne.NewMenuItem("New Editor", func() { u.addTab("ide", "", "") }),
+		fyne.NewMenuItemSeparator(),
+		fyne.NewMenuItem("History…", func() { u.showHistory() }),
 	}
 	pop := widget.NewPopUpMenu(fyne.NewMenu("", items...), u.win.Canvas())
 	// Right-align the menu under the "+" button so it drops down from the

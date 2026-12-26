@@ -94,8 +94,11 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 		c.buildHeaderLeft(), container.NewHBox(c.meterLbl, c.agentsBtn), widget.NewLabel("")))
 
 	c.input = newChatInput(u, chatInputCallbacks{
-		submit:     c.onSubmit,
-		command:    c.onCommand,
+		submit:  c.onSubmit,
+		command: c.onCommand,
+		entered: func(text string) {
+			go u.app.RecordInput(app.InputChat, c.tab.ID, text, c.tab.WorkDir, time.Now())
+		},
 		attach:     func() { c.attachClipboardImage(true) },
 		pasteImage: func() { c.attachClipboardImage(false) },
 		stop: func() {

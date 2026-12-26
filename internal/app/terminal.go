@@ -35,6 +35,14 @@ func (s *PTYSession) wait() {
 	s.waitOnce.Do(func() { _ = s.cmd.Wait() })
 }
 
+// pid is that of the program the terminal was started with; 0 if there is none.
+func (s *PTYSession) pid() int {
+	if s == nil || s.cmd == nil || s.cmd.Process == nil {
+		return 0
+	}
+	return s.cmd.Process.Pid
+}
+
 // TerminalStart creates a new PTY session running the user's shell.
 func (a *App) TerminalStart(sessionID string, cols, rows int, workDir string) error {
 	shell := os.Getenv("SHELL")

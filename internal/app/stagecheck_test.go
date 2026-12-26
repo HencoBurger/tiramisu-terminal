@@ -41,7 +41,9 @@ func newCheck(t *testing.T) checkFixture {
 	c.git("init", "-q", "-b", "main")
 	c.write("old.js", time.Hour)
 	c.git("add", ".")
+	t.Setenv("GIT_COMMITTER_DATE", time.Now().Add(-time.Hour).Format(time.RFC3339))
 	c.git("commit", "-qm", "start")
+	os.Unsetenv("GIT_COMMITTER_DATE")
 	if err := a.SetStageChecks(c.dir, true); err != nil {
 		t.Fatal(err)
 	}

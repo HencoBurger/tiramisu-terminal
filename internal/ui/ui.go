@@ -84,6 +84,7 @@ type UI struct {
 	// installedShortcuts records what installShortcuts registered so
 	// reinstallShortcuts can remove exactly those objects on rebind.
 	installedShortcuts []fyne.Shortcut
+	shortcutFuncs      map[string]func() // by shortcut name
 
 	// unsub collects bus unsubscribe funcs, released on shutdown.
 	unsub []func()

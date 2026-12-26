@@ -24,6 +24,8 @@ func newTestView() *termView {
 		em: em, defFg: termDefaultFg, defBg: termDefaultBg,
 		lastCols: 80, lastRows: 24,
 		sendPTY: func([]byte) {},
+		// Without an atlas there is no drawing: a render is never due.
+		renderScheduled: true,
 	}
 }
 

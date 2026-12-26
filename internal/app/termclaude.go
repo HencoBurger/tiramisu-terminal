@@ -115,16 +115,14 @@ func (a *App) TerminalBusy(termID string) (busy, known bool) {
 // TerminalDir is the folder a terminal is in: that of the Claude CLI running
 // there, else of its shell. "" if that can't be told.
 func (a *App) TerminalDir(termID string) string {
-	pid := 0
 	if c, ok := a.TerminalClaudeSession(termID); ok {
-		pid = c.PID
-	} else {
-		a.termMu.RLock()
-		if s := a.terminals[termID]; s != nil && s.cmd != nil && s.cmd.Process != nil {
-			pid = s.cmd.Process.Pid
-		}
-		a.termMu.RUnlock()
+		return procDir(c.PID)
 	}
+	return a.TerminalShellDir(termID)
+}
+
+// procDir is a process's current folder, "" if that can't be told.
+func procDir(pid int) string {
 	if pid == 0 {
 		return ""
 	}

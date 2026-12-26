@@ -51,6 +51,13 @@ type termView struct {
 	onReady    func()
 	readyFired bool
 
+	// onEntered gets what the user entered, right before it goes to the
+	// program, or "" if that can't be seen (see termentered.go). hidesInput tells whether the program reads
+	// a password or the like. Both optional.
+	onEntered  func(text string, at time.Time)
+	hidesInput func() bool
+	typed      typedLine // UI goroutine only
+
 	// emMu guards every access to em. SafeEmulator locks each call
 	// individually, but CellAt hands back a live *uv.Cell pointer into the
 	// screen buffer — dereferencing it after the call returns races with PTY
@@ -448,6 +455,9 @@ func (v *termView) write(b []byte) {
 	if v.onInput != nil {
 		v.onInput()
 	}
+	if v.onEntered != nil {
+		v.noteTyped(b)
+	}
 	v.sendPTY(b)
 }
 
@@ -540,6 +550,10 @@ func (v *termView) TypedShortcut(s fyne.Shortcut) {
 					v.paste()
 					return
 				}
+				// The focused widget gets shortcuts instead of the window.
+				if v.ui.runShortcut(cs) {
+					return
+				}
 			}
 			if b, ok := ctrlByte(cs.KeyName); ok {
 				v.write([]byte{b})
@@ -559,6 +573,11 @@ func (v *termView) paste() {
 		v.write([]byte{0x16})
 		return
 	}
+	v.insert(txt)
+}
+
+// insert enters a text as if it was pasted, with the same guard.
+func (v *termView) insert(txt string) {
 	if strings.Contains(strings.TrimRight(txt, "\n"), "\n") && !v.ui.app.GetGlobalConfig().DisablePasteWarning {
 		lines := strings.Count(strings.TrimRight(txt, "\n"), "\n") + 1
 		v.ui.do(func() {

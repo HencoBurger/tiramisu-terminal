@@ -191,6 +191,8 @@ func (t *terminalPanel) newPane(id string) *termPane {
 			v.outputHook = p.scanOutput       // OSC-133 command markers
 			v.onCmdStart = p.noteCommandStart // Enter / paste starts a command
 			v.onInput = func() { t.setLastInput(p) }
+			v.onEntered = p.recordEntered
+			v.hidesInput = func() bool { return t.ui.app.TerminalHidesInput(id) }
 			p.view = v
 			return p
 		} else {

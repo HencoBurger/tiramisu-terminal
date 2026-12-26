@@ -291,6 +291,27 @@ app-debug.apk, start it, and check the sign-up form"*.
 To run the test against a real emulator:
 `TIRAMISU_TEST_AVD=my_avd go test -run RealEmulator -v ./internal/stage`
 
+## History of what you entered
+
+Everything you enter is kept, so you can find it and use it again: prompts to the
+Claude CLI, commands in terminals, and messages in chat tabs. Open it with
+**+ → History…** or `Ctrl+Shift+H`. Search, pick an entry, and **Copy** it or
+**Put in terminal**, which types it without pressing Enter. It shows what you
+entered in the session on screen; choose *All sessions* to search everything.
+
+- It is kept in `~/.tiramisu/history.jsonl`, which only you can read. Nothing is
+  sent anywhere.
+- Claude prompts come from the CLI's own history, of all your accounts, including
+  those from before and from outside Tiramisu; these are only under *All sessions*,
+  unless their conversation is open in a tab. Long pastes are kept in full from
+  now on; the CLI itself forgets their text after a while.
+- Passwords asked for without showing them (`sudo`, `ssh`) are never recorded, and
+  secrets of the session are replaced by their names. Anything you can see on the
+  screen is recorded, also a key that is part of a command. Put a space in front of
+  a command to leave it out, or remove it in the window.
+- What you type in full-screen programs, such as vim or tmux, isn't recorded.
+- Turn it off in Settings: *Record what I enter in terminals and chats*.
+
 ## Desktop integration (Ubuntu / GNOME icon & launcher)
 
 The app icon (`build/appicon.png`) is embedded in the binary, so the running app
@@ -340,6 +361,7 @@ overview, pinned to the dock, and will use the correct icon everywhere.
 | `Ctrl+1-9` | Jump to tab |
 | `Ctrl+Shift+S` | Switch session |
 | `Ctrl+Shift+B` | Open / close the session drawer |
+| `Ctrl+Shift+H` | History of what you entered |
 
 In a chat tab, type `/` for slash commands (`/plan`, `/diff`, `/model`, `/sessions`, …).
 

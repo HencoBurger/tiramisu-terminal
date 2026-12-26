@@ -107,9 +107,10 @@ func (e *chatEntry) KeyUp(k *fyne.KeyEvent) {
 type chatInputCallbacks struct {
 	submit     func(text string)
 	command    func(action string)
-	attach     func() // attach button (announces if no image found)
-	pasteImage func() // Ctrl+V (silent if no image found)
-	stop       func() // cancel the in-flight run (send button while busy)
+	entered    func(text string) // for the history; may be nil
+	attach     func()            // attach button (announces if no image found)
+	pasteImage func()            // Ctrl+V (silent if no image found)
+	stop       func()            // cancel the in-flight run (send button while busy)
 	skills     func() []app.Skill
 }
 
@@ -251,6 +252,9 @@ func (ci *chatInput) submit() {
 		return
 	}
 	ci.rememberPrompt(text)
+	if ci.cb.entered != nil {
+		ci.cb.entered(text)
+	}
 	ci.draft = ""
 	ci.entry.SetText("")
 	if strings.HasPrefix(text, "/") {
