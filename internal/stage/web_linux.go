@@ -484,17 +484,21 @@ func (s *web) Act(ctx context.Context, steps []Step) error {
 	defer s.actMu.Unlock()
 	ctx, end := turn(s.ctx, ctx)
 	defer end()
+	sized := s.checker()
 	check := func(st Step) error {
 		if st.Action == "goto" {
 			_, err := webURL(st.URL)
 			return err
 		}
-		return st.check(s.w, s.h)
+		return sized(st)
 	}
 	return runSteps(ctx, steps, check, func(st Step) error {
 		if st.Action == "goto" {
 			addr, _ := webURL(st.URL)
 			return s.navigate(ctx, addr)
+		}
+		if st.Action == "resize" {
+			return s.resize(st.Width, st.Height)
 		}
 		if st.Private != nil {
 			if err := s.checkPrivate(ctx, st.Private); err != nil {

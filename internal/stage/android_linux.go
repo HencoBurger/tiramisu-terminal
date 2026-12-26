@@ -114,7 +114,7 @@ func listAVDs(dir string) []string {
 // for this run, if the computer can spare it. Recent Android versions don't
 // hold up with 3 GB: they keep killing apps, the one under test included. With
 // 4 GB that still happens now and then, right after starting.
-func (sdk androidSDK) boost(avd string, freeKB, cpus int) []string {
+func (sdk androidSDK) boost(avd string, freeKB, cpus int) (args []string, ramMB int) {
 	const cores = 4
 	conf := map[string]int{}
 	data, _ := os.ReadFile(filepath.Join(sdk.avds, avd+".avd", "config.ini"))
@@ -126,17 +126,18 @@ func (sdk androidSDK) boost(avd string, freeKB, cpus int) []string {
 			conf[strings.TrimSpace(k)] = n
 		}
 	}
-	var args []string
-	for _, ramMB := range []int{6144, 4096} {
-		if ram := conf["hw.ramSize"]; ram > 0 && ram < ramMB && freeKB/1024 > ramMB+2048 {
-			args = append(args, "-memory", strconv.Itoa(ramMB))
+	ramMB = conf["hw.ramSize"]
+	for _, more := range []int{6144, 4096} {
+		if ramMB > 0 && ramMB < more && freeKB/1024 > more+2048 {
+			args = append(args, "-memory", strconv.Itoa(more))
+			ramMB = more
 			break
 		}
 	}
 	if n := conf["hw.cpu.ncore"]; n > 0 && n < cores && cpus >= 2*cores {
 		args = append(args, "-cores", strconv.Itoa(cores))
 	}
-	return args
+	return args, ramMB
 }
 
 func (sdk androidSDK) check(avd string) error {
@@ -209,9 +210,8 @@ func openAndroid(ctx context.Context, o Options) (*android, error) {
 	if err := sdk.check(o.AVD); err != nil {
 		return nil, err
 	}
-	if free := availableMemory(); free > 0 && free < androidMinFree {
-		return nil, fmt.Errorf("only %.1f GB of memory is available and an emulator needs about 4 GB; close something first",
-			float64(free)/1024/1024)
+	if err := emulators.room(); err != nil {
+		return nil, err
 	}
 	dir, err := stageDir()
 	if err != nil {
@@ -302,14 +302,8 @@ func (s *android) startEmulator(gpu string, onProcess func(int)) error {
 	if !s.keep {
 		args = append(args, "-read-only")
 	}
-	args = append(args, s.sdk.boost(s.avd, availableMemory(), runtime.NumCPU())...)
-	cmd := exec.Command(filepath.Join(s.sdk.root, "emulator", "emulator"), args...)
-	// Emulators share a network helper found through the runtime directory, and
-	// it ends with the emulator that started it. With a directory of its own,
-	// the stage can't take the network from the user's emulators.
-	cmd.Env = append(without(s.sdk.env(), "XDG_RUNTIME_DIR"), "XDG_RUNTIME_DIR="+s.dir)
-	if s.emu, err = startProc(cmd, s.dir+"/emulator", &s.emuLog, true); err != nil {
-		return fmt.Errorf("start the emulator: %w", err)
+	if err := s.launch(args); err != nil {
+		return err
 	}
 	if onProcess != nil {
 		onProcess(s.emu.pid())
@@ -329,6 +323,28 @@ func (s *android) startEmulator(gpu string, onProcess func(int)) error {
 		return nil // awaitBoot reports it, or another rendering mode is tried
 	}
 	return errors.New("the emulator did not start:\n" + s.emuLog.tail(10))
+}
+
+// launch runs the emulator with as much memory as can be spared.
+func (s *android) launch(args []string) error {
+	// One at a time, so that each sees what the others are going to use.
+	emulators.mu.Lock()
+	defer emulators.mu.Unlock()
+	if err := emulators.roomLocked(); err != nil {
+		return err
+	}
+	more, ramMB := s.sdk.boost(s.avd, emulators.free(), runtime.NumCPU())
+	cmd := exec.Command(filepath.Join(s.sdk.root, "emulator", "emulator"), append(args, more...)...)
+	// Emulators share a network helper found through the runtime directory, and
+	// it ends with the emulator that started it. With a directory of its own,
+	// the stage can't take the network from the user's emulators.
+	cmd.Env = append(without(s.sdk.env(), "XDG_RUNTIME_DIR"), "XDG_RUNTIME_DIR="+s.dir)
+	var err error
+	if s.emu, err = startProc(cmd, s.dir+"/emulator", &s.emuLog, true); err != nil {
+		return fmt.Errorf("start the emulator: %w", err)
+	}
+	emulators.add(s.emu, ramMB*1024)
+	return nil
 }
 
 func readToken(dir string, pid int) string {
@@ -382,8 +398,9 @@ func (s *android) awaitBoot(ctx context.Context) error {
 			}
 		}
 		if strings.Contains(out, "unauthorized") {
-			return errors.New("the emulator doesn't accept this adb server: it was started from another home folder. " +
-				"Run `adb kill-server` and try again")
+			return fmt.Errorf("the emulator %s hasn't approved this computer for debugging. Ask the user to start it once themselves, "+
+				"from Android Studio, and to answer \"Allow USB debugging?\" with Always allow. If it did work before, "+
+				"adb was started from another home folder: run `adb kill-server` and try again", s.avd)
 		}
 		if !sleep(ctx, 500*time.Millisecond) {
 			if s.ctx.Err() != nil {

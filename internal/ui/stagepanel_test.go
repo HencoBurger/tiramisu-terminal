@@ -38,6 +38,15 @@ func TestStageTab(t *testing.T) {
 		t.Fatalf("stage tab misplaced, or it took over the session")
 	}
 
+	u.showStageTab("term-1/p2#rider")
+	u.showStageTab("term-1/p2#rider")
+	if len(api.tabs) != 4 || api.tabs[2].State.Name != "Stage rider" || api.tabs[api.active] != was {
+		t.Fatalf("a second stage: %d tabs, %q", len(api.tabs), api.tabs[2].State.Name)
+	}
+	if id := u.sessionOf("term-1/p2#rider"); id != ids["api"] {
+		t.Errorf("its session is %q", id)
+	}
+
 	u.selectSession(ids["api"])
 	settle()
 	u.setActive(1)
@@ -59,6 +68,10 @@ func (f *fakePhone) Phone() bool      { return true }
 func (f *fakePhone) Title() string    { return "phone" }
 func (f *fakePhone) Size() (int, int) { return 540, 1200 }
 
+type fakeWeb struct{ stage.Stage }
+
+func (f *fakeWeb) Resize(w, h int) error { return nil }
+
 func TestStageButtons(t *testing.T) {
 	u, _ := newShellForTest(t, "api")
 	p := newStagePanel(u, &TabState{StageOwner: "nobody"})
@@ -74,6 +87,14 @@ func TestStageButtons(t *testing.T) {
 	p.refreshButtons()
 	if !p.side.Visible() || p.phone.Visible() || p.shot.Disabled() {
 		t.Error("a web page needs the camera and nothing else")
+	}
+	if p.size.Visible() {
+		t.Error("this has a size of its own")
+	}
+	p.shown = &fakeWeb{}
+	p.refreshButtons()
+	if !p.size.Visible() || !p.size.Disabled() || len(p.sizeMenu().Items) != 6 {
+		t.Error("a web page needs sizes, on the user's turn")
 	}
 	p.shown = &fakePhone{}
 	p.refreshButtons()

@@ -28,8 +28,10 @@ const keyGap = 8 * time.Millisecond
 type screen struct {
 	conn *xgb.Conn
 	root xproto.Window
-	w, h int
 	live live
+
+	sizeMu sync.RWMutex // held while a picture is taken, too
+	w, h   int
 
 	keyMu   sync.Mutex
 	keymap  map[uint32]keyPos
@@ -48,7 +50,7 @@ func dialScreen(display int, cookieHex string) (*screen, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := xgb.NewConnNetWithCookieHex(nc, cookieHex)
+	conn, err := connect(nc, cookieHex)
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -74,6 +76,8 @@ func dialScreen(display int, cookieHex string) (*screen, error) {
 }
 
 func (s *screen) capture() (*Frame, error) {
+	s.sizeMu.RLock()
+	defer s.sizeMu.RUnlock()
 	r, err := xproto.GetImage(s.conn, xproto.ImageFormatZPixmap, xproto.Drawable(s.root),
 		0, 0, uint16(s.w), uint16(s.h), 0xffffffff).Reply()
 	if err != nil {
@@ -163,18 +167,23 @@ func (s *screen) fit(id xproto.Window) {
 		return
 	}
 	x, y, w, h := int(g.X), int(g.Y), int(g.Width), int(g.Height)
-	nw, nh := min(w, s.w), min(h, s.h)
+	sw, sh := s.size()
+	nw, nh := min(w, sw), min(h, sh)
 	// Chrome leaves out a pixel when it is to fill the screen.
-	if w == s.w-1 && h == s.h-1 {
-		nw, nh = s.w, s.h
+	if w == sw-1 && h == sh-1 {
+		nw, nh = sw, sh
 	}
-	nx, ny := max(0, min(x, s.w-nw)), max(0, min(y, s.h-nh))
+	nx, ny := max(0, min(x, sw-nw)), max(0, min(y, sh-nh))
 	if nx == x && ny == y && nw == w && nh == h {
 		return
 	}
+	s.place(id, nx, ny, nw, nh)
+}
+
+func (s *screen) place(id xproto.Window, x, y, w, h int) {
 	xproto.ConfigureWindow(s.conn, id,
 		xproto.ConfigWindowX|xproto.ConfigWindowY|xproto.ConfigWindowWidth|xproto.ConfigWindowHeight,
-		[]uint32{uint32(nx), uint32(ny), uint32(nw), uint32(nh)})
+		[]uint32{uint32(x), uint32(y), uint32(w), uint32(h)})
 }
 
 func (s *screen) focusTop() {

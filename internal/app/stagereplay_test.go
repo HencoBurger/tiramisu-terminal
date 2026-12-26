@@ -144,6 +144,7 @@ func TestDescribeStep(t *testing.T) {
 		"Press ctrl+z, 3 times":          {Action: "key", Keys: "ctrl+z", Count: 3},
 		"Type “a b”":                     {Action: "type", Text: "a\nb"},
 		"Type the secret “pin”":          {Action: "type", Text: "value", Secret: "pin"},
+		"Resize the screen to 390 × 844": {Action: "resize", Width: 390, Height: 844},
 		"Wait 1.5s":                      {Action: "wait", MS: 1500},
 		"Go to http://localhost:3000/ok": {Action: "goto", URL: "http://localhost:3000/ok"},
 	} {

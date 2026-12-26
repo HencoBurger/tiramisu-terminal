@@ -22,7 +22,7 @@ import (
 // desktop is a stage with a virtual X display and an app on it.
 type desktop struct {
 	command string
-	w, h    int
+	w, h    int // to start with; Size tells what it is now
 
 	dir     string // private directory holding the auth file
 	auth    string
@@ -96,7 +96,7 @@ func (s *desktop) startDisplay(o Options) error {
 	if s.screen, err = dialScreen(s.display, hex.EncodeToString(cookie)); err != nil {
 		return fmt.Errorf("connect to the virtual display: %w", err)
 	}
-	return nil
+	return s.screen.resize(s.w, s.h)
 }
 
 // xauthEntry is an Xauthority record matching any host and display number: the
@@ -124,7 +124,7 @@ func (s *desktop) startServer() (display int, err error) {
 	defer r.Close()
 	var stderr logBuffer
 	cmd := exec.Command("Xvfb", "-displayfd", "3", "-auth", s.auth, "-nolisten", "tcp", "-noreset",
-		"-screen", "0", fmt.Sprintf("%dx%dx24", s.w, s.h), "+extension", "GLX")
+		"-screen", "0", fmt.Sprintf("%dx%dx24", maxWidth, maxHeight), "+extension", "GLX")
 	cmd.Env = os.Environ()
 	cmd.ExtraFiles = []*os.File{w}
 	s.server, err = startProc(cmd, s.dir+"/display", &stderr, true)
@@ -219,7 +219,7 @@ func (s *desktop) awaitWindow(ctx context.Context, limit time.Duration) {
 }
 
 func (s *desktop) Title() string         { return s.command }
-func (s *desktop) Size() (w, h int)      { return s.w, s.h }
+func (s *desktop) Size() (w, h int)      { return s.screen.size() }
 func (s *desktop) Done() <-chan struct{} { return s.done }
 func (s *desktop) Closed() bool          { return s.ctx.Err() != nil }
 
@@ -248,18 +248,71 @@ func (s *desktop) Act(ctx context.Context, steps []Step) error {
 	defer s.actMu.Unlock()
 	ctx, end := turn(s.ctx, ctx)
 	defer end()
-	check := func(st Step) error { return st.check(s.w, s.h) }
-	return runSteps(ctx, steps, check, func(st Step) error { return s.screen.do(st, ctx.Done()) })
+	return runSteps(ctx, steps, s.checker(), func(st Step) error {
+		if st.Action == "resize" {
+			return s.resize(st.Width, st.Height)
+		}
+		return s.screen.do(st, ctx.Done())
+	})
 }
 
-func (s *desktop) Input(in Input) error {
-	if err := in.check(s.w, s.h); err != nil {
+// checker returns a check for the steps of one Act, in order: those after a
+// resize are for the new size.
+func (s *desktop) checker() func(Step) error {
+	w, h := s.Size()
+	return func(st Step) error {
+		if st.Action != "resize" {
+			return st.check(w, h)
+		}
+		newW, newH := st.Width, st.Height
+		if newH == 0 {
+			newH = h
+		}
+		if newW == 0 {
+			newW = w
+		}
+		if err := checkSize(newW, newH); err != nil {
+			return err
+		}
+		w, h = newW, newH
+		return nil
+	}
+}
+
+// resize is called with actMu held. 0 leaves a side as it is.
+func (s *desktop) resize(w, h int) error {
+	oldW, oldH := s.Size()
+	if w == 0 {
+		w = oldW
+	}
+	if h == 0 {
+		h = oldH
+	}
+	return s.screen.resize(w, h)
+}
+
+// Resize gives the stage another size for the user, while everything on it
+// keeps running.
+func (s *desktop) Resize(w, h int) error {
+	if err := checkSize(w, h); err != nil {
 		return err
 	}
 	s.actMu.Lock()
 	defer s.actMu.Unlock()
 	if s.Closed() {
 		return ErrClosed
+	}
+	return s.resize(w, h)
+}
+
+func (s *desktop) Input(in Input) error {
+	s.actMu.Lock()
+	defer s.actMu.Unlock()
+	if s.Closed() {
+		return ErrClosed
+	}
+	if err := in.check(s.Size()); err != nil {
+		return err
 	}
 	return s.screen.input(in)
 }

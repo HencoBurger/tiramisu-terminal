@@ -133,7 +133,7 @@ func (a *App) TerminalResize(sessionID string, cols, rows int) error {
 
 // TerminalStop closes and removes a PTY session.
 func (a *App) TerminalStop(sessionID string) error {
-	a.StageClose(sessionID) // a stage belongs to the terminal that opened it
+	a.stagesClose(sessionID) // a stage belongs to the terminal that opened it
 
 	a.termMu.Lock()
 	session, ok := a.terminals[sessionID]

@@ -23,7 +23,7 @@ import (
 // tool calls to this process over a unix socket, and the stages live here so
 // the window can show them and clean them up.
 
-// stageHost holds the socket and one stage per terminal pane.
+// stageHost holds the socket and the stages, by id (see stagenames.go).
 type stageHost struct {
 	mu       sync.Mutex
 	listener net.Listener
@@ -31,7 +31,7 @@ type stageHost struct {
 	failed   bool   // the socket couldn't be made: don't retry per terminal
 	closing  bool
 	open     map[string]*ownedStage
-	// opening serializes stage_open per owner; a close cancels one under way.
+	// opening serializes stage_open per stage; a close cancels one under way.
 	opening map[string]context.CancelFunc
 	ending  sync.WaitGroup // stages being torn down
 	replays map[string]*recording
@@ -120,6 +120,19 @@ func (a *App) stageCall(ctx context.Context, req stage.Request) (stage.Reply, er
 	if len(req.Args) == 0 {
 		req.Args = json.RawMessage("{}")
 	}
+	var at struct {
+		Stage string `json:"stage"`
+	}
+	if err := json.Unmarshal(req.Args, &at); err != nil {
+		return stage.Reply{}, err
+	}
+	if at.Stage != "" { // from here on, the owner is the stage's id
+		id, err := stageID(stagePane(req.Owner), at.Stage)
+		if err != nil {
+			return stage.Reply{}, err
+		}
+		req.Owner = id
+	}
 	if req.Tool == "stage_ask_user" {
 		var args struct {
 			Message string `json:"message"`
@@ -158,6 +171,9 @@ func (a *App) stageCall(ctx context.Context, req stage.Request) (stage.Reply, er
 	if err == nil && len(rep.PNG) > 0 {
 		rep.Text = a.stageNews(req.Owner) + rep.Text
 	}
+	if err == nil {
+		rep.Text = a.whichStage(req.Owner) + rep.Text
+	}
 	return rep, err
 }
 
@@ -171,7 +187,7 @@ func (a *App) stageTool(turn context.Context, req stage.Request) (stage.Reply, e
 	}
 	s := a.Stage(req.Owner)
 	if s == nil {
-		return stage.Reply{}, errors.New("no stage is open: call stage_open first")
+		return stage.Reply{}, a.noStage(req.Owner)
 	}
 	switch req.Tool {
 	case "stage_look":
@@ -298,6 +314,10 @@ func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 		h.mu.Unlock()
 		return stage.Reply{}, errors.New("a stage is already being opened")
 	}
+	if ids := h.ofPane(stagePane(req.Owner)); len(ids) >= maxStages && h.open[req.Owner] == nil {
+		h.mu.Unlock()
+		return stage.Reply{}, fmt.Errorf("%d stages are open already: close one with stage_close first", len(ids))
+	}
 	if h.opening == nil {
 		h.opening, h.open = map[string]context.CancelFunc{}, map[string]*ownedStage{}
 	}
@@ -403,7 +423,7 @@ func releaseStageScopes(scopes []string) {
 	}
 }
 
-// Stage returns the stage a terminal has open, or nil.
+// Stage returns an open stage by its id, or nil.
 func (a *App) Stage(owner string) stage.Stage {
 	a.stages.mu.Lock()
 	defer a.stages.mu.Unlock()
@@ -413,7 +433,7 @@ func (a *App) Stage(owner string) stage.Stage {
 	return nil
 }
 
-// StageClose ends a terminal's stage, if it has one, without waiting for it.
+// StageClose ends a stage, if it is open, without waiting for it.
 func (a *App) StageClose(owner string) {
 	h := &a.stages
 	h.mu.Lock()

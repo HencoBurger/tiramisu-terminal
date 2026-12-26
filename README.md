@@ -132,6 +132,19 @@ Good to know:
   OpenGL. They get a D-Bus session of their own, so they can't reach your
   desktop's keyring or an already running copy of themselves.
 
+### Several stages at once
+
+Claude can open more than one stage in a terminal, each with a name and a tab of
+its own, for example: *"open the rider app and the driver app side by side, book a
+ride in one and accept it in the other"*, or *"sign in as two users and check that
+the chat arrives"*.
+
+- Up to four per terminal. Each has its own **Take over**, **Replay** and **Stop**;
+  the session's secrets work on all of them.
+- An Android emulator needs 4–6 GB of memory. If there isn't enough for another,
+  Claude is told so instead of slowing your computer down.
+- Terminals, and the panes of a split one, have stages of their own.
+
 ### Replay
 
 **Replay**, in the Stage tab, shows what Claude did there: the screen at every
@@ -205,6 +218,9 @@ the sign-up form, also at phone width"*.
   and a list of the buttons, links and fields with their positions.
 - If Claude started the server, it ends with the stage. A server that was already
   running is left alone.
+- Claude can **resize** the page while it stays open, to see the layout adapt. You
+  can too: **Take over**, then **Size** for a phone, tablet, laptop, or whatever
+  fits the tab. This works for desktop apps as well.
 - A phone width shows the phone layout, but it is still desktop Chrome with a
   mouse. Contents of frames from another site are seen in screenshots only.
 

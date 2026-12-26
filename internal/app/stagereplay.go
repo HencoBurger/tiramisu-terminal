@@ -242,6 +242,14 @@ func describeStep(st stage.Step) string {
 		return times("Press " + st.Keys)
 	case "wait":
 		return fmt.Sprintf("Wait %v", time.Duration(st.MS)*time.Millisecond)
+	case "resize":
+		side := func(n int) string {
+			if n == 0 {
+				return "same"
+			}
+			return fmt.Sprint(n)
+		}
+		return fmt.Sprintf("Resize the screen to %s × %s", side(st.Width), side(st.Height))
 	case "goto":
 		return "Go to " + shorten(st.URL, 150)
 	}

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -8,6 +9,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"tiramisu/internal/app"
 	"tiramisu/internal/stage"
 )
 
@@ -45,7 +47,16 @@ func (p *stagePanel) newButtons() fyne.CanvasObject {
 	)
 	p.shot = widget.NewButtonWithIcon("Screenshot", theme.MediaPhotoIcon(), p.takeScreenshot)
 	p.shot.Alignment, p.shot.Importance = widget.ButtonAlignLeading, widget.LowImportance
-	p.side = container.NewVScroll(container.NewVBox(p.phone, p.shot))
+	p.size = widget.NewButtonWithIcon("Size", theme.ViewFullScreenIcon(), func() {
+		c := fyne.CurrentApp().Driver().CanvasForObject(p.size)
+		if c == nil {
+			return
+		}
+		at := fyne.CurrentApp().Driver().AbsolutePositionForObject(p.size)
+		widget.ShowPopUpMenuAtPosition(p.sizeMenu(), c, at.AddXY(0, p.size.Size().Height))
+	})
+	p.size.Alignment, p.size.Importance = widget.ButtonAlignLeading, widget.LowImportance
+	p.side = container.NewVScroll(container.NewVBox(p.phone, p.size, p.shot))
 	return p.side
 }
 
@@ -67,7 +78,12 @@ func (p *stagePanel) refreshButtons() {
 	} else {
 		p.phone.Hide()
 	}
-	for _, b := range p.phoneKeys {
+	if app.StageResizable(p.shown) {
+		p.size.Show()
+	} else {
+		p.size.Hide()
+	}
+	for _, b := range append([]*widget.Button{p.size}, p.phoneKeys...) {
 		if p.control.Taken {
 			b.Enable()
 		} else {
@@ -75,6 +91,34 @@ func (p *stagePanel) refreshButtons() {
 		}
 	}
 	p.side.Show()
+}
+
+// sizeMenu offers sizes for a page or app to adapt to, while it keeps running.
+func (p *stagePanel) sizeMenu() *fyne.Menu {
+	var items []*fyne.MenuItem
+	for _, s := range []struct {
+		name string
+		w, h int
+	}{{"Phone", 390, 844}, {"Tablet", 820, 1180}, {"Laptop", 1280, 800}, {"Large", 1920, 1200}} {
+		items = append(items, fyne.NewMenuItem(fmt.Sprintf("%s  ·  %d × %d", s.name, s.w, s.h), func() { p.resize(s.w, s.h) }))
+	}
+	return fyne.NewMenu("", append(items, fyne.NewMenuItemSeparator(), fyne.NewMenuItem("Fit this tab", func() {
+		size := p.screen.Size()
+		w, h := stage.FitSize(int(size.Width), int(size.Height))
+		p.resize(w, h)
+	}))...)
+}
+
+func (p *stagePanel) resize(w, h int) {
+	go func() {
+		err := p.ui.app.StageResize(p.owner, w, h)
+		p.ui.do(func() {
+			if err != nil {
+				p.say("Not resized: " + err.Error())
+			}
+			p.focus()
+		})
+	}()
 }
 
 func (p *stagePanel) takeScreenshot() {

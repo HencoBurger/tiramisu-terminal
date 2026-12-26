@@ -144,16 +144,24 @@ func (o *Options) normalize() error {
 	if o.Height == 0 {
 		o.Height = defaultHeight
 	}
-	if o.Width < minSide || o.Width > maxWidth || o.Height < minSide || o.Height > maxHeight {
-		return fmt.Errorf("size %dx%d is out of range (%dx%d to %dx%d)",
-			o.Width, o.Height, minSide, minSide, maxWidth, maxHeight)
+	return checkSize(o.Width, o.Height)
+}
+
+func checkSize(w, h int) error {
+	if w < minSide || w > maxWidth || h < minSide || h > maxHeight {
+		return fmt.Errorf("size %dx%d is out of range (%dx%d to %dx%d)", w, h, minSide, minSide, maxWidth, maxHeight)
 	}
 	return nil
 }
 
+// FitSize brings a size within what Resize takes.
+func FitSize(w, h int) (int, int) {
+	return max(minSide, min(w, maxWidth)), max(minSide, min(h, maxHeight))
+}
+
 // Step is one input action.
 type Step struct {
-	Action string `json:"action"` // click, move, drag, scroll, type, key, wait; goto for web pages
+	Action string `json:"action"` // click, move, drag, scroll, type, key, wait, resize; goto for web pages
 	X      int    `json:"x"`
 	Y      int    `json:"y"`
 	ToX    int    `json:"to_x"`
@@ -167,9 +175,11 @@ type Step struct {
 	// caller, which also sets Private.
 	Secret  string   `json:"secret"`
 	Private *Private `json:"-"`
-	Keys    string   `json:"keys"` // a chord such as "ctrl+shift+t"
-	URL     string   `json:"url"`  // goto
-	MS      int      `json:"ms"`   // wait; click: how long to hold it
+	Keys    string   `json:"keys"`  // a chord such as "ctrl+shift+t"
+	URL     string   `json:"url"`   // goto
+	MS      int      `json:"ms"`    // wait; click: how long to hold it
+	Width   int      `json:"width"` // resize; 0 leaves it
+	Height  int      `json:"height"`
 }
 
 // check rejects a step before any step of its batch has run.
@@ -226,6 +236,9 @@ func (st Step) check(w, h int) error {
 	}
 	if st.Action == "goto" {
 		return errors.New("goto is for a stage opened with url")
+	}
+	if st.Action == "resize" {
+		return errors.New("resize is for web pages and desktop apps; a phone can be turned with the key rotate")
 	}
 	return fmt.Errorf("unknown action %q", st.Action)
 }

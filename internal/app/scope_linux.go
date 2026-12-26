@@ -172,7 +172,7 @@ func tabsMemory(tabIDs []string) (total int64, ok bool) {
 	}
 	var hit []entry
 	for name, s := range scopes.tabs {
-		tab, _, _ := strings.Cut(s.owner, "/")
+		tab, _, _ := strings.Cut(stagePane(s.owner), "/")
 		if want[tab] {
 			hit = append(hit, entry{name, *s})
 		}

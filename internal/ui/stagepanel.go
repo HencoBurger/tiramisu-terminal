@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -43,6 +44,7 @@ type stagePanel struct {
 	phone     *fyne.Container   // those among them for a phone
 	phoneKeys []*widget.Button
 	shot      *widget.Button
+	size      *widget.Button // for what has no size of its own
 
 	about string // the usual status line
 	note  string // shown instead for a moment
@@ -354,6 +356,9 @@ func (u *UI) showStageTab(owner string) {
 			if t.State.Type == "terminal" && paneTab(owner) == t.State.ID {
 				view, at = v, i+1
 			}
+			if view == v && at == i && t.State.Type == "stage" && paneTab(t.State.StageOwner) == paneTab(owner) {
+				at = i + 1 // after its other stages
+			}
 		}
 	}
 	u.mu.Unlock()
@@ -361,9 +366,13 @@ func (u *UI) showStageTab(owner string) {
 		return
 	}
 
+	name := "Stage"
+	if n := app.StageName(owner); n != "" {
+		name += " " + n
+	}
 	view.tabCounter++
 	st := &TabState{
-		ID: generateTabID(view.tabCounter), Name: "Stage", Type: "stage",
+		ID: generateTabID(view.tabCounter), Name: name, Type: "stage",
 		Mode: "build", Status: StatusIdle, StageOwner: owner,
 	}
 	tab := &Tab{State: st, content: newStagePanel(u, st)}
@@ -378,12 +387,11 @@ func (u *UI) showStageTab(owner string) {
 	u.refreshTabBar()
 }
 
-// paneTab is the tab a terminal pane id belongs to ("<tab>" or "<tab>/p<n>").
+// paneTab is the tab that a terminal pane ("<tab>" or "<tab>/p<n>") or a stage of
+// one ("<pane>" or "<pane>#<name>") belongs to.
 func paneTab(id string) string {
-	for i := 0; i < len(id); i++ {
-		if id[i] == '/' {
-			return id[:i]
-		}
+	if i := strings.IndexAny(id, "/#"); i >= 0 {
+		return id[:i]
 	}
 	return id
 }

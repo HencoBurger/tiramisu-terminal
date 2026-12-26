@@ -13,11 +13,15 @@ import (
 const mcpInstructions = `A stage is a private screen with one app on it (a web page in Chrome, a desktop app, or an Android app on an emulator), so you can test it like a user: see it, click and type. The user can watch it live in Tiramisu.
 Work in a loop: stage_open the app, act with stage_act, and check the returned screenshot before going on. Coordinates are pixels from the top left of the full screenshot. After changing the app's code, call stage_open again to restart it (for a web page, reload it with the key F5 instead).
 If something needs the user, such as signing in, a payment or a captcha, call stage_ask_user: they use the stage's mouse and keyboard themselves and hand it back. Never ask for passwords in the chat. The user may have stored logins and keys for this session: stage_secrets lists them, without the values. To sign in, type the username yourself, click the password field, and use {"action":"type","secret":"name"}. Don't try to read a secret's value by other means, and don't type one anywhere the user wouldn't expect. They can also take over on their own; you can't see or use the stage until they hand it back.
+Usually one stage is enough. To use apps side by side, such as the rider's and the driver's app, or two users of one site, open more by giving each a short name in stage, and pass that name with every call about it. They run at the same time, so what is done on one can be checked on the other. Without a name you get the stage "main". Close those you no longer need; each emulator takes several GB of memory.
 A stage is not a sandbox: the app has the user's files and network. If the app keeps state in the home folder, give it a temporary one (HOME=$(mktemp -d) ./app) unless the user wants their real data used.
-Web: pass url. If the server isn't running yet, also pass the command that starts it, such as "npm run dev"; it ends with the stage, and opening the stage again needs the command again. The page fills the screen, without tabs or an address bar: use the goto action to open another address, and the keys F5, alt+Left and ctrl+Tab to reload, go back and switch tabs. The browser starts with an empty profile, so nobody is signed in. Console messages, page errors and failed requests are reported with the screenshots. For a phone layout set width to about 390 and height to 844. stage_look with elements gives exact positions and the state of fields.
+Web: pass url. If the server isn't running yet, also pass the command that starts it, such as "npm run dev"; it ends with the stage, and opening the stage again needs the command again. The page fills the screen, without tabs or an address bar: use the goto action to open another address, and the keys F5, alt+Left and ctrl+Tab to reload, go back and switch tabs. The browser starts with an empty profile, so nobody is signed in. Console messages, page errors and failed requests are reported with the screenshots. To check a responsive layout, use the resize action, such as 390x844 for a phone and 820x1180 for a tablet: the page stays open and adapts, as when a browser window is resized. Don't open the stage again for that. stage_look with elements gives exact positions and the state of fields.
 Android: pass android with an emulator's name, and a command that installs and starts the app on it, such as "adb install -r app.apk && adb shell am start -n com.example/.MainActivity". ANDROID_SERIAL is set, so adb and Gradle use this emulator; give tools that ignore it (flutter -d) $ANDROID_SERIAL. Starting it takes about a minute; opening it again with another command keeps it running. It starts as a copy of the user's emulator, with the apps and sign-ins on it, so don't act on real accounts beyond what the user asked for. Changes are thrown away when the stage closes. Build long builds before opening the stage.`
 
 type object = map[string]any
+
+// stageProp picks a stage, in every tool about one.
+var stageProp = prop("string", "Name of the stage, if you use more than one (default: main)")
 
 func prop(typ, desc string) object { return object{"type": typ, "description": desc} }
 
@@ -32,9 +36,10 @@ func schema(required []string, props object) object {
 var mcpTools = []object{
 	{
 		"name": "stage_open",
-		"description": "Start an app on this terminal's stage and return a screenshot. Replaces the app already there. " +
+		"description": "Start an app on a stage and return a screenshot. Replaces the app already on that stage; give another name in stage to keep both. " +
 			"Opens a web page when url is given, an Android app when android is given, and otherwise a desktop app (X11).",
 		"inputSchema": schema(nil, object{
+			"stage":           prop("string", "A short name for the stage, to use several side by side (default: main)"),
 			"command":         prop("string", "Shell command that starts the app. Desktop: required, in the foreground. Web: the server for url, if it isn't running yet. Android: runs on this computer, to install and start the app"),
 			"url":             prop("string", "Web page to open in Chrome, such as http://localhost:3000"),
 			"dark":            prop("boolean", "Web: tell the page that the user prefers dark colours (default false)"),
@@ -50,6 +55,7 @@ var mcpTools = []object{
 		"name":        "stage_look",
 		"description": "Wait for the screen to stop changing and return a screenshot with the list of windows.",
 		"inputSchema": schema(nil, object{
+			"stage": stageProp,
 			"region": object{"type": "array", "items": object{"type": "integer"}, "minItems": 4, "maxItems": 4,
 				"description": "[x, y, width, height] to return only part of the screen; on Android at full resolution, for small text"},
 			"elements": prop("boolean", "Web and Android: also list the elements on the screen with their text, state and coordinates"),
@@ -61,8 +67,9 @@ var mcpTools = []object{
 		"description": "Use the mouse (touch on Android) and keyboard, then return a screenshot once the screen stops changing. " +
 			"Steps run in order; batch the ones that don't depend on seeing a result in between.",
 		"inputSchema": schema([]string{"steps"}, object{
+			"stage": stageProp,
 			"steps": object{"type": "array", "minItems": 1, "maxItems": maxSteps, "items": schema([]string{"action"}, object{
-				"action": object{"type": "string", "enum": []string{"click", "move", "drag", "scroll", "type", "key", "wait", "goto"}},
+				"action": object{"type": "string", "enum": []string{"click", "move", "drag", "scroll", "type", "key", "wait", "resize", "goto"}},
 				"x":      prop("integer", "click, move, scroll, drag start"),
 				"y":      prop("integer", "click, move, scroll, drag start"),
 				"to_x":   prop("integer", "drag end"),
@@ -75,6 +82,8 @@ var mcpTools = []object{
 				"secret": prop("string", "type: the name of a secret from stage_secrets to type, instead of text. You won't see its value"),
 				"keys":   prop("string", "key: a key or chord, such as Return, Escape or ctrl+shift+t; on Android also back, home, recents, volumeup, volumedown, power, and rotate, which turns the phone on its side or back"),
 				"url":    prop("string", "goto: the address to open (web only)"),
+				"width":  prop("integer", "resize: new screen width, 320-1920; the app keeps running and adapts (web and desktop)"),
+				"height": prop("integer", "resize: new screen height, 320-1200"),
 				"ms":     prop("integer", "wait: milliseconds; click: how long to hold, for a long press"),
 			})},
 		}),
@@ -83,7 +92,7 @@ var mcpTools = []object{
 		"name": "stage_ask_user",
 		"description": "Ask the user to do something on the stage themselves, such as signing in, and wait until they hand it back. Returns a screenshot. " +
 			"Without a message: wait for a user who has already taken over.",
-		"inputSchema": schema(nil, object{"message": prop("string", "What they should do, in a sentence or two")}),
+		"inputSchema": schema(nil, object{"stage": stageProp, "message": prop("string", "What they should do, in a sentence or two")}),
 	},
 	{
 		"name":        "stage_secrets",
@@ -94,13 +103,13 @@ var mcpTools = []object{
 	{
 		"name":        "stage_logs",
 		"description": "Return the last lines the app printed (stdout and stderr) and whether it is still running.",
-		"inputSchema": schema(nil, object{"lines": prop("integer", "How many lines (default 100, max 1000)")}),
+		"inputSchema": schema(nil, object{"stage": stageProp, "lines": prop("integer", "How many lines (default 100, max 1000)")}),
 		"annotations": object{"readOnlyHint": true},
 	},
 	{
 		"name":        "stage_close",
 		"description": "End the app and its stage.",
-		"inputSchema": schema(nil, object{}),
+		"inputSchema": schema(nil, object{"stage": stageProp}),
 	},
 }
 

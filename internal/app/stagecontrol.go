@@ -23,6 +23,7 @@ type stageTurn struct {
 	back     chan struct{} // closed when it's Claude's turn again; nil while it is
 	declined bool          // the user turned the last ask down
 	news     string        // to tell Claude with the next screenshot
+	resized  bool          // by the user, in this turn
 
 	ctx context.Context // of Claude's turn; ends when the user takes over
 	end context.CancelFunc
@@ -87,6 +88,11 @@ func (a *App) StageHandBack(owner string) {
 			if s.ask != "" {
 				s.news = "The user took over the stage as you asked, and has handed it back. Check in this screenshot that it worked."
 			}
+			if s.resized {
+				w, h := s.Size()
+				s.news += fmt.Sprintf(" They changed the size of the screen; it is now %dx%d.", w, h)
+				s.resized = false
+			}
 		} else {
 			s.declined = true
 			h.note(owner, "You chose not to take over", false)
@@ -109,6 +115,36 @@ func (a *App) StageInput(owner string, in stage.Input) error {
 		return errors.New("the stage isn't yours to use")
 	}
 	return s.Input(in)
+}
+
+// StageResizable reports whether a stage can take another size.
+func StageResizable(s stage.Stage) bool {
+	_, ok := s.(resizer)
+	return ok
+}
+
+type resizer interface{ Resize(w, h int) error }
+
+// StageResize gives a stage the user has taken over another size.
+func (a *App) StageResize(owner string, w, h int) error {
+	a.stages.mu.Lock()
+	s := a.stages.open[owner]
+	ok := s != nil && s.taken
+	a.stages.mu.Unlock()
+	if !ok {
+		return errors.New("the stage isn't yours to use")
+	}
+	r, ok := s.Stage.(resizer)
+	if !ok {
+		return errors.New("this stage has a size of its own")
+	}
+	if err := r.Resize(w, h); err != nil {
+		return err
+	}
+	a.stages.mu.Lock()
+	s.resized = true
+	a.stages.mu.Unlock()
+	return nil
 }
 
 var errStageTaken = errors.New("the user has taken over the stage, so you can't use or see it now. " +
@@ -170,7 +206,7 @@ func (a *App) stageAsk(ctx context.Context, owner, message string) (string, erro
 	switch {
 	case s == nil:
 		h.mu.Unlock()
-		return "", errors.New("no stage is open: call stage_open first")
+		return "", a.noStage(owner)
 	case s.back == nil && message == "":
 		h.mu.Unlock()
 		if news := a.stageNews(owner); news != "" {

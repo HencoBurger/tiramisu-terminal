@@ -122,12 +122,13 @@ func TestFindSDK(t *testing.T) {
 	_ = os.MkdirAll(home+"/.android/avd/pixel.avd", 0o755)
 	_ = os.WriteFile(home+"/.android/avd/pixel.avd/config.ini", []byte("hw.cpu.ncore = 2\nhw.ramSize=3072M\n"), 0o644)
 	for freeGB, want := range map[int]string{10: "[-memory 6144 -cores 4]", 7: "[-memory 4096 -cores 4]"} {
-		if got := fmt.Sprint(sdk.boost("pixel", freeGB<<20, 16)); got != want {
+		if args, _ := sdk.boost("pixel", freeGB<<20, 16); fmt.Sprint(args) != want {
+			got := fmt.Sprint(args)
 			t.Errorf("boost with %d GB free = %s, want %s", freeGB, got, want)
 		}
 	}
-	if got := sdk.boost("pixel", 5<<20, 4); len(got) > 0 {
-		t.Errorf("boost on a small computer = %v", got)
+	if got, ram := sdk.boost("pixel", 5<<20, 4); len(got) > 0 || ram != 3072 {
+		t.Errorf("boost on a small computer = %v, %d MB", got, ram)
 	}
 	if err := sdk.check("pixel"); err != nil {
 		t.Error(err)
