@@ -34,6 +34,7 @@ type stageHost struct {
 	// opening serializes stage_open per owner; a close cancels one under way.
 	opening map[string]context.CancelFunc
 	ending  sync.WaitGroup // stages being torn down
+	replays map[string]*recording
 }
 
 type ownedStage struct {
@@ -146,6 +147,9 @@ func (a *App) stageCall(ctx context.Context, req stage.Request) (stage.Reply, er
 	rep.Text = a.hideSecrets(req.Owner, rep.Text)
 	if err != nil {
 		err = errors.New(a.hideSecrets(req.Owner, err.Error()))
+		if turn.Err() == nil && (req.Tool == "stage_open" || req.Tool == "stage_act") {
+			a.recordNote(req.Owner, "That failed: "+shorten(err.Error(), 300), true)
+		}
 	}
 	if turn.Err() != nil {
 		// Whatever was seen may be the user's doing.
@@ -186,7 +190,11 @@ func (a *App) stageTool(turn context.Context, req stage.Request) (stage.Reply, e
 			}
 			region = image.Rect(r[0], r[1], r[0]+r[2], r[1]+r[3])
 		}
-		rep, err := stageView(s, region)
+		seen := StageMoment{What: "Claude looked at the screen", Area: region}
+		if !region.Empty() {
+			seen.What = "Claude looked closely at a part of the screen"
+		}
+		rep, err := a.stageView(turn, req.Owner, s, region, seen)
 		if err == nil && args.Elements {
 			list, err := s.Elements()
 			if err != nil {
@@ -206,14 +214,16 @@ func (a *App) stageTool(turn context.Context, req stage.Request) (stage.Reply, e
 		if err != nil {
 			return stage.Reply{}, err
 		}
-		err = s.Act(turn, args.Steps)
+		err = s.Act(stage.WatchSteps(turn, func(st stage.Step) {
+			a.recordStep(turn, req.Owner, s, st)
+		}), args.Steps)
 		if private {
 			s.LetGo() // it may have gone by way of the clipboard
 		}
 		if err != nil {
 			return stage.Reply{}, err
 		}
-		return stageView(s, image.Rectangle{})
+		return a.stageView(turn, req.Owner, s, image.Rectangle{}, StageMoment{What: "What Claude saw after that"})
 	case "stage_logs":
 		args := struct {
 			Lines int `json:"lines"`
@@ -230,12 +240,14 @@ func (a *App) stageTool(turn context.Context, req stage.Request) (stage.Reply, e
 	return stage.Reply{}, fmt.Errorf("unknown tool %q", req.Tool)
 }
 
-// stageView is a screenshot plus what a screenshot doesn't show.
-func stageView(s stage.Stage, region image.Rectangle) (stage.Reply, error) {
+// stageView is a screenshot plus what a screenshot doesn't show. It is recorded
+// as seen.
+func (a *App) stageView(turn context.Context, owner string, s stage.Stage, region image.Rectangle, seen StageMoment) (stage.Reply, error) {
 	f, settled, err := s.Look()
 	if err != nil {
 		return stage.Reply{}, err
 	}
+	a.record(turn, owner, f, seen)
 	png, err := s.Zoom(f, region)
 	if err != nil {
 		return stage.Reply{}, err
@@ -322,7 +334,7 @@ func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 				return stage.Reply{}, err
 			}
 			a.safeEmit("stage:opened", req.Owner)
-			return stageView(old, image.Rectangle{})
+			return a.openedView(req.Owner, old)
 		}
 		old.Close()
 	}
@@ -349,7 +361,22 @@ func (a *App) stageOpen(req stage.Request) (stage.Reply, error) {
 		return stage.Reply{}, err
 	}
 	a.safeEmit("stage:opened", req.Owner)
-	return stageView(s, image.Rectangle{})
+	return a.openedView(req.Owner, s)
+}
+
+// openedView shows Claude what it has just opened, unless the user takes it
+// over first.
+func (a *App) openedView(owner string, s stage.Stage) (stage.Reply, error) {
+	a.startReplay(owner)
+	turn, err := a.claudesTurn(owner)
+	if err != nil {
+		return stage.Reply{}, err
+	}
+	rep, err := a.stageView(turn, owner, s, image.Rectangle{}, StageMoment{What: "Opened " + shorten(s.Title(), 100), Start: true})
+	if turn.Err() != nil {
+		return stage.Reply{}, errStageTaken
+	}
+	return rep, err
 }
 
 // reapStage tidies up after a stage, whatever ended it.
@@ -360,6 +387,9 @@ func (a *App) reapStage(owner string, s *ownedStage) {
 	h.mu.Lock()
 	if h.open[owner] == s {
 		delete(h.open, owner)
+		if h.opening[owner] == nil { // else it is being replaced
+			h.note(owner, "The app has ended", false)
+		}
 	}
 	scopes := s.scopes
 	h.mu.Unlock()
@@ -393,6 +423,7 @@ func (a *App) StageClose(owner string) {
 	}
 	if s := h.open[owner]; s != nil {
 		delete(h.open, owner)
+		h.note(owner, "The app was closed", false)
 		go s.Close() // reapStage does the rest
 	}
 }

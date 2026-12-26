@@ -132,6 +132,18 @@ Good to know:
   OpenGL. They get a D-Bus session of their own, so they can't reach your
   desktop's keyring or an already running copy of themselves.
 
+### Replay
+
+**Replay**, in the Stage tab, shows what Claude did there: the screen at every
+click, key press and look, with a mark where it was. Step through it, drag the
+slider, or play it. **Back to live** returns to the app.
+
+- It still works after the app has ended, until you close the Stage tab.
+- What you do yourself after **Take over** isn't recorded.
+- It is kept in memory only, not on disk: the last 500 moments or 64 MB of
+  pictures for each terminal. Secrets Claude types are shown by name.
+- It is for looking back; it doesn't repeat the steps.
+
 ### Take over and hand back
 
 **Take over**, in the Stage tab, lets you use the app with your own mouse and

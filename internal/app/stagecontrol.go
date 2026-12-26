@@ -55,6 +55,7 @@ func (a *App) StageTakeOver(owner string) error {
 	}
 	if !s.taken {
 		s.taken, s.declined = true, false
+		h.note(owner, "You took over. What you did isn't recorded", false)
 		if s.back == nil {
 			s.back = make(chan struct{})
 		}
@@ -81,12 +82,14 @@ func (a *App) StageHandBack(owner string) {
 	h.mu.Lock()
 	if s.back != nil {
 		if s.taken {
+			h.note(owner, "You handed the stage back to Claude", false)
 			s.news = "The user had taken over the stage and has handed it back. Things may have changed; go by this screenshot."
 			if s.ask != "" {
 				s.news = "The user took over the stage as you asked, and has handed it back. Check in this screenshot that it worked."
 			}
 		} else {
 			s.declined = true
+			h.note(owner, "You chose not to take over", false)
 		}
 		s.taken, s.ask = false, ""
 		close(s.back)
@@ -180,6 +183,7 @@ func (a *App) stageAsk(ctx context.Context, owner, message string) (string, erro
 	}
 	if message != "" {
 		s.ask, s.declined = message, false
+		h.note(owner, "Claude asked you to: "+message, false)
 	}
 	back := s.back
 	h.mu.Unlock()

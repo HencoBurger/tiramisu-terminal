@@ -58,7 +58,7 @@ func (p *stagePanel) refreshButtons() {
 		p.side.SetMinSize(fyne.NewSize(p.side.Content.MinSize().Width, 0))
 		p.root.Refresh()
 	}()
-	if p.shown == nil {
+	if p.shown == nil || p.replay.open() { // they are for the live picture
 		p.side.Hide()
 		return
 	}

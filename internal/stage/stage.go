@@ -240,10 +240,12 @@ func runSteps(ctx context.Context, steps []Step, check, do func(Step) error) err
 			return fmt.Errorf("step %d: %w (nothing was done)", i+1, err)
 		}
 	}
+	watch := watcher(ctx)
 	for i, st := range steps {
 		if ctx.Err() != nil {
 			return ErrClosed
 		}
+		watch(st)
 		pause := stepGap
 		if st.Action == "wait" {
 			pause = time.Duration(st.MS) * time.Millisecond
@@ -269,7 +271,7 @@ func sleep(ctx context.Context, d time.Duration) bool {
 
 // turn derives a context for one Act: it ends with the stage's or the call's.
 func turn(stage, call context.Context) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(stage)
+	ctx, cancel := context.WithCancel(WatchSteps(stage, watcher(call)))
 	stop := context.AfterFunc(call, cancel)
 	return ctx, func() { stop(); cancel() }
 }

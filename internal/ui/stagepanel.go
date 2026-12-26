@@ -33,6 +33,8 @@ type stagePanel struct {
 	bar    *fyne.Container
 	take   *widget.Button // Take over, or Hand back
 	stop   *widget.Button
+	again  *widget.Button // Replay, or Back to live
+	replay *stageReplay
 	ask    *fyne.Container // what Claude wants the user to do
 	asking *widget.Label
 	no     *widget.Button
@@ -59,7 +61,10 @@ func newStagePanel(u *UI, st *TabState) *stagePanel {
 	p.stop = widget.NewButtonWithIcon("Stop", theme.MediaStopIcon(), func() { u.app.StageClose(p.owner) })
 	p.stop.Importance = widget.LowImportance
 	p.take = widget.NewButton("Take over", p.takeOrHandBack)
-	buttons := container.NewHBox(p.take, p.stop)
+	p.replay = newStageReplay(u, p.owner)
+	p.again = widget.NewButtonWithIcon("Replay", theme.HistoryIcon(), p.replayOrLive)
+	p.again.Importance = widget.LowImportance
+	buttons := container.NewHBox(p.again, p.take, p.stop)
 	p.bar = container.New(layout.NewBorderLayout(nil, nil, nil, buttons), buttons, p.status)
 
 	p.asking = widget.NewLabel("")
@@ -69,7 +74,7 @@ func newStagePanel(u *UI, st *TabState) *stagePanel {
 	p.ask = container.New(layout.NewBorderLayout(nil, nil, nil, noBox), noBox, p.asking)
 	p.ask.Hide()
 	side := p.newButtons()
-	p.root = container.NewBorder(container.NewVBox(p.bar, p.ask), nil, nil, side, p.screen)
+	p.root = container.NewBorder(container.NewVBox(p.bar, p.ask), nil, nil, side, container.NewStack(p.screen, p.replay.root))
 	p.showStage(nil)
 	return p
 }
@@ -97,6 +102,7 @@ func (p *stagePanel) onHide() {
 		close(p.watch)
 		p.watch = nil
 	}
+	p.replay.pause()
 }
 
 // onClose ends the stage: closing its tab is how the user dismisses it.
@@ -104,6 +110,8 @@ func (p *stagePanel) onClose() {
 	p.onHide()
 	p.screen.end(func() {})
 	p.ui.app.StageClose(p.owner)
+	p.replay.end()
+	p.ui.app.StageForget(p.owner)
 }
 
 // follow redraws the view until quit is closed.
@@ -114,6 +122,7 @@ func (p *stagePanel) follow(quit <-chan struct{}) {
 	title := ""
 	var control app.StageControl
 	var last *stage.Frame
+	recorded := 0
 	for {
 		s := p.ui.app.Stage(p.owner)
 		if s != shown || s != nil && s.Title() != title {
@@ -121,6 +130,13 @@ func (p *stagePanel) follow(quit <-chan struct{}) {
 				title = s.Title()
 			}
 			p.update(quit, func() { p.showStage(s) })
+		}
+		if v := p.ui.app.StageReplayVersion(p.owner); v != recorded {
+			recorded = v
+			p.update(quit, func() {
+				p.replay.refresh()
+				p.refreshReplay()
+			})
 		}
 		pace := stageFrameInterval
 		if c := p.ui.app.StageControl(p.owner); c != control {
@@ -177,6 +193,9 @@ func (p *stagePanel) refreshControl() {
 		p.control = app.StageControl{}
 	}
 	if p.control.Taken {
+		if p.replay.open() {
+			p.showReplay(false)
+		}
 		p.screen.begin(func(in stage.Input) {
 			if err := p.ui.app.StageInput(p.owner, in); err != nil {
 				debugf("[stage] input: %v", err)
@@ -194,6 +213,7 @@ func (p *stagePanel) refreshControl() {
 		p.take.Importance = widget.HighImportance
 	}
 	p.take.Refresh()
+	p.refreshReplay()
 	p.bar.Refresh() // its size has changed
 	if p.control.Ask != "" {
 		p.asking.SetText("Claude asks you to: " + p.control.Ask)
@@ -233,6 +253,8 @@ func (p *stagePanel) refreshControl() {
 func (p *stagePanel) showStatus() {
 	if p.note != "" {
 		p.status.SetText(p.note)
+	} else if p.replay.open() {
+		p.status.SetText("Replay of what Claude did, not live")
 	} else {
 		p.status.SetText(p.about)
 	}
@@ -250,6 +272,37 @@ func (p *stagePanel) takeOrHandBack() {
 	}
 	p.refreshControl()
 	p.focus()
+}
+
+// refreshReplay updates the button; there is nothing to replay while the user
+// has the stage, as they are using the picture.
+func (p *stagePanel) refreshReplay() {
+	if p.replay.open() {
+		p.again.SetText("Back to live")
+	} else {
+		p.again.SetText("Replay")
+	}
+	if p.replay.open() || !p.control.Taken && p.ui.app.StageReplayVersion(p.owner) != 0 {
+		p.again.Enable()
+	} else {
+		p.again.Disable()
+	}
+	p.bar.Refresh() // its size may have changed
+}
+
+func (p *stagePanel) replayOrLive() { p.showReplay(!p.replay.open()) }
+
+func (p *stagePanel) showReplay(on bool) {
+	if on {
+		p.screen.Hide()
+		p.replay.begin()
+	} else {
+		p.replay.end()
+		p.screen.Show()
+	}
+	p.refreshReplay()
+	p.refreshButtons()
+	p.showStatus()
 }
 
 // stageTab returns the tab that shows a terminal's stage, or nil.
