@@ -1,0 +1,10 @@
+[package]
+name = "tiramisu-egui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+nvim-rs = { version = "0.9", features = ["use_tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "time", "macros"] }
+async-trait = "0.1"
