@@ -352,6 +352,9 @@ func (s *desktop) Status() string {
 	return b.String()
 }
 
+// Blank reports whether there is nothing to see, as when the app crashed.
+func (s *desktop) Blank() bool { return len(s.screen.windows()) == 0 }
+
 func (s *desktop) Close() {
 	s.closeOnce.Do(func() {
 		go func() {

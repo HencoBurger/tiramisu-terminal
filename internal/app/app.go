@@ -101,6 +101,9 @@ type GlobalConfig struct {
 	// (Fyne's styled RichText cannot be selected); the per-message toggle
 	// then flips into the styled view instead.
 	PlainChatText bool `json:"plainChatText,omitempty"`
+	// StageChecks are the projects in which Claude is reminded to test its
+	// changes on a stage (see stagecheck.go), by canonical folder.
+	StageChecks map[string]bool `json:"stageChecks,omitempty"`
 }
 
 // ShellProfile is a named terminal command, e.g. {"fish", "fish"} or
@@ -169,6 +172,7 @@ type App struct {
 	terminals        map[string]*PTYSession
 	termMu           sync.RWMutex
 	stages           stageHost // see stage.go
+	checks           stageChecks
 	globalConfig     GlobalConfig
 	globalConfigPath string
 	// configMu guards globalConfig writes from agent goroutines (the trust

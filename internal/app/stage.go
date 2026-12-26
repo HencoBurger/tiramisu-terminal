@@ -120,6 +120,9 @@ func (a *App) stageCall(ctx context.Context, req stage.Request) (stage.Reply, er
 	if len(req.Args) == 0 {
 		req.Args = json.RawMessage("{}")
 	}
+	if req.Tool == stage.HookTool {
+		return a.claudeHook(req)
+	}
 	var at struct {
 		Stage string `json:"stage"`
 	}
@@ -156,6 +159,7 @@ func (a *App) stageCall(ctx context.Context, req stage.Request) (stage.Reply, er
 	if err != nil {
 		return stage.Reply{}, err
 	}
+	start := time.Now()
 	rep, err := a.stageTool(turn, req)
 	rep.Text = a.hideSecrets(req.Owner, rep.Text)
 	if err != nil {
@@ -169,6 +173,9 @@ func (a *App) stageCall(ctx context.Context, req stage.Request) (stage.Reply, er
 		return stage.Reply{}, fmt.Errorf("%w. What you were doing was cut short", errStageTaken)
 	}
 	if err == nil && len(rep.PNG) > 0 {
+		if b, ok := a.Stage(req.Owner).(interface{ Blank() bool }); !ok || !b.Blank() {
+			a.checks.sawStage(stagePane(req.Owner), start)
+		}
 		rep.Text = a.stageNews(req.Owner) + rep.Text
 	}
 	if err == nil {

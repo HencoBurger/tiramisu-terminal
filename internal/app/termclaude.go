@@ -112,6 +112,26 @@ func (a *App) TerminalBusy(termID string) (busy, known bool) {
 	return len(children[session.cmd.Process.Pid]) > 0, true
 }
 
+// TerminalDir is the folder a terminal is in: that of the Claude CLI running
+// there, else of its shell. "" if that can't be told.
+func (a *App) TerminalDir(termID string) string {
+	pid := 0
+	if c, ok := a.TerminalClaudeSession(termID); ok {
+		pid = c.PID
+	} else {
+		a.termMu.RLock()
+		if s := a.terminals[termID]; s != nil && s.cmd != nil && s.cmd.Process != nil {
+			pid = s.cmd.Process.Pid
+		}
+		a.termMu.RUnlock()
+	}
+	if pid == 0 {
+		return ""
+	}
+	dir, _ := os.Readlink("/proc/" + strconv.Itoa(pid) + "/cwd")
+	return dir
+}
+
 // TabsMemory reports the memory, in bytes, held by the process trees of the
 // given tabs. ok is false when it can't be measured (see tabsMemory).
 func (a *App) TabsMemory(tabIDs []string) (int64, bool) { return tabsMemory(tabIDs) }

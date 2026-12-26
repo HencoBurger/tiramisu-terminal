@@ -40,6 +40,14 @@ func main() {
 		return
 	}
 
+	// A hook of the Claude CLI. It must never fail: that could get in Claude's way.
+	if len(os.Args) > 1 && os.Args[1] == "hook" {
+		if err := stage.ServeHook(os.Stdin, os.Stdout); err != nil && os.Getenv("TIRAMISU_HOOK_DEBUG") != "" {
+			fmt.Fprintln(os.Stderr, "tiramisu hook:", err)
+		}
+		return
+	}
+
 	f, err := os.OpenFile("tiramisu-fyne.log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err == nil {
 		log.SetOutput(f)

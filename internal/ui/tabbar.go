@@ -266,6 +266,9 @@ func (it *tabItem) TappedSecondary(e *fyne.PointEvent) {
 		resume := fyne.NewMenuItem("Resume Claude Session", func() { u.resumeClaudeInTab(it.tab, e) })
 		items = append([]*fyne.MenuItem{resume, fyne.NewMenuItemSeparator()}, items...)
 	}
+	if it.tab.State.Type == "terminal" {
+		items = append(items, fyne.NewMenuItemSeparator(), u.stageCheckItem(it.tab))
+	}
 	widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", items...), u.win.Canvas(), e.AbsolutePosition)
 }
 

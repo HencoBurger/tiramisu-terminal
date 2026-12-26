@@ -157,6 +157,47 @@ slider, or play it. **Back to live** returns to the app.
   pictures for each terminal. Secrets Claude types are shown by name.
 - It is for looking back; it doesn't repeat the steps.
 
+### Did you check it?
+
+Tiramisu can remind Claude to test its work. If Claude changed the app and is about
+to finish without having looked at it on a stage since, it is sent back once, to
+test it or to tell you why it didn't.
+
+Turn it on per project: right-click a terminal tab in that project and choose
+*Remind Claude to Test …*. It applies at once, to all of the project's git
+worktrees.
+
+Each Claude account needs these hooks first, once, in its `settings.json`
+(`~/.claude/settings.json`, or in the account's own folder). Add them to the
+`hooks` you have, if any:
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [{
+      "matcher": "Edit|Write|NotebookEdit|Bash",
+      "hooks": [{"type": "command", "command": "/full/path/to/tiramisu", "args": ["hook"], "timeout": 10}]
+    }],
+    "PostToolUseFailure": [{
+      "matcher": "Edit|Write|NotebookEdit|Bash",
+      "hooks": [{"type": "command", "command": "/full/path/to/tiramisu", "args": ["hook"], "timeout": 10}]
+    }],
+    "Stop": [{
+      "hooks": [{"type": "command", "command": "/full/path/to/tiramisu", "args": ["hook"], "timeout": 10}]
+    }]
+  }
+}
+```
+
+- Documentation, tests and files git ignores don't count, nor does what a merge
+  brings in or what you save yourself while Claude isn't at work.
+- Outside git, only files changed with Claude's own edit tools are noticed, not
+  those changed by a command.
+- Two Claudes at work in the same folder at the same time can be reminded of each
+  other's changes. In separate git worktrees they aren't.
+- It proves that Claude looked, not that it tested well. **Replay** shows that.
+- Outside Tiramisu the hooks do nothing.
+
 ### Take over and hand back
 
 **Take over**, in the Stage tab, lets you use the app with your own mouse and
