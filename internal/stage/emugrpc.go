@@ -124,22 +124,30 @@ func pbEach(b []byte, fn func(field int, n uint64, v []byte)) error {
 // --- calls ---
 
 // screenshot captures the screen as RGBA, at most w by h (0 is full size). The
-// picture follows the device's rotation.
-func (c *emuClient) screenshot(ctx context.Context, w, h int) (*Frame, error) {
+// picture is turned the way the device is held, which is returned; that need
+// not be the way Android draws.
+func (c *emuClient) screenshot(ctx context.Context, w, h int) (*Frame, rotation, error) {
 	msg := pbInt(nil, 1, 1) // RGBA8888
 	if w > 0 && h > 0 {
 		msg = pbInt(pbInt(msg, 3, w), 4, h)
 	}
 	data, err := c.call(ctx, "getScreenshot", msg)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	f := &Frame{rgba: true}
+	var held rotation
 	err = pbEach(data, func(field int, _ uint64, v []byte) {
 		switch field {
 		case 1: // the format it was taken in
-			_ = pbEach(v, func(field int, n uint64, _ []byte) {
+			_ = pbEach(v, func(field int, n uint64, v []byte) {
 				switch field {
+				case 2:
+					_ = pbEach(v, func(field int, n uint64, _ []byte) {
+						if field == 1 {
+							held = rotation(n)
+						}
+					})
 				case 3:
 					f.W = int(n)
 				case 4:
@@ -151,12 +159,12 @@ func (c *emuClient) screenshot(ctx context.Context, w, h int) (*Frame, error) {
 		}
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if f.W <= 0 || f.H <= 0 || len(f.pix) != f.W*f.H*4 {
-		return nil, fmt.Errorf("emulator screenshot: %d bytes for %dx%d", len(f.pix), f.W, f.H)
+		return nil, 0, fmt.Errorf("emulator screenshot: %d bytes for %dx%d", len(f.pix), f.W, f.H)
 	}
-	return f, nil
+	return f, held, nil
 }
 
 // touch puts the finger at a point, or lifts it when down is false.

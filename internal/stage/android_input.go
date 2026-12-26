@@ -25,6 +25,9 @@ func androidKeyCommand(keys string) (string, error) {
 	if strings.TrimSpace(keys) == "" {
 		return "", errors.New("key needs keys, such as \"back\"")
 	}
+	if strings.EqualFold(strings.TrimSpace(keys), "rotate") {
+		return rotateCmd, nil
+	}
 	var codes []string
 	for _, part := range strings.Split(keys, "+") {
 		name := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(part), "_", ""))
@@ -42,6 +45,10 @@ func androidKeyCommand(keys string) (string, error) {
 	}
 	return "input keycombination " + strings.Join(codes, " "), nil
 }
+
+// rotateCmd turns the phone on its side, or back. An app may not follow.
+const rotateCmd = "(settings put system accelerometer_rotation 0; case $(dumpsys display 2>/dev/null | grep -m1 -oE 'mCurrentOrientation=[0-3]') in " +
+	"*[13]) settings put system user_rotation 0;; *) settings put system user_rotation 1;; esac)"
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 

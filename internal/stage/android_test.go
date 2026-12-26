@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,7 +50,7 @@ func TestEmulatorClient(t *testing.T) {
 
 	c := newEmuClient(port, "secret")
 	defer c.close()
-	f, err := c.screenshot(context.Background(), 2, 1)
+	f, _, err := c.screenshot(context.Background(), 2, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +65,7 @@ func TestEmulatorClient(t *testing.T) {
 	}
 	bad := newEmuClient(port, "wrong")
 	defer bad.close()
-	if _, err := bad.screenshot(context.Background(), 0, 0); err == nil || !strings.Contains(err.Error(), "bad token") {
+	if _, _, err := bad.screenshot(context.Background(), 0, 0); err == nil || !strings.Contains(err.Error(), "bad token") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -323,5 +324,117 @@ func TestRealEmulator(t *testing.T) {
 	}
 	if disk() != before {
 		t.Error("the emulator's own disk changed")
+	}
+}
+
+// Turning the phone turns the picture, the touches and the elements with it.
+func TestRealEmulatorTurns(t *testing.T) {
+	avd := os.Getenv("TIRAMISU_TEST_AVD")
+	if avd == "" {
+		t.Skip("TIRAMISU_TEST_AVD not set")
+	}
+	ctx := context.Background()
+	st, err := Open(ctx, Options{AVD: avd, Command: "adb shell am start -W -f 0x10008000 -a android.settings.DISPLAY_SETTINGS"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := st.(*android)
+	defer s.Close()
+	w, h := s.Size()
+	// look returns the picture, and how light it is.
+	look := func(name string, w, h int) (light int) {
+		t.Helper()
+		start := time.Now()
+		f, settled, err := s.Look()
+		if err != nil || f.W != w || f.H != h {
+			t.Fatalf("%s: %dx%d, want %dx%d (%v)", name, f.W, f.H, w, h, err)
+		}
+		if gw, gh := s.Size(); gw != w || gh != h {
+			t.Errorf("%s: Size is %dx%d", name, gw, gh)
+		}
+		if dir := os.Getenv("TIRAMISU_TEST_OUT"); dir != "" {
+			b, _ := Screenshot(s)
+			_ = os.WriteFile(filepath.Join(dir, name+".png"), b, 0o644)
+		}
+		for _, c := range f.pix {
+			light += int(c)
+		}
+		t.Logf("%s: settled %v in %v", name, settled, time.Since(start).Round(time.Millisecond))
+		return light / len(f.pix)
+	}
+	tap := func(what string) {
+		t.Helper()
+		list, err := s.Elements()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range strings.Split(list, "\n") {
+			if x, y := 0, 0; strings.Contains(l, what) {
+				_, _ = fmt.Sscanf(l[strings.LastIndex(l, "("):], "(%d,%d)", &x, &y)
+				if i := strings.LastIndex(l, ")"); i > 0 {
+					_, _ = fmt.Sscanf(l[strings.LastIndex(l[:i], "("):], "(%d,%d)", &x, &y)
+				}
+				if err := s.Act(ctx, []Step{{Action: "click", X: x, Y: y}}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+		t.Fatalf("no %q in:\n%s", what, list)
+	}
+	was := look("light", w, h)
+	tap(`Switch desc "Dark theme"`)
+	// The first look has to show it, not just the mark of the finger.
+	if now := look("dark", w, h); now > was-50 {
+		t.Errorf("the look after the tap was too early: %d, then %d", was, now)
+	}
+
+	if err := s.Act(ctx, []Step{{Action: "key", Keys: "rotate"}}); err != nil {
+		t.Fatal(err)
+	}
+	look("on-its-side", h, w)
+	tap(`"Brightness level"`)
+	look("tapped", h, w)
+	if list, _ := s.Elements(); !strings.Contains(list, "brightness") && !strings.Contains(list, "SeekBar") {
+		t.Errorf("the tap missed:\n%s", list)
+	}
+	if err := s.Input(Input{Kind: InputKey, Keys: "back"}); err != nil {
+		t.Error(err)
+	}
+	if err := s.Input(Input{Kind: InputKey, Keys: "rotate"}); err != nil {
+		t.Error(err)
+	}
+	time.Sleep(1500 * time.Millisecond) // the live view finds out by itself
+	if gw, gh := s.Size(); gw != w || gh != h {
+		t.Errorf("turned back, Size is %dx%d", gw, gh)
+	}
+
+	// The emulator's own way of turning also turns the picture it hands out.
+	_, _ = s.shell(ctx, "settings put system accelerometer_rotation 1")
+	for i, d := range [][2]int{{h, w}, {w, h}} {
+		if i == 1 {
+			_, _ = s.shell(ctx, "settings put system accelerometer_rotation 0; settings put system user_rotation 0")
+		} else {
+			cmd := exec.Command(s.sdk.adb(), "-s", s.serial, "emu", "rotate")
+			cmd.Env = s.sdk.env()
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+		}
+		time.Sleep(2 * time.Second)
+		look(fmt.Sprintf("held-on-its-side-%d", i), d[0], d[1])
+	}
+
+	if err := s.Input(Input{Kind: InputKey, Keys: "power"}); err != nil {
+		t.Error(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if f, _ := s.Capture(); !f.black() {
+		t.Error("the power button left the screen on")
+	}
+	s.LetGo()
+	time.Sleep(1500 * time.Millisecond)
+	if f, _ := s.Capture(); f.black() {
+		t.Error("the screen is still off for Claude")
 	}
 }

@@ -18,14 +18,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	androidMaxSide = 1280                   // longer screens are shown scaled down by a whole number
-	androidMinFree = 3 * 1024 * 1024        // kB of memory an emulator needs to start
-	androidQuiet   = 450 * time.Millisecond // phones pause between a tap and what follows
-	androidReact   = 400 * time.Millisecond // before a look after input
+	androidMaxSide = 1280                    // longer screens are shown scaled down by a whole number
+	androidMinFree = 3 * 1024 * 1024         // kB of memory an emulator needs to start
+	androidQuiet   = 450 * time.Millisecond  // phones pause between a tap and what follows
+	androidReact   = 400 * time.Millisecond  // before a look after input
+	androidLate    = 1500 * time.Millisecond // for a tap to show more than the mark of the finger
 	adbTimeout     = 30 * time.Second
 	maxDigits      = 8                      // longer numbers are pasted, like text
 	clipboardSync  = 600 * time.Millisecond // for the phone to notice a new clipboard
@@ -167,8 +169,9 @@ type android struct {
 	emu    *proc
 	emuLog logBuffer
 	grpc   *emuClient
-	w, h   int // stage size
-	scale  int // device pixels per stage pixel
+	w, h   int          // stage size, with the phone held upright
+	scale  int          // device pixels per stage pixel
+	turned atomic.Int32 // the rotation, as of the last time it was read
 
 	restore string // device command that undoes prepare
 
@@ -185,6 +188,9 @@ type android struct {
 	finger           bool            // the user's, on the screen
 	fingerX, fingerY int
 	pasted           bool
+	slept            bool // the user pressed the power button
+
+	before atomic.Pointer[Frame] // the screen before the last Act, until looked at
 
 	lastFront  string // the window in front at the last look
 	crashSince string // device time up to which crashes have been reported
@@ -229,6 +235,7 @@ func openAndroid(ctx context.Context, o Options) (*android, error) {
 		s.Close()
 		return nil, ctx.Err()
 	}
+	go s.watchRotation()
 	go func() {
 		<-s.emu.done
 		s.Close()
@@ -266,10 +273,12 @@ func (s *android) boot(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	full, err := s.grpc.screenshot(ctx, 0, 0)
+	s.readRotation(ctx)
+	full, err := s.capture(ctx, 0)
 	if err != nil {
 		return err
 	}
+	full.W, full.H = s.rotation().size(full.W, full.H)
 	s.scale = (max(full.W, full.H) + androidMaxSide - 1) / androidMaxSide
 	s.w, s.h = full.W/s.scale, full.H/s.scale
 	out, _ := s.shell(ctx, "date +%s.000")
@@ -392,6 +401,9 @@ var stageSettings = []struct{ name, value string }{
 	// The emulator's touches look like a pen's. Android then covers the first
 	// text field with a handwriting tutorial, which swallows the text.
 	{"secure stylus_handwriting_enabled", "0"},
+	// Only to be put back: turning the phone changes them.
+	{"system accelerometer_rotation", ""},
+	{"system user_rotation", ""},
 }
 
 // prepare applies stageSettings and unlocks the screen.
@@ -399,7 +411,9 @@ func (s *android) prepare(ctx context.Context) bool {
 	var get, set, restore []string
 	for _, st := range stageSettings {
 		get = append(get, "settings get "+st.name)
-		set = append(set, "settings put "+st.name+" "+st.value)
+		if st.value != "" {
+			set = append(set, "settings put "+st.name+" "+st.value)
+		}
 	}
 	out, err := s.shell(ctx, strings.Join(append(append(get, set...), "input keyevent KEYCODE_WAKEUP", "wm dismiss-keyguard"), "; "))
 	if err != nil {
@@ -541,7 +555,7 @@ func (s *android) Title() string {
 	return s.avd + "  ·  " + s.command
 }
 
-func (s *android) Size() (w, h int)      { return s.w, s.h }
+func (s *android) Size() (w, h int)      { return s.rotation().size(s.w, s.h) }
 func (s *android) Done() <-chan struct{} { return s.done }
 func (s *android) Closed() bool          { return s.ctx.Err() != nil }
 
@@ -549,15 +563,85 @@ func (s *android) Capture() (*Frame, error) {
 	if s.Closed() {
 		return nil, ErrClosed
 	}
-	return s.grpc.screenshot(s.ctx, s.w, s.h)
+	return s.capture(s.ctx, max(s.w, s.h))
+}
+
+// capture returns the screen the right way up, with no side longer than side
+// unless that is 0.
+func (s *android) capture(ctx context.Context, side int) (*Frame, error) {
+	f, held, err := s.grpc.screenshot(ctx, side, side)
+	if err != nil {
+		return nil, err
+	}
+	return f.upright(s.rotation() - held), nil
+}
+
+func (s *android) rotation() rotation { return rotation(s.turned.Load()) }
+
+const rotationCmd = "dumpsys display 2>/dev/null | grep -m1 -oE 'mCurrentOrientation=[0-3]'"
+
+func (s *android) noteRotation(line string) (changed bool) {
+	_, n, ok := strings.Cut(strings.TrimSpace(line), "mCurrentOrientation=")
+	r, err := strconv.Atoi(n)
+	return ok && err == nil && s.turned.Swap(int32(r)) != int32(r)
+}
+
+// readRotation asks Android which way up it draws. Apps can change that too.
+func (s *android) readRotation(ctx context.Context) (changed bool) {
+	out, _ := s.shell(ctx, rotationCmd)
+	return s.noteRotation(out)
+}
+
+// watchRotation keeps up with it for the live view.
+func (s *android) watchRotation() {
+	for {
+		cmd := exec.CommandContext(s.ctx, s.sdk.adb(), "-s", s.serial, "shell",
+			"while :; do r=$("+rotationCmd+"); [ \"$r\" != \"$was\" ] && echo \"$r\"; was=$r; sleep 0.3; done")
+		cmd.Env = without(s.sdk.env(), markEnv)
+		if out, err := cmd.StdoutPipe(); err == nil && cmd.Start() == nil {
+			for sc := bufio.NewScanner(out); sc.Scan(); {
+				s.noteRotation(sc.Text())
+			}
+			_ = cmd.Wait()
+		}
+		if !sleep(s.ctx, 2*time.Second) {
+			return
+		}
+	}
 }
 
 func (s *android) Look() (*Frame, bool, error) {
 	if s.Closed() {
 		return nil, false, ErrClosed
 	}
-	settle := func() (*Frame, bool, error) { return settleFrames(s.ctx, androidQuiet, settleMax, s.Capture) }
+	settle := func() (*Frame, bool, error) {
+		for {
+			s.readRotation(s.ctx)
+			f, settled, err := settleFrames(s.ctx, androidQuiet, settleMax, s.Capture)
+			if err != nil || !settled || !s.readRotation(s.ctx) {
+				return f, settled, err
+			}
+		}
+	}
 	f, settled, err := settle()
+	// If next to nothing has come of an Act, more may be on its way.
+	if before := s.before.Swap(nil); err == nil && settled && before != nil && f.nearly(before) {
+		for late := time.Now().Add(androidLate); time.Now().Before(late); sleep(s.ctx, settlePoll) {
+			now, err := s.Capture()
+			if err != nil {
+				return nil, false, err
+			}
+			if !now.Same(f) {
+				f, settled, err = settle()
+				if err != nil {
+					return nil, false, err
+				}
+				if !f.nearly(before) {
+					break
+				}
+			}
+		}
+	}
 	// While one screen makes way for another, the picture can hold still with
 	// no window in front, or with a new one there that has yet to draw.
 	for deadline := time.Now().Add(settleMax); err == nil; {
@@ -584,7 +668,7 @@ func (s *android) Zoom(f *Frame, r image.Rectangle) ([]byte, error) {
 	if r.Empty() {
 		return f.PNG(r)
 	}
-	full, err := s.grpc.screenshot(s.ctx, 0, 0)
+	full, err := s.capture(s.ctx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -605,7 +689,12 @@ func (s *android) Act(ctx context.Context, steps []Step) error {
 	ctx, end := turn(s.ctx, ctx)
 	defer end()
 	s.turn = ctx
-	check := func(st Step) error { return st.checkAndroid(s.w, s.h) }
+	s.readRotation(ctx)
+	if f, err := s.Capture(); err == nil {
+		s.before.Store(f)
+	}
+	w, h := s.Size()
+	check := func(st Step) error { return st.checkAndroid(w, h) }
 	err := runSteps(s.turn, steps, check, s.do)
 	sleep(s.turn, androidReact)
 	return err
@@ -613,7 +702,7 @@ func (s *android) Act(ctx context.Context, steps []Step) error {
 
 // Input is quicker than Act but less sure: the user sees what arrives.
 func (s *android) Input(in Input) error {
-	if err := in.check(s.w, s.h); err != nil {
+	if err := in.check(s.Size()); err != nil {
 		return err
 	}
 	s.actMu.Lock()
@@ -625,7 +714,7 @@ func (s *android) Input(in Input) error {
 	finger := func(down bool) error {
 		s.finger = down
 		s.fingerX, s.fingerY = in.X, in.Y
-		return s.grpc.touch(s.ctx, in.X*s.scale+s.scale/2, in.Y*s.scale+s.scale/2, down)
+		return s.touch(s.ctx, in.X, in.Y, down)
 	}
 	switch in.Kind {
 	case InputDown:
@@ -649,6 +738,9 @@ func (s *android) Input(in Input) error {
 		if key, ok := emulatorKeys[strings.ToLower(in.Keys)]; ok {
 			return s.grpc.key(s.ctx, key)
 		}
+		if strings.EqualFold(in.Keys, "power") {
+			s.slept = true
+		}
 		return s.do(Step{Action: "key", Keys: in.Keys})
 	case InputText:
 		if strings.IndexFunc(in.Text, func(r rune) bool { return r < ' ' || r > '~' }) < 0 {
@@ -663,7 +755,7 @@ func (s *android) Input(in Input) error {
 
 // emulatorKeys are the keys it takes without adb, which is slow.
 var emulatorKeys = map[string]string{
-	"escape": "GoBack", "home": "GoHome", "return": "Enter", "backspace": "Backspace", "tab": "Tab", "delete": "Delete",
+	"escape": "GoBack", "back": "GoBack", "home": "GoHome", "return": "Enter", "backspace": "Backspace", "tab": "Tab", "delete": "Delete",
 	"left": "ArrowLeft", "right": "ArrowRight", "up": "ArrowUp", "down": "ArrowDown", "end": "End",
 }
 
@@ -675,12 +767,22 @@ func (s *android) LetGo() {
 	}
 	if s.finger {
 		s.finger = false
-		_ = s.grpc.touch(s.ctx, s.fingerX*s.scale, s.fingerY*s.scale, false)
+		_ = s.touch(s.ctx, s.fingerX, s.fingerY, false)
+	}
+	if s.slept { // Claude would find a dark screen
+		s.slept = false
+		_, _ = s.shell(s.ctx, "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
 	}
 	if s.pasted {
 		s.pasted = false
 		_ = s.grpc.setClipboard(s.ctx, "")
 	}
+}
+
+// touch puts a finger on a point of the stage, or lifts it.
+func (s *android) touch(ctx context.Context, x, y int, down bool) error {
+	x, y = s.rotation().panel(x, y, s.w, s.h)
+	return s.grpc.touch(ctx, x*s.scale+s.scale/2, y*s.scale+s.scale/2, down)
 }
 
 // Phone tells the user interface that Escape is Back here, and Home is Home.
@@ -725,7 +827,7 @@ func (s *android) input(cmd string) error {
 // finger is lifted whatever goes wrong, or the device would think it still down.
 func (s *android) swipe(x1, y1, x2, y2 int, took, rest time.Duration) (err error) {
 	at := func(x, y int, down bool) error {
-		return s.grpc.touch(context.WithoutCancel(s.turn), x*s.scale+s.scale/2, y*s.scale+s.scale/2, down)
+		return s.touch(context.WithoutCancel(s.turn), x, y, down)
 	}
 	if err := at(x1, y1, true); err != nil {
 		return err
@@ -751,9 +853,10 @@ func (s *android) swipe(x1, y1, x2, y2 int, took, rest time.Duration) (err error
 // scroll drags the content by a number of notches, an eighth of the screen
 // each. It rests before lifting the finger so that the content doesn't fly on.
 func (s *android) scroll(x, y, notches int, vertical bool) error {
-	size, from := s.w, x
+	size, h := s.Size()
+	from := x
 	if vertical {
-		size, from = s.h, y
+		size, from = h, y
 	}
 	for left := notches * size / 8; left != 0; {
 		// Keep off the edges, where a swipe means something to the system.
@@ -873,7 +976,8 @@ func (s *android) Status() string {
 	app := s.app
 	s.mu.Unlock()
 	var b strings.Builder
-	fmt.Fprintf(&b, "Android emulator %s (%s), %dx%d.", s.avd, s.serial, s.w, s.h)
+	w, h := s.Size()
+	fmt.Fprintf(&b, "Android emulator %s (%s), %dx%d.", s.avd, s.serial, w, h)
 	if s.keep {
 		b.WriteString(" Changes to it are kept.\n")
 	} else {

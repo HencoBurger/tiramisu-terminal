@@ -73,7 +73,7 @@ var mcpTools = []object{
 				"dy":     prop("integer", "scroll: wheel notches down"),
 				"text":   prop("string", "type: the text, entered into whatever has focus (on Android it is pasted; use key for a field that refuses that)"),
 				"secret": prop("string", "type: the name of a secret from stage_secrets to type, instead of text. You won't see its value"),
-				"keys":   prop("string", "key: a key or chord, such as Return, Escape or ctrl+shift+t; on Android also back, home and recents"),
+				"keys":   prop("string", "key: a key or chord, such as Return, Escape or ctrl+shift+t; on Android also back, home, recents, volumeup, volumedown, power, and rotate, which turns the phone on its side or back"),
 				"url":    prop("string", "goto: the address to open (web only)"),
 				"ms":     prop("integer", "wait: milliseconds; click: how long to hold, for a long press"),
 			})},

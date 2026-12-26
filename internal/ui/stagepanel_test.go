@@ -1,6 +1,19 @@
 package ui
 
-import "testing"
+import (
+	"image"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/test"
+
+	"tiramisu/internal/stage"
+)
 
 // A terminal's stage gets one tab next to it, in its own session, without
 // taking the user away from the tab they are on.
@@ -37,4 +50,69 @@ func TestStageTab(t *testing.T) {
 	}
 	u.setActive(2) // stops the live view
 	settle()
+}
+
+// fakePhone has what the buttons ask about.
+type fakePhone struct{ stage.Stage }
+
+func (f *fakePhone) Phone() bool      { return true }
+func (f *fakePhone) Title() string    { return "phone" }
+func (f *fakePhone) Size() (int, int) { return 540, 1200 }
+
+func TestStageButtons(t *testing.T) {
+	u, _ := newShellForTest(t, "api")
+	p := newStagePanel(u, &TabState{StageOwner: "nobody"})
+	if p.side.Visible() {
+		t.Error("buttons without a stage")
+	}
+	win := fyne.CurrentApp().NewWindow("")
+	defer win.Close()
+	win.SetContent(p.root)
+	win.Resize(fyne.NewSize(900, 700))
+
+	p.shown = struct{ stage.Stage }{}
+	p.refreshButtons()
+	if !p.side.Visible() || p.phone.Visible() || p.shot.Disabled() {
+		t.Error("a web page needs the camera and nothing else")
+	}
+	p.shown = &fakePhone{}
+	p.refreshButtons()
+	if !p.phone.Visible() || !p.phoneKeys[0].Disabled() {
+		t.Error("the phone's buttons should show, but be Claude's for now")
+	}
+	p.control.Taken = true
+	p.refreshButtons()
+	for i, b := range p.phoneKeys {
+		if i > 0 && b.Position().Y < p.phoneKeys[i-1].Position().Y+p.phoneKeys[i-1].Size().Height || b.Size().Width < b.MinSize().Width {
+			t.Errorf("%s is at %v, %v", b.Text, b.Position(), b.Size())
+		}
+	}
+	if left := p.side.Position().X; left < p.screen.Size().Width || p.shot.MinSize().Width > p.side.Size().Width {
+		t.Errorf("the buttons, from %v, cover the screen of %v", left, p.screen.Size())
+	}
+	var mu sync.Mutex
+	var got []string
+	p.screen.begin(func(in stage.Input) { mu.Lock(); got = append(got, in.Keys); mu.Unlock() })
+	for _, b := range p.phoneKeys {
+		test.Tap(b)
+	}
+	if path := os.Getenv("TIRAMISU_TEST_OUT"); path != "" {
+		p.screen.show(image.NewGray(image.Rect(0, 0, 540, 1200)))
+		f, _ := os.Create(filepath.Join(path, "buttons.png"))
+		_ = png.Encode(f, win.Canvas().Capture())
+		f.Close()
+	}
+	done := make(chan struct{})
+	p.screen.end(func() { close(done) })
+	<-done
+	if want := "back home recents rotate volumeup volumedown power"; strings.Join(got, " ") != want {
+		t.Errorf("pressed %q, want %q", got, want)
+	}
+
+	p.about = "usual"
+	p.takeScreenshot() // fails: no stage has this owner
+	settle()
+	if !strings.HasPrefix(p.status.Text, "No screenshot") || p.shot.Disabled() {
+		t.Errorf("status %q", p.status.Text)
+	}
 }

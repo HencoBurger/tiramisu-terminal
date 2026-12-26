@@ -144,6 +144,9 @@ to Claude** when you are done.
   when you hand it back, and afterwards the app's output from in between.
 - Pasting uses your own clipboard; what you pasted is cleared from the stage when
   you hand it back.
+- **Screenshot**, next to the picture, saves one in `Pictures/Tiramisu` and copies
+  it, so you can paste it into a chat with Claude. You don't need to take over
+  for that. (Copying needs `xclip`, or `wl-copy` on Wayland.)
 - Click the picture to give it the keyboard. It then gets every shortcut, so use
   the mouse to go to another tab. On a phone, Esc is Back and Home is Home.
 
@@ -205,6 +208,9 @@ app-debug.apk, start it, and check the sign-up form"*.
   Claude to keep the changes. Sign-ins are real, though: actions in an app that
   reach a server are not undone.
 - Phones and emulators you started yourself are never touched.
+- After **Take over**, the buttons next to the phone are Back, Home, Recents,
+  Rotate, Volume and Power. Rotate turns the phone on its side and back; apps
+  that only work upright stay that way.
 - Starting takes 30–60 seconds; running the app again after that is quick. It
   needs about 4 GB of free memory, and uses 6 GB if there is plenty.
 - The stage asks for the graphics card (`-gpu host`). On Linux the emulator often

@@ -27,7 +27,7 @@ type stagePanel struct {
 	ui    *UI
 	owner string
 
-	root   fyne.CanvasObject
+	root   *fyne.Container
 	screen *stageScreen
 	status *widget.Label
 	bar    *fyne.Container
@@ -36,6 +36,14 @@ type stagePanel struct {
 	ask    *fyne.Container // what Claude wants the user to do
 	asking *widget.Label
 	no     *widget.Button
+
+	side      *container.Scroll // the buttons next to the screen
+	phone     *fyne.Container   // those among them for a phone
+	phoneKeys []*widget.Button
+	shot      *widget.Button
+
+	about string // the usual status line
+	note  string // shown instead for a moment
 
 	shown   stage.Stage
 	control app.StageControl
@@ -60,7 +68,8 @@ func newStagePanel(u *UI, st *TabState) *stagePanel {
 	noBox := container.NewVBox(p.no)
 	p.ask = container.New(layout.NewBorderLayout(nil, nil, nil, noBox), noBox, p.asking)
 	p.ask.Hide()
-	p.root = container.NewBorder(container.NewVBox(p.bar, p.ask), nil, nil, nil, p.screen)
+	side := p.newButtons()
+	p.root = container.NewBorder(container.NewVBox(p.bar, p.ask), nil, nil, side, p.screen)
 	p.showStage(nil)
 	return p
 }
@@ -127,6 +136,10 @@ func (p *stagePanel) follow(quit <-chan struct{}) {
 				img := f.Image()
 				p.update(quit, func() {
 					p.screen.show(img)
+					if size := img.Bounds().Size(); size.X != p.screen.w || size.Y != p.screen.h {
+						p.refreshControl() // the phone was turned
+						p.screen.w, p.screen.h = size.X, size.Y
+					}
 				})
 			}
 		}
@@ -193,10 +206,12 @@ func (p *stagePanel) refreshControl() {
 	} else {
 		p.ask.Hide()
 	}
+	p.refreshButtons()
 	if s == nil {
 		p.screen.w, p.screen.h = 0, 0
 		p.take.Disable()
-		p.status.SetText("No app is running here. It appears when Claude opens one.")
+		p.about = "No app is running here. It appears when Claude opens one."
+		p.showStatus()
 		p.stop.Disable()
 		return
 	}
@@ -209,9 +224,18 @@ func (p *stagePanel) refreshControl() {
 			who += "  ·  Esc is Back, Home is Home"
 		}
 	}
-	p.status.SetText(fmt.Sprintf("%s  ·  %s  ·  %d×%d", who, s.Title(), w, h))
+	p.about = fmt.Sprintf("%s  ·  %s  ·  %d×%d", who, s.Title(), w, h)
+	p.showStatus()
 	p.take.Enable()
 	p.stop.Enable()
+}
+
+func (p *stagePanel) showStatus() {
+	if p.note != "" {
+		p.status.SetText(p.note)
+	} else {
+		p.status.SetText(p.about)
+	}
 }
 
 func (p *stagePanel) takeOrHandBack() {
