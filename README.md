@@ -295,8 +295,8 @@ To run the test against a real emulator:
 
 Everything you enter is kept, so you can find it and use it again: prompts to the
 Claude CLI, commands in terminals, and messages in chat tabs. Open it with
-**+ → History…** or `Ctrl+Shift+H`. Search, pick an entry, and **Copy** it or
-**Put in terminal**, which types it without pressing Enter. It shows what you
+the clock button in the top bar, or `Ctrl+Shift+H`. Search, pick an entry, and
+**Copy** it or **Put in terminal**, which types it without pressing Enter. It shows what you
 entered in the session on screen; choose *This tab* for less, or *All sessions* to
 search everything.
 

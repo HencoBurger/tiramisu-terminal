@@ -50,6 +50,11 @@ func newTabBar(u *UI) *tabBar {
 	tb.sessionDot.Hide()
 	sessionBox := container.NewStack(sessionBtn, container.NewWithoutLayout(tb.sessionDot))
 
+	historyBtn := widget.NewButtonWithIcon("", theme.HistoryIcon(), func() {
+		u.showHistory()
+	})
+	historyBtn.Importance = widget.LowImportance
+
 	settingsBtn := widget.NewButtonWithIcon("", theme.SettingsIcon(), func() {
 		u.showSettings()
 	})
@@ -57,7 +62,7 @@ func newTabBar(u *UI) *tabBar {
 
 	scroll := container.NewHScroll(tb.row)
 	strip := container.NewBorder(nil, widget.NewSeparator(), sessionBox,
-		container.NewHBox(add, settingsBtn),
+		container.NewHBox(add, historyBtn, settingsBtn),
 		scroll,
 	)
 	// The strip sits on its own darker ground so it reads as the window's

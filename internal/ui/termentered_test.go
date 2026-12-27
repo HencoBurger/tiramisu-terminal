@@ -228,6 +228,22 @@ func TestEnteredNotInEditor(t *testing.T) {
 	p.expect(`printf '\e[?1049h'; read x; printf '\e[?1049l'`)
 }
 
+// The Claude CLI can run full screen. What is entered there isn't read off the
+// screen, but that something was must be known, to copy it from the CLI's history.
+func TestEnterInFullScreenIsNoticed(t *testing.T) {
+	v := newTestView()
+	var got []string
+	v.onEntered = func(s string, _ time.Time) { got = append(got, s) }
+	v.emWrite([]byte("\x1b[?1049h> "))
+	for _, r := range "hi" {
+		v.TypedRune(r)
+	}
+	v.TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	if !slices.Equal(got, []string{""}) {
+		t.Errorf("got %q, want one empty entry", got)
+	}
+}
+
 // The window's own shortcuts work in a terminal; the others go to the program.
 func TestShortcutsInTerminal(t *testing.T) {
 	ran := 0

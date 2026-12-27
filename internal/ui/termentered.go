@@ -32,6 +32,9 @@ func (v *termView) noteTyped(b []byte) {
 	enter := s == "\r" || s == "\n"
 	if v.altScreen() { // an editor or the like: not something one enters
 		*l = typedLine{}
+		if enter { // but the Claude CLI may be one, with a history of its own
+			v.onEntered("", time.Now())
+		}
 		return
 	}
 	if !l.open {
