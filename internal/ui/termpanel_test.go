@@ -5,12 +5,13 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"tiramisu/internal/app"
 )
 
 // TestScrollbackRoundTrip exercises the new best-effort scrollback path: the
-// capture ring accumulates PTY output, onClose persists it to the same .ansi
+// app keeps the PTY's output, onClose persists it to the same .ansi
 // file the Wails app used, and it can be loaded back.
 func TestScrollbackRoundTrip(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -21,14 +22,19 @@ func TestScrollbackRoundTrip(t *testing.T) {
 	st := &TabState{ID: "tab-scrollback-test", Type: "terminal"}
 	p := &terminalPanel{ui: u, tab: st}
 	pane := &termPane{panel: p, id: st.ID}
-	pane.bridge = &ptyBridge{ui: u, id: st.ID, captureRing: true}
+	pane.bridge = &ptyBridge{ui: u, id: st.ID}
 	pane.bridge.pipeR, pane.bridge.pipeW = io.Pipe()
 	go io.Copy(io.Discard, pane.bridge.pipeR) // drain so writes never block
 	p.panes = []*termPane{pane}
 	p.tree = &paneNode{pane: pane}
 
-	pane.bridge.capture([]byte("line one\r\n"))
-	pane.bridge.capture([]byte("line two\r\n"))
+	if err := a.TerminalStartCmd(st.ID, 80, 24, "", []string{"printf", `line one\nline two\n`}, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer a.TerminalStop(st.ID)
+	for i := 0; i < 100 && !strings.Contains(string(a.TerminalOutput(st.ID)), "line two"); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
 	p.onClose()
 
 	b64, err := a.TerminalLoadScrollback(st.ID)
@@ -81,19 +87,6 @@ func TestPaneTreeSplitCollapse(t *testing.T) {
 	}
 	if root.pane != p1 {
 		t.Fatalf("root should be p1 leaf, got %+v", root)
-	}
-}
-
-// TestScrollbackRingTrim verifies the ring keeps only the newest maxRingBytes.
-func TestScrollbackRingTrim(t *testing.T) {
-	b := &ptyBridge{captureRing: true}
-	b.capture([]byte(strings.Repeat("A", maxRingBytes)))
-	b.capture([]byte(strings.Repeat("B", 1000)))
-	if len(b.ring) != maxRingBytes {
-		t.Fatalf("ring len = %d, want %d", len(b.ring), maxRingBytes)
-	}
-	if got := string(b.ring[len(b.ring)-1000:]); got != strings.Repeat("B", 1000) {
-		t.Fatalf("ring did not keep newest bytes")
 	}
 }
 

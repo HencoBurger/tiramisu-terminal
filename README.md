@@ -23,6 +23,7 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 - **Quiet tabs are dimmed** — a terminal sitting at its prompt, or a stopped tab, is drawn greyed so the tabs in use stand out
 - **Session drawer** — every named session in a drawer that slides over the side of the window, with a status dot and an optional colour code; a session starts when first clicked and keeps running in the background until stopped; running sessions show the memory their tabs hold (Linux with systemd)
 - **Stages** — Claude can open a web page in Chrome, a desktop app on a private virtual screen, or an Android app on an emulator, see it, click and type in it, while you watch live in a tab next to its terminal (Linux; see [Stages](#stages-let-claude-test-your-app))
+- **Remote access** — from a laptop, use the terminals and websites of your main computer over Tailscale, and start new sessions on it (see [Remote access](#remote-access-use-your-main-computer-from-a-laptop))
 - **Permission modes, model selection, profiles, themes** — configurable globally and per session
 
 ## Tech Stack
@@ -313,6 +314,69 @@ search everything.
 - What you type in full-screen programs, such as vim or tmux, isn't recorded.
 - Turn it off in Settings: *Record what I enter in terminals and chats*.
 
+## Remote access: use your main computer from a laptop
+
+Leave the main computer at home and take a light laptop. Both run the same
+Tiramisu. The laptop has sessions of its own, and below them in the drawer those
+of the main computer: the same live terminals, with Claude still working in them.
+Everything runs on the main computer, also when the laptop is off or loses its
+connection.
+
+### Set up
+
+1. Install [Tailscale](https://tailscale.com/download) on both computers and sign
+   in to the same account on each. Tiramisu uses it to find the other computer.
+2. On the main computer, open **Remote access** in the session drawer, turn on
+   **Allow remote access** and choose **Pair a device…**.
+3. On the laptop, open **Remote access**, choose **Add remote computer…**, and
+   enter the address and the code. The code works once, within 5 minutes.
+
+A paired device gets full use of your terminals, as if it sat at the computer.
+Tiramisu listens on the Tailscale address only (port 47433), and each side checks
+the other's key on every connection. The main computer shows a bar while a device
+is connected; **Disconnect** keeps that device out until you let it back in, and
+**Revoke** in *Remote access* makes it pair again. If you lose the laptop, revoke
+it, and remove it from your Tailscale account.
+
+### Using it
+
+- Click a session to open it. **+** next to the computer's name makes a new
+  session there, in a folder you pick there; **+** in the tab bar adds a terminal.
+- Closing a tab or session on the laptop only takes it off its screen.
+- A terminal has one size: that of whoever typed last. The other side shows it at
+  that size, smaller if it doesn't fit.
+- When the connection drops, a line above the terminal says so, and it catches up
+  once it is back. What you type in the meantime is not sent.
+- **Websites…** (in the computer's **⋯** menu) makes a port of the main computer
+  available on the laptop: add 3000 and open `localhost:3000` in its browser. If
+  the laptop uses that port itself, another one is shown.
+- Chats, editors and stages can't be opened from the laptop yet. Run `claude` or
+  `nvim` in a terminal instead. Pasting an image doesn't reach the other computer.
+
+### Before you leave
+
+The main computer has to stay on, with Tiramisu running, and come back by itself
+after a power cut:
+
+- Turn off sleep: `sudo systemctl mask sleep.target suspend.target hibernate.target`
+  (`unmask` turns it on again).
+- Tailscale starts by itself, but its sign-in expires. In its admin console, choose
+  *Disable key expiry* for the main computer.
+- In the BIOS, set the computer to turn on when the power returns.
+- Turn on automatic login, and start Tiramisu with it: copy its `.desktop` file (see
+  below) to `~/.config/autostart/`. Anyone who turns on the computer is then signed
+  in. With an encrypted disk it waits for the password, so it can't come back
+  alone.
+- After an automatic login the keyring is locked. Terminals of sessions with stored
+  [logins and keys](#logins-and-keys) wait for its password for a while, and then
+  start without them.
+- Try it: restart the main computer, don't touch it, and connect with the laptop on
+  your phone's hotspot.
+
+To try both ends on one computer, start the main one with
+`TIRAMISU_REMOTE_ADDR=127.0.0.1:47433` and another `HOME`, and pair with that
+address. Only loopback addresses are accepted there.
+
 ## Desktop integration (Ubuntu / GNOME icon & launcher)
 
 The app icon (`build/appicon.png`) is embedded in the binary, so the running app
@@ -368,7 +432,7 @@ In a chat tab, type `/` for slash commands (`/plan`, `/diff`, `/model`, `/sessio
 
 ## Configuration
 
-State lives under `~/.tiramisu/`: `config.json` (global settings), `sessions/<id>.json` (window sessions + tab layout), `sessions/agent/<tab>.json` (native chat history), and `scrollback/<tab>.ansi` (terminal scrollback). These formats are unchanged from earlier versions.
+State lives under `~/.tiramisu/`: `config.json` (global settings), `sessions/<id>.json` (window sessions + tab layout), `sessions/agent/<tab>.json` (native chat history), and `scrollback/<tab>.ansi` (terminal scrollback). Remote access keeps its settings in `remote.json` and this computer's key in `remote-key.pem`; don't copy the key to another computer. These formats are unchanged from earlier versions.
 
 ## License
 

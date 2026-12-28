@@ -26,8 +26,6 @@ type ptyBridge struct {
 	pipeW *io.PipeWriter
 	cfgCh chan terminal.Config
 
-	captureRing bool
-
 	// mouseCompat rewrites mouse-tracking enables the widget doesn't know
 	// (1002 button-event tracking, what nvim requests) into plain V200
 	// tracking (1000, which it does), so clicks get reported to the app.
@@ -47,7 +45,6 @@ type ptyBridge struct {
 	started bool
 	closed  bool
 	unsub   func()
-	ring    []byte
 }
 
 // termInput adapts widget keystrokes to App.TerminalInput (base64 over the bus API).
@@ -79,8 +76,8 @@ func (w *termInput) Write(p []byte) (int, error) {
 
 func (w *termInput) Close() error { return nil }
 
-func newPTYBridge(u *UI, id string, captureRing bool) *ptyBridge {
-	b := &ptyBridge{ui: u, id: id, captureRing: captureRing}
+func newPTYBridge(u *UI, id string) *ptyBridge {
+	b := &ptyBridge{ui: u, id: id}
 	b.input = &termInput{ui: u, id: id}
 	b.term = terminal.New()
 	b.pipeR, b.pipeW = io.Pipe()
@@ -138,8 +135,7 @@ func (b *ptyBridge) start(onBoot func(cols, rows int)) {
 	}()
 }
 
-// subscribeOutput routes PTY output for this session into the widget's pipe,
-// teeing into the scrollback ring when enabled.
+// subscribeOutput routes PTY output for this session into the widget's pipe.
 func (b *ptyBridge) subscribeOutput() {
 	b.unsub = b.ui.app.Bus.Subscribe("terminal:output", func(args []any) {
 		if len(args) != 2 {
@@ -152,9 +148,6 @@ func (b *ptyBridge) subscribeOutput() {
 		data, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
 			return
-		}
-		if b.captureRing {
-			b.capture(data)
 		}
 		if b.outputHook != nil {
 			b.outputHook(data)
@@ -180,23 +173,7 @@ func rewriteMouseModes(data []byte) []byte {
 // writePipe injects bytes directly into the widget (e.g. scrollback replay).
 func (b *ptyBridge) writePipe(p []byte) { _, _ = b.pipeW.Write(p) }
 
-func (b *ptyBridge) capture(data []byte) {
-	b.mu.Lock()
-	b.ring = append(b.ring, data...)
-	if len(b.ring) > maxRingBytes {
-		b.ring = b.ring[len(b.ring)-maxRingBytes:]
-	}
-	b.mu.Unlock()
-}
-
-func (b *ptyBridge) snapshotRing() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]byte{}, b.ring...)
-}
-
-// close tears down the bridge: unsubscribe, stop the PTY, close the pipe. It
-// does not persist the ring — the caller decides what to do with it.
+// close tears down the bridge: unsubscribe, stop the PTY, close the pipe.
 func (b *ptyBridge) close() (started bool) {
 	b.mu.Lock()
 	if b.closed {

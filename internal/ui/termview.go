@@ -1,10 +1,11 @@
 package ui
 
 import (
-	"encoding/base64"
+	"bytes"
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	vt "github.com/charmbracelet/x/vt"
+	"golang.org/x/image/draw"
 )
 
 // termView renders a shell terminal directly with the glyph atlas, driven by a
@@ -38,9 +40,13 @@ type termView struct {
 
 	defFg, defBg color.NRGBA
 
-	// sendPTY writes bytes to the shell as if typed. Indirected so tests can
-	// observe what the view sends without a live PTY.
-	sendPTY func([]byte)
+	backend termBackend
+
+	// sendPTY writes bytes to the shell as if typed, and sendReply what the
+	// emulator answers it (sendPTY if nil). Indirected so tests can observe
+	// what the view sends without a live PTY.
+	sendPTY   func([]byte)
+	sendReply func([]byte)
 
 	// hooks wired by termPane: raw PTY output (OSC-133 scan), command start
 	// (Enter/paste), input activity (which pane is active), and a one-shot
@@ -74,15 +80,15 @@ type termView struct {
 	lastRows int
 	// Device-pixel surface: the image is built at exactly this size so it maps
 	// 1:1 onto physical pixels instead of being upscaled (see canvasScaleOf).
-	scale           float32
-	devW, devH      int
-	unsub           func()
+	scale      float32
+	devW, devH int
+	// others has the terminal's size while another computer is in control of it:
+	// the view then shows that size, scaled down if it doesn't fit. Zero
+	// otherwise, when the terminal has the size of the view.
+	others          [2]int
 	resizeTimer     *time.Timer
 	renderScheduled bool
 	renderPending   bool
-
-	ringMu sync.Mutex
-	ring   []byte // raw PTY output captured for scrollback persistence
 
 	scrollOff int // lines scrolled up from the live bottom (0 = bottom)
 
@@ -110,6 +116,10 @@ type termView struct {
 type cellPos struct{ col, row int }
 
 func newTermView(u *UI, id string) (*termView, error) {
+	return newTermViewOn(u, id, &localTerminal{ui: u, id: id})
+}
+
+func newTermViewOn(u *UI, id string, backend termBackend) (*termView, error) {
 	// Rebuilt for the real device scale on the first Resize.
 	at, err := atlasForScale(1)
 	if err != nil {
@@ -120,6 +130,7 @@ func newTermView(u *UI, id string) (*termView, error) {
 	v := &termView{
 		ui:       u,
 		id:       id,
+		backend:  backend,
 		at:       at,
 		img:      canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 1, 1))),
 		em:       em,
@@ -128,9 +139,7 @@ func newTermView(u *UI, id string) (*termView, error) {
 		lastCols: 80,
 		lastRows: 24,
 	}
-	v.sendPTY = func(b []byte) {
-		_ = u.app.TerminalInput(id, base64.StdEncoding.EncodeToString(b))
-	}
+	v.sendPTY, v.sendReply = backend.input, backend.reply
 	em.SetCallbacks(vt.Callbacks{
 		EnableMode:  func(m ansi.Mode) { v.noteMouseMode(m, true) },
 		DisableMode: func(m ansi.Mode) { v.noteMouseMode(m, false) },
@@ -161,29 +170,52 @@ func (v *termView) start(boot func(cols, rows int)) {
 	// wedges em.Write permanently. See replyLoop.
 	go v.replyLoop()
 
-	v.unsub = v.ui.app.Bus.Subscribe("terminal:output", func(args []any) {
-		if len(args) != 2 {
-			return
-		}
-		if sid, _ := args[0].(string); sid != v.id {
-			return
-		}
-		b64, _ := args[1].(string)
-		data, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil || len(data) == 0 {
-			return
-		}
-		if v.outputHook != nil {
-			v.outputHook(data)
-		}
-		v.captureRing(data)
-		v.emWriteOutput(data)
-		v.scheduleRender()
-	})
-
+	var run func()
 	if boot != nil {
-		go boot(cols, rows)
+		run = func() { boot(cols, rows) }
 	}
+	v.backend.start(run, v.output, v.sized)
+}
+
+// output takes what the program prints. After reset it is for an empty screen.
+func (v *termView) output(data []byte, reset bool) {
+	if reset {
+		v.emWrite([]byte(clearTerminal))
+	}
+	if len(data) == 0 {
+		return
+	}
+	if v.outputHook != nil {
+		v.outputHook(data)
+	}
+	v.emWriteOutput(data)
+	v.scheduleRender()
+}
+
+// clearTerminal ends whatever sequence the output broke off in, leaves the
+// modes a program set, and clears the screen and the scrollback.
+const clearTerminal = "\x18\x1b\\" + restoreModeReset + "\x1b[r\x1b[H\x1b[2J\x1b[3J"
+
+// sized follows the terminal's size while another computer decides on it, and
+// goes back to the view's own when that ends.
+func (v *termView) sized(cols, rows int, mine bool) {
+	v.mu.Lock()
+	if mine {
+		if v.others == [2]int{} {
+			v.mu.Unlock()
+			return // Resize sees to it
+		}
+		v.others = [2]int{}
+		cols, rows = v.lastCols, v.lastRows
+	} else {
+		v.others = [2]int{cols, rows}
+	}
+	// Resize sets the emulator's size too: under mu, so they can't cross.
+	v.emMu.Lock()
+	v.em.Resize(cols, rows)
+	v.emMu.Unlock()
+	v.mu.Unlock()
+	v.scheduleRender()
 }
 
 // replyLoop forwards emulator-generated replies back to the shell as input:
@@ -200,8 +232,13 @@ func (v *termView) replyLoop() {
 	buf := make([]byte, 256)
 	for {
 		n, err := v.em.Read(buf)
-		if n > 0 && v.sendPTY != nil {
-			v.sendPTY(buf[:n])
+		if n > 0 {
+			send := v.sendReply
+			// A mouse report comes this way too (see Scrolled), but is the user's.
+			if send == nil || bytes.HasPrefix(buf[:n], []byte("\x1b[<")) || bytes.HasPrefix(buf[:n], []byte("\x1b[M")) {
+				send = v.sendPTY
+			}
+			send(buf[:n])
 		}
 		if err != nil {
 			return // emulator closed (see close)
@@ -210,30 +247,12 @@ func (v *termView) replyLoop() {
 }
 
 func (v *termView) close() {
-	if v.unsub != nil {
-		v.unsub()
-	}
+	v.backend.detach()
 	// Ends replyLoop: Read returns EOF once the reply pipe is closed.
 	v.emMu.Lock()
 	_ = v.em.Close()
 	v.emMu.Unlock()
-	_ = v.ui.app.TerminalStop(v.id)
-}
-
-// captureRing tees raw PTY output into a bounded ring for scrollback persistence.
-func (v *termView) captureRing(data []byte) {
-	v.ringMu.Lock()
-	v.ring = append(v.ring, data...)
-	if len(v.ring) > maxRingBytes {
-		v.ring = v.ring[len(v.ring)-maxRingBytes:]
-	}
-	v.ringMu.Unlock()
-}
-
-func (v *termView) snapshotRing() []byte {
-	v.ringMu.Lock()
-	defer v.ringMu.Unlock()
-	return append([]byte{}, v.ring...)
+	v.backend.close()
 }
 
 // emWrite feeds bytes to the emulator under emMu (see the field comment).
@@ -390,13 +409,14 @@ func (v *termView) render() {
 
 	cw, ch := at.cellW, at.cellH
 	// The surface spans the whole widget in device pixels so it maps 1:1; fall
-	// back to the exact grid extent before the first Resize.
-	if devW < w*cw {
-		devW = w * cw
+	// back to the exact grid extent before the first Resize. A grid that is
+	// larger, being another computer's, is scaled down in proportion.
+	viewW, viewH := devW, devH
+	shrink := shrinkOf(w*cw, h*ch, devW, devH)
+	if shrink > 1 {
+		devW, devH = int(math.Ceil(float64(devW)*shrink)), int(math.Ceil(float64(devH)*shrink))
 	}
-	if devH < h*ch {
-		devH = h * ch
-	}
+	devW, devH = max(devW, w*cw), max(devH, h*ch)
 	buf := image.NewRGBA(image.Rect(0, 0, devW, devH))
 	pix, stride := buf.Pix, buf.Stride
 
@@ -419,6 +439,12 @@ func (v *termView) render() {
 	fillRect(pix, stride, w*cw, 0, devW, devH, v.defBg)
 	fillRect(pix, stride, 0, h*ch, w*cw, devH, v.defBg)
 
+	if shrink > 1 {
+		small := image.NewRGBA(image.Rect(0, 0, viewW, viewH))
+		draw.BiLinear.Scale(small, small.Bounds(), buf, buf.Bounds(), draw.Src, nil)
+		buf = small
+	}
+
 	fyne.Do(func() {
 		v.img.Image = buf
 		v.img.Refresh()
@@ -434,6 +460,15 @@ func (v *termView) render() {
 			cb()
 		}
 	})
+}
+
+// shrinkOf is how many times larger than the view a grid is, in the direction
+// where it is worst; 1 if it fits or the view has no size yet.
+func shrinkOf(gridW, gridH, devW, devH int) float64 {
+	if devW <= 0 || devH <= 0 {
+		return 1
+	}
+	return max(1, float64(gridW)/float64(devW), float64(gridH)/float64(devH))
 }
 
 // ---- input ----
@@ -772,6 +807,10 @@ func (v *termView) Scrolled(ev *fyne.ScrollEvent) {
 func (v *termView) cellAt(pos fyne.Position) (col, row int) {
 	v.mu.Lock()
 	cols, rows, scale, at := v.lastCols, v.lastRows, v.scale, v.at
+	if v.others != [2]int{} {
+		cols, rows = v.others[0], v.others[1]
+	}
+	devW, devH := v.devW, v.devH
 	v.mu.Unlock()
 	if at == nil || cols == 0 || rows == 0 || at.cellW == 0 || at.cellH == 0 {
 		return 0, 0
@@ -780,6 +819,7 @@ func (v *termView) cellAt(pos fyne.Position) (col, row int) {
 	if scale <= 0 {
 		scale = 1
 	}
+	scale *= float32(shrinkOf(cols*cw, rows*ch, devW, devH))
 	col = int(pos.X * scale / float32(cw))
 	row = int(pos.Y * scale / float32(ch))
 	return clampInt(col, 0, cols-1), clampInt(row, 0, rows-1)
@@ -821,11 +861,12 @@ func (v *termView) Resize(size fyne.Size) {
 	}
 	// em.Resize restructures the screen buffer, so it takes emMu like any other
 	// emulator mutation (lock order is always mu → emMu).
-	v.emMu.Lock()
-	v.em.Resize(cols, rows)
-	v.emMu.Unlock()
-
 	v.mu.Lock()
+	if v.others == [2]int{} { // else see sized
+		v.emMu.Lock()
+		v.em.Resize(cols, rows)
+		v.emMu.Unlock()
+	}
 	v.at, v.scale = at, scale
 	v.devW, v.devH = devW, devH
 	v.lastCols, v.lastRows = cols, rows
@@ -834,9 +875,8 @@ func (v *termView) Resize(size fyne.Size) {
 		v.resizeTimer.Stop()
 	}
 	if started {
-		id := v.id
 		v.resizeTimer = time.AfterFunc(40*time.Millisecond, func() {
-			_ = v.ui.app.TerminalResize(id, cols, rows)
+			v.backend.resize(cols, rows)
 		})
 	}
 	v.mu.Unlock()

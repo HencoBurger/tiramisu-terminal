@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"tiramisu/internal/app"
+	"tiramisu/internal/remote"
 )
 
 // ConvMode mirrors the frontend ConvMode ('build' | 'plan' | 'brainstorm').
@@ -85,6 +86,10 @@ type TabState struct {
 
 	// Stage tabs (never saved): the terminal whose stage this tab shows.
 	StageOwner string
+
+	// Tabs of another computer (never saved): where they are, and their type there.
+	Remote     *remote.Link
+	RemoteType TabType
 
 	// Terminal tabs (transient — never persisted).
 	InitialCommand string

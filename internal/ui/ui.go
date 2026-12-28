@@ -52,6 +52,9 @@ type sessionView struct {
 	stack      *fyne.Container   // content area (one child visible at a time)
 	rootSplit  fyne.CanvasObject
 	tabCounter int
+
+	// remote is set for a session of another computer (see remoteview.go).
+	remote *remoteView
 }
 
 // UI is the Fyne application shell: one window hosting a session drawer and,
@@ -81,10 +84,16 @@ type UI struct {
 
 	saveTimer *time.Timer
 
+	remotes *remoteAccess // see remoteaccess.go
+
 	// installedShortcuts records what installShortcuts registered so
 	// reinstallShortcuts can remove exactly those objects on rebind.
 	installedShortcuts []fyne.Shortcut
 	shortcutFuncs      map[string]func() // by shortcut name
+
+	// queue is set by tests that have to run do's work themselves: the headless
+	// driver runs it on the goroutine that asks.
+	queue chan func()
 
 	// unsub collects bus unsubscribe funcs, released on shutdown.
 	unsub []func()
@@ -104,6 +113,8 @@ func baseName(p string) string {
 func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
 	u := &UI{fyneApp: fyneApp, win: win, app: a, sessionView: &sessionView{}}
 	a.OpenDirDialog = nil // Fyne opens dialogs directly, not through the App shim
+
+	u.remotes = newRemoteAccess(u)
 
 	u.unsub = append(u.unsub, a.Bus.Subscribe("window:set-title", func(args []any) {
 		if len(args) == 1 {
@@ -143,7 +154,24 @@ func New(fyneApp fyne.App, win fyne.Window, a *app.App) *UI {
 
 // do runs fn on the UI goroutine. Safe to call from bus handlers (domain
 // goroutines) and from the UI goroutine itself.
-func (u *UI) do(fn func()) { fyne.Do(fn) }
+func (u *UI) do(fn func()) {
+	if u.queue != nil {
+		u.queue <- fn
+		return
+	}
+	fyne.Do(fn)
+}
+
+// doAndWait is do, for when the result is needed. Not from the UI goroutine.
+func (u *UI) doAndWait(fn func()) {
+	if u.queue != nil {
+		done := make(chan struct{})
+		u.queue <- func() { defer close(done); fn() }
+		<-done
+		return
+	}
+	fyne.DoAndWait(fn)
+}
 
 // Start shows the shell: the session drawer open over an empty content area. No
 // session is started until the user picks one, so a launch costs no tab
@@ -152,6 +180,7 @@ func (u *UI) do(fn func()) { fyne.Do(fn) }
 // normal runs.
 func (u *UI) Start() {
 	u.buildShell()
+	u.remotes.start()
 	if typ := os.Getenv("TIRAMISU_DEV_TAB"); typ != "" {
 		ws, err := u.app.CreateWindowSession("dev", os.Getenv("TIRAMISU_DEV_WORKDIR"))
 		if err == nil {
@@ -171,6 +200,7 @@ func (u *UI) Start() {
 // Shutdown persists state and releases resources. Called from the window close
 // intercept.
 func (u *UI) Shutdown() {
+	u.remotes.close() // first, so that others see a lost connection, not the terminals ending
 	u.flushSave()
 	u.mu.Lock()
 	var tabs []*Tab
@@ -200,7 +230,8 @@ func (u *UI) buildShell() {
 	u.emptyMsg = container.NewCenter(container.NewVBox(hint, container.NewCenter(sessions)))
 	u.content = container.NewStack(u.emptyMsg)
 	u.sidebar = newSessionSidebar(u)
-	u.win.SetContent(container.NewStack(u.content, u.sidebar.object()))
+	u.win.SetContent(container.NewBorder(u.remotes.banner, nil, nil, nil,
+		container.NewStack(u.content, u.sidebar.object())))
 	u.installShortcuts()
 	u.sidebar.reload()
 	u.sidebar.show()
@@ -210,43 +241,46 @@ func (u *UI) buildShell() {
 // and puts it on screen. The session must not be running already (see
 // selectSession).
 func (u *UI) enterSession(ws *app.WindowSession) {
-	u.sidebar.close()
-	u.leaveCurrent()
-	v := &sessionView{session: ws}
-	u.mu.Lock()
-	u.views = append(u.views, v)
-	u.sessionView = v
-	u.mu.Unlock()
-	u.app.SetCurrentWindowSession(ws)
-	u.win.SetTitle(ws.Name)
-
-	u.tabBar = newTabBar(u)
-	u.stack = container.NewStack()
-	u.colorBar = canvas.NewRectangle(color.Transparent)
-	u.colorBar.SetMinSize(fyne.NewSize(0, 3))
-	v.applyColor()
-	u.rootSplit = container.NewBorder(
-		container.New(layout.NewCustomPaddedVBoxLayout(0), u.colorBar, u.tabBar.object()),
-		nil, nil, nil, u.stack)
-	u.emptyMsg.Hide()
-	u.content.Add(u.rootSplit)
-
-	if len(ws.Tabs) == 0 {
+	v := u.newView(ws, nil)
+	u.showView(v)
+	if len(v.tabs) == 0 {
 		u.addTab("chat", "", "")
-	} else {
-		for _, c := range ws.Tabs {
-			u.restoreTab(c)
-		}
-		u.setActive(0)
 	}
 	u.sidebar.reload()
-	u.refreshTabBar()
+}
+
+// newView builds the view of a session, off screen, with its saved tabs. None
+// of them starts a process before it is shown. r is set for one of another
+// computer.
+func (u *UI) newView(ws *app.WindowSession, r *remoteView) *sessionView {
+	v := &sessionView{session: ws, remote: r}
+	v.tabBar = newTabBar(u)
+	v.stack = container.NewStack()
+	v.colorBar = canvas.NewRectangle(color.Transparent)
+	v.colorBar.SetMinSize(fyne.NewSize(0, 3))
+	v.applyColor()
+	v.rootSplit = container.NewBorder(
+		container.New(layout.NewCustomPaddedVBoxLayout(0), v.colorBar, v.tabBar.object()),
+		nil, nil, nil, v.stack)
+	v.rootSplit.Hide()
+	u.mu.Lock()
+	u.views = append(u.views, v)
+	u.mu.Unlock()
+	u.content.Add(v.rootSplit)
+	for _, c := range ws.Tabs {
+		v.tabCounter++
+		u.mountTabIn(v, tabFromConfig(c))
+	}
+	return v
 }
 
 // selectSession puts a session on screen, starting it first if it isn't
 // running.
 func (u *UI) selectSession(id string) {
 	u.sidebar.close()
+	if u.remotes.openView(id) {
+		return
+	}
 	if v := u.viewFor(id); v != nil {
 		u.showView(v)
 		return
@@ -281,6 +315,16 @@ func (u *UI) leaveCurrent() {
 	}
 }
 
+// setCurrentSession tells the app which session is on screen. One of another
+// computer is not the app's to know: it would save it here.
+func (u *UI) setCurrentSession(v *sessionView) {
+	if v.remote != nil {
+		u.app.SetCurrentWindowSession(nil)
+		return
+	}
+	u.app.SetCurrentWindowSession(v.session)
+}
+
 // showView switches the screen to an already-running session.
 func (u *UI) showView(v *sessionView) {
 	if v == u.sessionView {
@@ -290,11 +334,12 @@ func (u *UI) showView(v *sessionView) {
 	u.mu.Lock()
 	u.sessionView = v
 	u.mu.Unlock()
-	u.app.SetCurrentWindowSession(v.session)
+	u.setCurrentSession(v)
 	u.win.SetTitle(v.session.Name)
 	u.emptyMsg.Hide()
 	v.rootSplit.Show()
 	if t := u.activeTab(); t != nil {
+		t.content.Object().Show()
 		t.content.onShow()
 		t.content.focus()
 	}
@@ -371,6 +416,9 @@ func (u *UI) newTabState(typ TabType, workDir, name string) *TabState {
 
 // addTab creates, mounts, and activates a new tab of the given type.
 func (u *UI) addTab(typ TabType, workDir, name string) *Tab {
+	if u.remotes.addTab(typ) {
+		return nil
+	}
 	st := u.newTabState(typ, workDir, name)
 	return u.mountTab(st, true)
 }
@@ -380,6 +428,9 @@ func (u *UI) addTab(typ TabType, workDir, name string) *Tab {
 // the PTY asynchronously and reads InitialCommand — setting it afterwards races
 // that boot and is often missed.
 func (u *UI) addTerminalTabWithCommand(workDir, name, cmd string) *Tab {
+	if u.remotes.addTab("") {
+		return nil
+	}
 	st := u.newTabState("terminal", workDir, name)
 	st.InitialCommand = cmd
 	return u.mountTab(st, true)
@@ -388,37 +439,39 @@ func (u *UI) addTerminalTabWithCommand(workDir, name, cmd string) *Tab {
 // addTerminalTabWithProfile opens a terminal tab running a named shell
 // profile. Same ordering constraint as InitialCommand: set before mounting.
 func (u *UI) addTerminalTabWithProfile(workDir, name, profile string) *Tab {
+	if u.remotes.addTab("") {
+		return nil
+	}
 	st := u.newTabState("terminal", workDir, name)
 	st.ShellProfile = profile
 	return u.mountTab(st, true)
-}
-
-// restoreTab rebuilds a tab from persisted config without activating it.
-func (u *UI) restoreTab(c app.TabConfig) *Tab {
-	st := tabFromConfig(c)
-	u.tabCounter++
-	return u.mountTab(st, false)
 }
 
 func (u *UI) mountTab(st *TabState, activate bool) *Tab {
 	if u.stack == nil {
 		return nil // no session on screen to hold a tab
 	}
+	tab := u.mountTabIn(u.sessionView, st)
+	if activate {
+		u.setActive(len(u.tabs) - 1)
+	}
+	return tab
+}
+
+// mountTabIn adds a tab to a session, which may be off screen, without
+// activating it.
+func (u *UI) mountTabIn(v *sessionView, st *TabState) *Tab {
 	content := u.buildContent(st)
 	tab := &Tab{State: st, content: content}
 	obj := content.Object()
 	obj.Hide()
 
 	u.mu.Lock()
-	u.tabs = append(u.tabs, tab)
-	idx := len(u.tabs) - 1
+	v.tabs = append(v.tabs, tab)
 	u.mu.Unlock()
 
-	u.stack.Add(obj)
+	v.stack.Add(obj)
 	u.refreshTabBar()
-	if activate {
-		u.setActive(idx)
-	}
 	u.scheduleSave()
 	return tab
 }
@@ -435,6 +488,8 @@ func (u *UI) buildContent(st *TabState) TabContent {
 		return newIDEPanel(u, st)
 	case "stage":
 		return newStagePanel(u, st)
+	case remoteTabType:
+		return newRemotePanel(u, st)
 	default:
 		return newChatPanel(u, st)
 	}
@@ -517,6 +572,10 @@ func (u *UI) closeTab(idx int) {
 	}
 	tab := u.tabs[idx]
 	u.mu.Unlock()
+	if u.remote != nil {
+		u.remote.hide(tab) // it goes on running over there
+		return
+	}
 
 	message := fmt.Sprintf("Close tab %q?", tab.State.Name)
 	if dc, ok := tab.content.(dirtyChecker); ok && dc.hasUnsavedChanges() {
@@ -641,7 +700,7 @@ func (u *UI) doCloseTab(tab *Tab) {
 		u.mu.Unlock()
 		return
 	}
-	u.tabs = append(u.tabs[:idx], u.tabs[idx+1:]...)
+	u.tabs = append(u.tabs[:idx:idx], u.tabs[idx+1:]...)
 	if u.active >= len(u.tabs) {
 		u.active = len(u.tabs) - 1
 	}
@@ -652,6 +711,10 @@ func (u *UI) doCloseTab(tab *Tab) {
 	tab.content.onClose()
 	u.stack.Remove(tab.content.Object())
 
+	if empty && u.remote != nil {
+		u.refreshTabBar()
+		return
+	}
 	if empty {
 		u.addTab("chat", "", "")
 		return
@@ -761,6 +824,9 @@ func (u *UI) flushSave() {
 	u.mu.Lock()
 	snaps := make([]snapshot, 0, len(u.views))
 	for _, v := range u.views {
+		if v.remote != nil {
+			continue // saved where it is
+		}
 		snaps = append(snaps, snapshot{v, append([]*Tab{}, v.tabs...)})
 	}
 	u.mu.Unlock()

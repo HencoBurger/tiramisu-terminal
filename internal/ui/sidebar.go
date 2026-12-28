@@ -154,9 +154,16 @@ func newSessionSidebar(u *UI) *sessionSidebar {
 	add.Importance = widget.LowImportance
 	add.Alignment = widget.ButtonAlignLeading
 
+	others := widget.NewButtonWithIcon("Remote access", theme.ComputerIcon(), func() {
+		s.close()
+		u.remotes.showDialog()
+	})
+	others.Importance = widget.LowImportance
+	others.Alignment = widget.ButtonAlignLeading
+
 	body := container.NewBorder(
 		container.NewPadded(container.NewPadded(header)),
-		container.NewVBox(widget.NewSeparator(), add),
+		container.NewVBox(widget.NewSeparator(), add, others),
 		nil, nil,
 		container.NewVScroll(s.rows),
 	)
@@ -222,6 +229,7 @@ func (s *sessionSidebar) rebuild() {
 		it.ExtendBaseWidget(it)
 		s.rows.Add(it)
 	}
+	u.remotes.addRows(s.rows)
 	s.rows.Refresh()
 }
 
@@ -418,6 +426,7 @@ type sessionItem struct {
 	current  bool
 	status   SessionStatus
 	hovered  bool
+	menu     func() []*fyne.MenuItem // in place of the usual one
 }
 
 var _ desktop.Hoverable = (*sessionItem)(nil)
@@ -426,6 +435,10 @@ func (it *sessionItem) Tapped(*fyne.PointEvent) { it.ui.selectSession(it.id) }
 
 func (it *sessionItem) TappedSecondary(e *fyne.PointEvent) {
 	u := it.ui
+	if it.menu != nil {
+		widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", it.menu()...), u.win.Canvas(), e.AbsolutePosition)
+		return
+	}
 	id, name := it.id, it.name
 	open := fyne.NewMenuItem("Open", func() { u.selectSession(id) })
 	open.Disabled = it.current

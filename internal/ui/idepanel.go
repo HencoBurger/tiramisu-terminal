@@ -87,7 +87,7 @@ func newIDEPanel(u *UI, st *TabState) *idePanel {
 		}
 	}
 	if !p.useEmbed {
-		p.bridge = newPTYBridge(u, st.ID, false)
+		p.bridge = newPTYBridge(u, st.ID)
 		p.bridge.mouseCompat = true
 		p.editorArea = container.NewStack(p.wrappedTerm())
 	}
@@ -445,7 +445,7 @@ func (p *idePanel) restart() {
 			p.root.Remove(p.overlay)
 			p.overlay = nil
 		}
-		p.bridge = newPTYBridge(p.ui, p.tab.ID, false)
+		p.bridge = newPTYBridge(p.ui, p.tab.ID)
 		p.bridge.mouseCompat = true
 		p.applyViewMode() // rebuild the editor area around the new terminal
 		p.bridge.start(p.boot)

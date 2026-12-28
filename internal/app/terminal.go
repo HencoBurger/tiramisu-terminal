@@ -25,6 +25,8 @@ type PTYSession struct {
 	cmd  *pty.Cmd
 	done chan struct{}
 
+	stream *termStream // its output, size and viewers (see termstream.go)
+
 	scope    string      // systemd scope holding the process tree ("" if none)
 	closing  atomic.Bool // we are tearing it down ourselves (not a crash/kill)
 	waitOnce sync.Once   // cmd.Wait may be reached from the reader and closePTY
@@ -94,11 +96,12 @@ func (a *App) TerminalStartCmd(sessionID string, cols, rows int, workDir string,
 	}
 
 	session := &PTYSession{
-		id:    sessionID,
-		pty:   p,
-		cmd:   cmd,
-		done:  make(chan struct{}),
-		scope: scope,
+		id:     sessionID,
+		pty:    p,
+		cmd:    cmd,
+		done:   make(chan struct{}),
+		scope:  scope,
+		stream: newTermStream(cols, rows),
 	}
 	a.terminals[sessionID] = session
 
@@ -107,36 +110,19 @@ func (a *App) TerminalStartCmd(sessionID string, cols, rows int, workDir string,
 	return nil
 }
 
-// TerminalInput writes user input to the PTY.
+// TerminalInput writes what the user typed in this window to the PTY.
 func (a *App) TerminalInput(sessionID string, base64Data string) error {
-	a.termMu.RLock()
-	session, ok := a.terminals[sessionID]
-	a.termMu.RUnlock()
-
-	if !ok {
-		return fmt.Errorf("terminal session %s not found", sessionID)
-	}
-
 	data, err := base64.StdEncoding.DecodeString(base64Data)
 	if err != nil {
 		return fmt.Errorf("failed to decode input: %w", err)
 	}
-
-	_, err = session.pty.Write(data)
-	return err
+	return a.terminalInput(sessionID, LocalViewer, data)
 }
 
-// TerminalResize resizes the PTY.
+// TerminalResize sets the size this window has room for. The PTY gets it while
+// this window is in control (see termStream).
 func (a *App) TerminalResize(sessionID string, cols, rows int) error {
-	a.termMu.RLock()
-	session, ok := a.terminals[sessionID]
-	a.termMu.RUnlock()
-
-	if !ok {
-		return fmt.Errorf("terminal session %s not found", sessionID)
-	}
-
-	return session.pty.Resize(cols, rows)
+	return a.terminalResize(sessionID, LocalViewer, cols, rows)
 }
 
 // TerminalStop closes and removes a PTY session.
@@ -288,6 +274,7 @@ func (a *App) TerminalDeleteScrollback(tabID string) error {
 // was killed by systemd-oomd, "terminal:oom" is emitted first.
 func (a *App) readTerminalOutput(session *PTYSession) {
 	defer close(session.done)
+	defer session.stream.close()
 	defer a.safeEmit("terminal:exit", session.id)
 	defer a.reportTerminalDeath(session)
 
@@ -301,6 +288,7 @@ func (a *App) readTerminalOutput(session *PTYSession) {
 	for {
 		n, err := session.pty.Read(buf)
 		if n > 0 {
+			session.stream.append(buf[:n])
 			encoded := base64.StdEncoding.EncodeToString(buf[:n])
 			a.safeEmit("terminal:output", session.id, encoded)
 		}
