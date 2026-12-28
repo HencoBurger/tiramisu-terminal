@@ -520,6 +520,25 @@ func (a *App) SaveGlobalConfig(config GlobalConfig) error {
 }
 
 func (a *App) ListWindowSessions() ([]WindowSessionSummary, error) {
+	sessions, err := a.WindowSessions()
+	if err != nil {
+		return nil, err
+	}
+	var summaries []WindowSessionSummary
+	for _, ws := range sessions {
+		summaries = append(summaries, WindowSessionSummary{
+			ID:           ws.ID,
+			Name:         ws.Name,
+			TabCount:     len(ws.Tabs),
+			LastOpenedAt: ws.LastOpenedAt,
+			Color:        ws.Color,
+		})
+	}
+	return summaries, nil
+}
+
+// WindowSessions reads all saved sessions, the last opened first.
+func (a *App) WindowSessions() ([]WindowSession, error) {
 	dir, err := a.sessionsDir()
 	if err != nil {
 		return nil, err
@@ -529,7 +548,7 @@ func (a *App) ListWindowSessions() ([]WindowSessionSummary, error) {
 		return nil, err
 	}
 
-	var summaries []WindowSessionSummary
+	var sessions []WindowSession
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
@@ -542,41 +561,48 @@ func (a *App) ListWindowSessions() ([]WindowSessionSummary, error) {
 		if err := json.Unmarshal(data, &ws); err != nil {
 			continue
 		}
-		summaries = append(summaries, WindowSessionSummary{
-			ID:           ws.ID,
-			Name:         ws.Name,
-			TabCount:     len(ws.Tabs),
-			LastOpenedAt: ws.LastOpenedAt,
-			Color:        ws.Color,
-		})
+		sessions = append(sessions, ws)
 	}
 
-	sort.Slice(summaries, func(i, j int) bool {
-		return summaries[i].LastOpenedAt > summaries[j].LastOpenedAt
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].LastOpenedAt > sessions[j].LastOpenedAt
 	})
 
-	return summaries, nil
+	return sessions, nil
 }
 
 // CreateWindowSession makes and persists a new window session. workDir (may
 // be empty) becomes its default work dir — the folder new tabs open in.
 func (a *App) CreateWindowSession(name, workDir string) (WindowSession, error) {
-	now := time.Now().Unix()
-	ws := WindowSession{
-		ID:             uuid.New().String(),
-		Name:           name,
-		DefaultWorkDir: workDir,
-		Tabs:           []TabConfig{},
-		CreatedAt:      now,
-		LastOpenedAt:   now,
-	}
-	if err := a.saveWindowSessionFile(&ws); err != nil {
+	ws, err := a.AddWindowSession(name, workDir)
+	if err != nil {
 		return WindowSession{}, err
 	}
 	a.windowSession = &ws
 	a.safeEmit("window:set-title", name)
 	return ws, nil
 }
+
+// AddWindowSession is CreateWindowSession for a session that isn't put on
+// screen, with these tabs in it.
+func (a *App) AddWindowSession(name, workDir string, tabs ...TabConfig) (WindowSession, error) {
+	now := time.Now().Unix()
+	ws := WindowSession{
+		ID:             uuid.New().String(),
+		Name:           name,
+		DefaultWorkDir: workDir,
+		Tabs:           append([]TabConfig{}, tabs...),
+		CreatedAt:      now,
+		LastOpenedAt:   now,
+	}
+	if err := a.saveWindowSessionFile(&ws); err != nil {
+		return WindowSession{}, err
+	}
+	return ws, nil
+}
+
+// ConfigDir is the folder the app keeps its files in.
+func (a *App) ConfigDir() (string, error) { return a.configDir() }
 
 func (a *App) LoadWindowSession(id string) (WindowSession, error) {
 	dir, err := a.sessionsDir()

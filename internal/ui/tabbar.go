@@ -97,6 +97,10 @@ func (tb *tabBar) rebuild() {
 
 func (tb *tabBar) showAddMenu() {
 	u := tb.ui
+	if u.remote != nil {
+		tb.dropMenu(u.remote.addMenu())
+		return
+	}
 	term := fyne.NewMenuItem("New Terminal", func() { u.addTab("terminal", "", "") })
 	// Shell profiles get a submenu: Default plus one entry per profile.
 	if profiles := u.app.GetGlobalConfig().ShellProfiles; len(profiles) > 0 {
@@ -120,7 +124,11 @@ func (tb *tabBar) showAddMenu() {
 		fyne.NewMenuItemSeparator(),
 		fyne.NewMenuItem("History…", func() { u.showHistory() }),
 	}
-	pop := widget.NewPopUpMenu(fyne.NewMenu("", items...), u.win.Canvas())
+	tb.dropMenu(items)
+}
+
+func (tb *tabBar) dropMenu(items []*fyne.MenuItem) {
+	pop := widget.NewPopUpMenu(fyne.NewMenu("", items...), tb.ui.win.Canvas())
 	// Right-align the menu under the "+" button so it drops down from the
 	// button (its right edge), not from the far-left of the tab bar.
 	btnPos := fyne.CurrentApp().Driver().AbsolutePositionForObject(tb.addBtn)
@@ -149,7 +157,7 @@ func newTabItem(u *UI, t *Tab, index int, active bool) *tabItem {
 
 func (it *tabItem) typeGlyph() string {
 	switch it.tab.State.Type {
-	case "terminal":
+	case "terminal", remoteTabType:
 		return "❯ "
 	case "ide":
 		return "✎ "
@@ -185,11 +193,11 @@ func (it *tabItem) CreateRenderer() fyne.WidgetRenderer {
 	// out as a whole. A tab being dragged shows the hover ground instead.
 	st := it.tab.State
 	st.mu.Lock()
-	tabName, status, claudeLive := st.Name, st.Status, st.Type == "terminal" && st.ClaudeLive
+	tabName, status, claudeLive := st.Name, st.Status, (st.Type == "terminal" || st.Type == remoteTabType) && st.ClaudeLive
 	stopped := st.Stopped
 	// Quiet: nothing is going on in the tab — it is stopped, or a terminal at
 	// its prompt or not started yet. Drawn dimmed so the tabs in use stand out.
-	quiet := stopped || (st.Type == "terminal" && (st.ShellIdle || st.Dormant))
+	quiet := stopped || ((st.Type == "terminal" || st.Type == remoteTabType) && (st.ShellIdle || st.Dormant))
 	st.mu.Unlock()
 
 	lifted := it.ui.dragging == it.tab
@@ -254,6 +262,10 @@ func (it *tabItem) Tapped(_ *fyne.PointEvent) { it.ui.setActive(it.index) }
 func (it *tabItem) TappedSecondary(e *fyne.PointEvent) {
 	u := it.ui
 	i := it.index
+	if u.remote != nil {
+		widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", u.remote.tabMenu(i)...), u.win.Canvas(), e.AbsolutePosition)
+		return
+	}
 	// Stop ends the tab's processes but keeps the tab; Start brings it back.
 	stopStart := fyne.NewMenuItem("Stop", func() { u.confirmStopTab(it.tab) })
 	if it.tab.State.Stopped {

@@ -20,9 +20,6 @@ import (
 // off wholesale.
 var scrollbackEnabled = true
 
-// maxRingBytes bounds the per-pane scrollback ring captured for replay.
-const maxRingBytes = 256 * 1024
-
 // notifyMinDuration is the minimum command runtime before a finished command
 // lights the tab dot / notifies — quick commands stay silent.
 const notifyMinDuration = 5 * time.Second
@@ -134,13 +131,8 @@ func (p *termPane) writeDisplay(b []byte) {
 	p.bridge.writePipe(b)
 }
 
-// snapshotRing returns the captured scrollback bytes for persistence.
-func (p *termPane) snapshotRing() []byte {
-	if p.view != nil {
-		return p.view.snapshotRing()
-	}
-	return p.bridge.snapshotRing()
-}
+// snapshotRing returns the pane's latest output, for persistence.
+func (p *termPane) snapshotRing() []byte { return p.panel.ui.app.TerminalOutput(p.id) }
 
 // paneNode is the split layout tree: a leaf (pane != nil) or a split node.
 type paneNode struct {
@@ -199,7 +191,7 @@ func (t *terminalPanel) newPane(id string) *termPane {
 			debugf("term %s: atlas view init failed, using PTY widget: %v", id, err)
 		}
 	}
-	p.bridge = newPTYBridge(t.ui, id, scrollbackEnabled)
+	p.bridge = newPTYBridge(t.ui, id)
 	p.bridge.input.onIntercept = p.intercept
 	p.bridge.input.onEnter = p.noteCommandStart
 	p.bridge.outputHook = p.scanOutput
@@ -238,6 +230,12 @@ func (t *terminalPanel) onShow() {
 		t.tab.setStatus(StatusIdle)
 		t.ui.refreshTabBar()
 	}
+	t.wake()
+}
+
+// wake starts the tab's shells if that hasn't been done yet, on screen or not,
+// and reports whether it did.
+func (t *terminalPanel) wake() bool {
 	t.tab.mu.Lock()
 	woke := t.tab.Dormant
 	t.tab.Dormant = false
@@ -267,6 +265,7 @@ func (t *terminalPanel) onShow() {
 	for _, p := range panes {
 		p.startDisplay(p.boot)
 	}
+	return woke
 }
 
 // showLoading overlays a restore spinner on the terminal (UI goroutine).
@@ -599,7 +598,7 @@ func (p *termPane) onWheel(up bool) {
 		return
 	}
 	t.overlay.Objects = []fyne.CanvasObject{
-		newScrollbackView(t.ui, p.bridge.snapshotRing(), t.closeScrollback),
+		newScrollbackView(t.ui, p.snapshotRing(), t.closeScrollback),
 	}
 	t.overlay.Show()
 	t.overlay.Refresh()

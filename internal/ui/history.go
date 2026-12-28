@@ -51,7 +51,7 @@ func (u *UI) showHistory() {
 
 func newHistoryView(u *UI) *historyView {
 	h := &historyView{ui: u, picked: -1, names: map[string]string{}, tabs: map[string]string{}}
-	if u.session != nil {
+	if u.session != nil && u.remote == nil {
 		h.session = u.session.ID
 	}
 	sessions, _ := u.app.ListWindowSessions()

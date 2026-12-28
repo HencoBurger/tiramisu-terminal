@@ -216,6 +216,7 @@ func (u *UI) showSettings() {
 		container.NewTabItem("Claude accounts", accountsTab),
 		container.NewTabItem("Hotkeys", hotkeys),
 		container.NewTabItem("Providers", secrets),
+		container.NewTabItem("Remote access", u.remotes.settings()),
 	)
 	if session := u.sessionOverridesTab(); session != nil {
 		tabs.Append(session)
@@ -341,7 +342,7 @@ func (u *UI) showSettings() {
 // permission mode). Empty override = fall back to the global default. Saves
 // immediately on change via SaveWindowSession.
 func (u *UI) sessionOverridesTab() *container.TabItem {
-	if u.session == nil {
+	if u.session == nil || u.remote != nil {
 		return nil
 	}
 	ws := u.session
