@@ -26,6 +26,7 @@ const stageHandsInterval = 40 * time.Millisecond
 // restarts the app, the same tab shows the new one.
 type stagePanel struct {
 	ui    *UI
+	src   stageSource
 	owner string
 
 	root   *fyne.Container
@@ -56,11 +57,15 @@ type stagePanel struct {
 }
 
 func newStagePanel(u *UI, st *TabState) *stagePanel {
-	p := &stagePanel{ui: u, owner: st.StageOwner}
+	return newStagePanelOn(u, st.StageOwner, u.app)
+}
+
+func newStagePanelOn(u *UI, owner string, src stageSource) *stagePanel {
+	p := &stagePanel{ui: u, src: src, owner: owner}
 	p.screen = newStageScreen()
 	p.status = widget.NewLabel("")
 	p.status.Truncation = fyne.TextTruncateEllipsis
-	p.stop = widget.NewButtonWithIcon("Stop", theme.MediaStopIcon(), func() { u.app.StageClose(p.owner) })
+	p.stop = widget.NewButtonWithIcon("Stop", theme.MediaStopIcon(), func() { p.src.StageClose(p.owner) })
 	p.stop.Importance = widget.LowImportance
 	p.take = widget.NewButton("Take over", p.takeOrHandBack)
 	p.replay = newStageReplay(u, p.owner)
@@ -71,7 +76,7 @@ func newStagePanel(u *UI, st *TabState) *stagePanel {
 
 	p.asking = widget.NewLabel("")
 	p.asking.Wrapping = fyne.TextWrapWord
-	p.no = widget.NewButton("No thanks", func() { go u.app.StageHandBack(p.owner) })
+	p.no = widget.NewButton("No thanks", func() { go p.src.StageHandBack(p.owner) })
 	noBox := container.NewVBox(p.no)
 	p.ask = container.New(layout.NewBorderLayout(nil, nil, nil, noBox), noBox, p.asking)
 	p.ask.Hide()
@@ -111,9 +116,9 @@ func (p *stagePanel) onHide() {
 func (p *stagePanel) onClose() {
 	p.onHide()
 	p.screen.end(func() {})
-	p.ui.app.StageClose(p.owner)
+	p.src.StageClose(p.owner)
 	p.replay.end()
-	p.ui.app.StageForget(p.owner)
+	p.src.StageForget(p.owner)
 }
 
 // follow redraws the view until quit is closed.
@@ -126,14 +131,14 @@ func (p *stagePanel) follow(quit <-chan struct{}) {
 	var last *stage.Frame
 	recorded := 0
 	for {
-		s := p.ui.app.Stage(p.owner)
+		s := p.src.Stage(p.owner)
 		if s != shown || s != nil && s.Title() != title {
 			if shown, last, title = s, nil, ""; s != nil {
 				title = s.Title()
 			}
 			p.update(quit, func() { p.showStage(s) })
 		}
-		if v := p.ui.app.StageReplayVersion(p.owner); v != recorded {
+		if v := p.src.StageReplayVersion(p.owner); v != recorded {
 			recorded = v
 			p.update(quit, func() {
 				p.replay.refresh()
@@ -141,7 +146,7 @@ func (p *stagePanel) follow(quit <-chan struct{}) {
 			})
 		}
 		pace := stageFrameInterval
-		if c := p.ui.app.StageControl(p.owner); c != control {
+		if c := p.src.StageControl(p.owner); c != control {
 			control = c
 			p.update(quit, p.refreshControl)
 		}
@@ -190,7 +195,7 @@ func (p *stagePanel) showStage(s stage.Stage) {
 func (p *stagePanel) refreshControl() {
 	s := p.shown
 	was := p.control.Taken
-	p.control = p.ui.app.StageControl(p.owner)
+	p.control = p.src.StageControl(p.owner)
 	if s == nil {
 		p.control = app.StageControl{}
 	}
@@ -199,7 +204,7 @@ func (p *stagePanel) refreshControl() {
 			p.showReplay(false)
 		}
 		p.screen.begin(func(in stage.Input) {
-			if err := p.ui.app.StageInput(p.owner, in); err != nil {
+			if err := p.src.StageInput(p.owner, in); err != nil {
 				debugf("[stage] input: %v", err)
 			}
 		})
@@ -265,10 +270,10 @@ func (p *stagePanel) showStatus() {
 func (p *stagePanel) takeOrHandBack() {
 	if p.control.Taken {
 		p.take.Disable() // until it is done
-		p.screen.end(func() { p.ui.app.StageHandBack(p.owner) })
+		p.screen.end(func() { p.src.StageHandBack(p.owner) })
 		return
 	}
-	if err := p.ui.app.StageTakeOver(p.owner); err != nil {
+	if err := p.src.StageTakeOver(p.owner); err != nil {
 		debugf("[stage] take over: %v", err)
 		return
 	}
@@ -284,7 +289,7 @@ func (p *stagePanel) refreshReplay() {
 	} else {
 		p.again.SetText("Replay")
 	}
-	if p.replay.open() || !p.control.Taken && p.ui.app.StageReplayVersion(p.owner) != 0 {
+	if p.replay.open() || !p.control.Taken && p.src.StageReplayVersion(p.owner) != 0 {
 		p.again.Enable()
 	} else {
 		p.again.Disable()
@@ -331,10 +336,10 @@ func (u *UI) noteStageControl(owner string) {
 	if c := u.app.StageControl(owner); c.Ask != "" {
 		status = StatusWaiting
 	}
-	u.mu.Lock()
+	t.State.mu.Lock()
 	changed := t.State.Status != status
 	t.State.Status = status
-	u.mu.Unlock()
+	t.State.mu.Unlock()
 	if changed {
 		u.refreshTabBar()
 	}

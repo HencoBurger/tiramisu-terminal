@@ -24,6 +24,11 @@ func (a *App) StageScreenshot(owner string) (path string, copied bool, err error
 	if err != nil {
 		return "", false, err
 	}
+	return SaveScreenshot(data)
+}
+
+// SaveScreenshot does that with a picture there is already, a PNG.
+func SaveScreenshot(data []byte) (path string, copied bool, err error) {
 	dir := filepath.Join(picturesDir(), "Tiramisu")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", false, err

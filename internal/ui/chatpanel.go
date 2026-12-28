@@ -90,8 +90,11 @@ func newChatPanel(u *UI, st *TabState) *chatPanel {
 	c.agentsBtn.Importance = widget.LowImportance
 	c.agentsBtn.Hide()
 
-	header := headerBar(container.NewBorder(nil, nil,
-		c.buildHeaderLeft(), container.NewHBox(c.meterLbl, c.agentsBtn), widget.NewLabel("")))
+	old := widget.NewLabel("Chat tabs are deprecated: new tabs are terminals, where you can run claude.")
+	old.Importance = widget.LowImportance
+	old.Truncation = fyne.TextTruncateEllipsis
+	header := container.NewVBox(headerBar(container.NewBorder(nil, nil,
+		c.buildHeaderLeft(), container.NewHBox(c.meterLbl, c.agentsBtn), widget.NewLabel(""))), old)
 
 	c.input = newChatInput(u, chatInputCallbacks{
 		submit:  c.onSubmit,

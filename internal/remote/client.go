@@ -273,9 +273,9 @@ func (l *Link) CreateSession(name, dir string) (string, error) {
 	return r.ID, err
 }
 
-// NewTerminal adds a terminal to a session and returns the tab's id.
-func (l *Link) NewTerminal(session string) (string, error) {
-	r, err := l.call(request{Op: "newtab", Session: session})
+// NewTab adds a tab of a type to a session and returns its id.
+func (l *Link) NewTab(session, typ string) (string, error) {
+	r, err := l.call(request{Op: "newtab", Session: session, Type: typ})
 	return r.ID, err
 }
 

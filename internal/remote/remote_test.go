@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -43,7 +44,22 @@ func (h *fakeHost) CreateSession(name, dir string) (string, error) {
 	h.st.Sessions = append(h.st.Sessions, Session{ID: "new", Name: name + "@" + dir, Tabs: []Tab{}})
 	return "new", nil
 }
-func (h *fakeHost) NewTerminal(string) (string, error) { return "added", nil }
+func (h *fakeHost) NewTab(_, typ string) (string, error) { return "added " + typ, nil }
+
+// Open echoes what it gets.
+func (h *fakeHost) Open(tab string) (func(*Channel), error) {
+	if tab == "gone" {
+		return nil, errors.New("no such tab")
+	}
+	return func(c *Channel) {
+		for {
+			kind, data, err := c.Receive()
+			if err != nil || c.Send(kind, data) != nil {
+				return
+			}
+		}
+	}, nil
+}
 
 type pairOf struct {
 	host   *fakeHost
@@ -423,4 +439,44 @@ func TestCreateAndFolders(t *testing.T) {
 		st, _, _ := l.State()
 		return len(st.Sessions) == 2 && st.Sessions[1].Name == "web@"+filepath.Join(home, "code/b")
 	})
+}
+
+// A channel to a tab comes back after a lost connection, and gives up when it is
+// refused.
+func TestChannel(t *testing.T) {
+	x := setup(t)
+	l := x.link(t, x.pair(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	news := make(chan string, 100)
+	status := func(connected, ended bool, problem string) {
+		if ended {
+			news <- "ended: " + problem
+		}
+	}
+	big := bytes.Repeat([]byte("0123456789"), 1<<19) // more than a terminal's frame may have
+	go l.Follow(ctx, "x", status, func(c *Channel) {
+		_ = c.Send('b', big)
+		if kind, data, err := c.Receive(); err == nil && kind == 'b' && bytes.Equal(data, big) {
+			news <- "echo"
+		}
+		_, _, _ = c.Receive() // until it ends
+	})
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case got := <-news:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatalf("timed out waiting for %q", want)
+		}
+	}
+	expect("echo")
+	x.proxy.setCut(true)
+	x.proxy.setCut(false)
+	expect("echo")
+	go l.Follow(ctx, "gone", status, func(*Channel) {})
+	expect("ended: no such tab")
 }

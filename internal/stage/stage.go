@@ -308,6 +308,12 @@ type Frame struct {
 	rgba bool // the byte order: RGBA from the emulator, BGRX from X
 }
 
+// FrameOf makes a Frame of a picture that came from elsewhere, which has to
+// start at (0,0).
+func FrameOf(img *image.RGBA) *Frame {
+	return &Frame{W: img.Rect.Dx(), H: img.Rect.Dy(), pix: img.Pix, rgba: true}
+}
+
 // Same reports whether two captures show the same picture.
 func (f *Frame) Same(o *Frame) bool {
 	return f != nil && o != nil && f.W == o.W && f.H == o.H && bytes.Equal(f.pix, o.pix)

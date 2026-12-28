@@ -244,7 +244,7 @@ func (u *UI) enterSession(ws *app.WindowSession) {
 	v := u.newView(ws, nil)
 	u.showView(v)
 	if len(v.tabs) == 0 {
-		u.addTab("chat", "", "")
+		u.addTab("terminal", "", "")
 	}
 	u.sidebar.reload()
 }
@@ -716,7 +716,7 @@ func (u *UI) doCloseTab(tab *Tab) {
 		return
 	}
 	if empty {
-		u.addTab("chat", "", "")
+		u.addTab("terminal", "", "")
 		return
 	}
 	u.setActive(newActive)

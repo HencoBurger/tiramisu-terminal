@@ -9,7 +9,7 @@ import (
 // their implementations. Split-pane actions no-op on non-terminal tabs.
 func (u *UI) actionHandlers() map[string]func() {
 	return map[string]func(){
-		"new-tab": func() { u.addTab("chat", "", "") },
+		"new-tab": func() { u.addTab("terminal", "", "") },
 		"close-tab": func() {
 			if t := u.activeTab(); t != nil {
 				u.closeActive()

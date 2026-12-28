@@ -34,7 +34,7 @@ type request struct {
 	Code string `json:"code,omitempty"` // pair
 	Name string `json:"name,omitempty"` // pair, create
 
-	Tab    string `json:"tab,omitempty"` // attach, seen
+	Tab    string `json:"tab,omitempty"` // attach, open, seen
 	Viewer string `json:"viewer,omitempty"`
 	Epoch  int64  `json:"epoch,omitempty"`
 	Pos    uint64 `json:"pos,omitempty"`
@@ -42,6 +42,7 @@ type request struct {
 	Rows   int    `json:"rows,omitempty"`
 
 	Session string `json:"session,omitempty"` // newtab
+	Type    string `json:"type,omitempty"`    // newtab
 	Dir     string `json:"dir,omitempty"`     // create, folders
 	Port    int    `json:"port,omitempty"`    // dial
 }
@@ -109,6 +110,8 @@ const (
 	frameBye    = 'b' // to the server: the user closed the view
 	frameSize   = 's' // to the client: cols, rows, whether it is in control
 	frameOutput = 'o' // to the client: flags, number of the next byte, bytes
+
+	frameMessage = 'm' // on a Channel, either way: kind, bytes
 )
 
 const (

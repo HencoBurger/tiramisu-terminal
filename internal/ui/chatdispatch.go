@@ -158,7 +158,7 @@ func (c *chatPanel) onCommand(action string) {
 		c.tab.setStatus(StatusIdle)
 		c.markDirty()
 	case "new":
-		c.ui.addTab("chat", "", "")
+		c.ui.addTab("terminal", "", "")
 	case "rename":
 		c.ui.promptRenameActive()
 	case "workdir":

@@ -71,13 +71,34 @@ func (r *remoteTerminal) close() {
 	}
 }
 
-// remotePanel is a tab that shows a terminal of another computer, with a line
-// above it while keys don't get through.
+// remoteBody is what a remotePanel shows of a tab, according to its type.
+type remoteBody interface {
+	Object() fyne.CanvasObject
+	show() // connects, unless it is already
+	hide()
+	close() // disconnects; what runs in the tab goes on
+	focus()
+}
+
+type remoteTermBody struct {
+	ui   *UI
+	view *termView
+}
+
+func (b remoteTermBody) Object() fyne.CanvasObject { return b.view }
+func (b remoteTermBody) show()                     { b.view.start(nil) }
+func (b remoteTermBody) hide()                     {}
+func (b remoteTermBody) close()                    { b.view.close() }
+func (b remoteTermBody) focus()                    { b.ui.win.Canvas().Focus(b.view) }
+
+// remotePanel is a tab that shows one of another computer, with a line above it
+// while what the user does doesn't get through.
 type remotePanel struct {
 	ui     *UI
 	tab    *TabState
 	root   fyne.CanvasObject
-	view   *termView // nil for what can't be shown
+	body   remoteBody // nil for what can't be shown
+	view   *termView  // of a terminal
 	notice *widget.Label
 	strip  *fyne.Container
 	closed bool
@@ -88,28 +109,41 @@ type remotePanel struct {
 
 func newRemotePanel(u *UI, st *TabState) *remotePanel {
 	p := &remotePanel{ui: u, tab: st}
-	if st.RemoteType != "terminal" {
-		p.root = placeholderBody("Chats and editors can't be opened from another computer yet.\nRun claude or nvim in a terminal instead.")
+	status := func(connected, ended bool, problem string) {
+		u.do(func() { p.showStatus(connected, ended, problem) })
+	}
+	var err error
+	switch st.RemoteType {
+	case "terminal":
+		back := &remoteTerminal{link: st.Remote, tab: st.ID, status: status}
+		if p.view, err = newTermViewOn(u, st.ID, back); err == nil {
+			v := p.view
+			back.size = func() (int, int) {
+				v.mu.Lock()
+				defer v.mu.Unlock()
+				return v.lastCols, v.lastRows
+			}
+			p.body = remoteTermBody{u, v}
+		}
+	case "ide":
+		var ed *idePanel
+		if ed, err = newRemoteEditor(u, st); err == nil {
+			p.body = &remoteEditor{idePanel: ed, status: status}
+		}
+	case "stage":
+		p.body = newRemoteStage(u, st, status)
+	default:
+		p.root = placeholderBody("Chat tabs can't be opened from another computer.\nRun claude in a terminal instead.")
 		return p
 	}
-	back := &remoteTerminal{link: st.Remote, tab: st.ID, status: func(connected, ended bool, problem string) {
-		u.do(func() { p.showStatus(connected, ended, problem) })
-	}}
-	v, err := newTermViewOn(u, st.ID, back)
 	if err != nil {
 		p.root = placeholderBody(err.Error())
 		return p
 	}
-	back.size = func() (int, int) {
-		v.mu.Lock()
-		defer v.mu.Unlock()
-		return v.lastCols, v.lastRows
-	}
-	p.view = v
 	p.notice = widget.NewLabel("Connecting…")
 	p.notice.Truncation = fyne.TextTruncateEllipsis
 	p.strip = container.NewStack(canvas.NewRectangle(theme.Color(theme.ColorNameHover)), p.notice)
-	p.root = container.NewBorder(p.strip, nil, nil, nil, v)
+	p.root = container.NewBorder(p.strip, nil, nil, nil, p.body.Object())
 	return p
 }
 
@@ -138,12 +172,11 @@ func (p *remotePanel) showStatus(connected, ended bool, problem string) {
 }
 
 func (p *remotePanel) Object() fyne.CanvasObject { return p.root }
-func (p *remotePanel) onHide()                   {}
 func (p *remotePanel) persistState()             {}
 
 func (p *remotePanel) onShow() {
-	if p.view != nil {
-		p.view.start(nil)
+	if p.body != nil {
+		p.body.show()
 	}
 	p.tab.mu.Lock()
 	seen := p.tab.Status == StatusDone || p.tab.Status == StatusError
@@ -159,13 +192,19 @@ func (p *remotePanel) onShow() {
 
 func (p *remotePanel) onClose() {
 	p.closed = true
-	if p.view != nil {
-		p.view.close()
+	if p.body != nil {
+		p.body.close()
 	}
 }
 
 func (p *remotePanel) focus() {
-	if p.view != nil {
-		p.ui.win.Canvas().Focus(p.view)
+	if p.body != nil {
+		p.body.focus()
+	}
+}
+
+func (p *remotePanel) onHide() {
+	if p.body != nil {
+		p.body.hide()
 	}
 }

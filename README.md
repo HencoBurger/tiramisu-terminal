@@ -4,7 +4,7 @@
 
 <h1 align="center">Tiramisu</h1>
 
-<p align="center">A pure-Go desktop manager for AI coding sessions — tabbed chat, an embedded terminal, and a Neovim-backed editor.</p>
+<p align="center">A pure-Go desktop manager for AI coding sessions — tabbed terminals that know Claude, and a Neovim-backed editor.</p>
 
 ---
 
@@ -12,8 +12,8 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 
 ## Features
 
-- **Tabbed sessions** — Chat, terminal, and editor tabs side by side, restored across restarts
-- **Two chat backends** — the `claude` CLI, or a native agent runtime over Ollama / OpenRouter (with tool use, sub-agent delegation, plan/brainstorm modes, and context auto-compaction)
+- **Tabbed sessions** — Terminal and editor tabs side by side, restored across restarts
+- **Chat tabs (deprecated)** — new ones can no longer be opened, use `claude` in a terminal; saved ones that have been used still work. They have two backends: the `claude` CLI, or a native agent runtime over Ollama / OpenRouter (with tool use, sub-agent delegation, plan/brainstorm modes, and context auto-compaction)
 - **Embedded terminal** — a real PTY per terminal tab, with best-effort scrollback
 - **Neovim editor** — editor tabs host your own Neovim (file tree + click-to-open, buffer persistence, external-change reload) driven over msgpack-RPC
 - **Activity indicators** — see which sessions are thinking, using tools, done, or errored, plus live token/timing meters. Terminal tabs running the `claude` CLI get the same dot: amber while it works, blue while it waits for your input, green once it has finished, and the tab carries a Claude mark while the CLI runs; the session's row in the drawer and a badge on the drawer button carry it across sessions
@@ -90,7 +90,7 @@ go build -ldflags="-s -w" -o tiramisu .
 ```
 
 On first launch, create a **session** from the session drawer (or click an
-existing one to start it), then add chat / terminal / editor tabs with the `+`
+existing one to start it), then add terminal / editor tabs with the `+`
 button in the tab bar (or `Ctrl+T`). Picking a session closes the drawer; the
 menu button at the left of the tab bar (or `Ctrl+Shift+B`) opens it again, and `Esc` or a
 click beside it closes it. Right-click a session to stop, colour, rename or
@@ -356,7 +356,8 @@ it, and remove it from your Tailscale account.
 ### Using it
 
 - Click a session to open it. **+** next to the computer's name makes a new
-  session there, in a folder you pick there; **+** in the tab bar adds a terminal.
+  session there, in a folder you pick there; **+** in the tab bar adds a terminal
+  or an editor.
 - Closing a tab or session on the laptop only takes it off its screen.
 - A terminal has one size: that of whoever typed last. The other side shows it at
   that size, smaller if it doesn't fit.
@@ -365,8 +366,15 @@ it, and remove it from your Tailscale account.
 - **Websites…** (in the computer's **⋯** menu) makes a port of the main computer
   available on the laptop: add 3000 and open `localhost:3000` in its browser. If
   the laptop uses that port itself, another one is shown.
-- Chats, editors and stages can't be opened from the laptop yet. Run `claude` or
-  `nvim` in a terminal instead. Pasting an image doesn't reach the other computer.
+- An editor is the main computer's own Neovim, with one more screen. Its size, too,
+  is that of whoever used it last. `Ctrl+C` and `Ctrl+V` use the laptop's clipboard.
+  *Run* and the Markdown preview are only on the main computer.
+- A stage can be watched, taken over and handed back. On a slow connection you get
+  fewer and coarser pictures, and a sharp one once it holds still. Nothing is sent
+  while its tab isn't shown. A screenshot is saved on the laptop. The replay is
+  only on the main computer.
+- Pasting an image doesn't reach the other computer, and chat tabs can't be opened
+  from it.
 
 ### Before you leave
 
@@ -435,7 +443,7 @@ overview, pinned to the dock, and will use the correct icon everywhere.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+T` | New chat tab |
+| `Ctrl+T` | New terminal tab |
 | `Ctrl+Shift+W` | Close tab (Ctrl+W is left to the terminal/nvim pane when focused) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+1-9` | Jump to tab |

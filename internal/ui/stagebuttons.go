@@ -111,7 +111,7 @@ func (p *stagePanel) sizeMenu() *fyne.Menu {
 
 func (p *stagePanel) resize(w, h int) {
 	go func() {
-		err := p.ui.app.StageResize(p.owner, w, h)
+		err := p.src.StageResize(p.owner, w, h)
 		p.ui.do(func() {
 			if err != nil {
 				p.say("Not resized: " + err.Error())
@@ -124,7 +124,7 @@ func (p *stagePanel) resize(w, h int) {
 func (p *stagePanel) takeScreenshot() {
 	p.shot.Disable() // until it is done
 	go func() {
-		path, copied, err := p.ui.app.StageScreenshot(p.owner)
+		path, copied, err := p.src.StageScreenshot(p.owner)
 		p.ui.do(func() {
 			p.shot.Enable()
 			switch {

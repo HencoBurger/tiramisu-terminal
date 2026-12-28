@@ -208,10 +208,10 @@ func (r *remoteView) hide(t *Tab) {
 	r.drop(t)
 }
 
-func (r *remoteView) newTerminal() {
+func (r *remoteView) newTab(typ TabType) {
 	u := r.ui
 	go func() {
-		id, err := r.link.NewTerminal(r.session)
+		id, err := r.link.NewTab(r.session, typ)
 		u.do(func() {
 			if err != nil {
 				dialog.ShowError(err, u.win)
@@ -225,7 +225,8 @@ func (r *remoteView) newTerminal() {
 
 func (r *remoteView) addMenu() []*fyne.MenuItem {
 	return []*fyne.MenuItem{
-		fyne.NewMenuItem("New Terminal on "+r.link.Computer().Name, r.newTerminal),
+		fyne.NewMenuItem("New Terminal on "+r.link.Computer().Name, func() { r.newTab("terminal") }),
+		fyne.NewMenuItem("New Editor on "+r.link.Computer().Name, func() { r.newTab("ide") }),
 		fyne.NewMenuItem("Websites…", func() { r.ui.remotes.showPorts(r.link) }),
 	}
 }
@@ -240,7 +241,7 @@ func (r *remoteView) tabMenu(i int) []*fyne.MenuItem {
 }
 
 // addTab handles a request for a new tab while a session of another computer
-// is on screen: it gets a terminal over there. "" stands for a tab that only
+// is on screen: it is added over there. "" stands for a tab that only
 // makes sense on this computer. It reports whether it did.
 func (r *remoteAccess) addTab(typ TabType) bool {
 	if r == nil || r.ui.remote == nil {
@@ -251,6 +252,6 @@ func (r *remoteAccess) addTab(typ TabType) bool {
 			"This opens a tab of this computer. Go to one of its sessions first.", r.ui.win)
 		return true
 	}
-	r.ui.remote.newTerminal()
+	r.ui.remote.newTab(typ)
 	return true
 }

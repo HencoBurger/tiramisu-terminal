@@ -19,6 +19,8 @@ type NvimClient struct {
 	mu   sync.Mutex
 	v    *nvim.Nvim
 	dead bool
+
+	timeout time.Duration // of a call; 0 is nvimCallTimeout
 }
 
 const nvimCallTimeout = 3 * time.Second
@@ -170,7 +172,11 @@ func (c *NvimClient) call(fn func(*nvim.Nvim) error) error {
 		return fmt.Errorf("nvim client is not connected")
 	}
 	v := c.v
+	timeout := c.timeout
 	c.mu.Unlock()
+	if timeout == 0 {
+		timeout = nvimCallTimeout
+	}
 
 	done := make(chan error, 1)
 	go func() { done <- fn(v) }()
@@ -180,7 +186,7 @@ func (c *NvimClient) call(fn func(*nvim.Nvim) error) error {
 			c.markDead()
 		}
 		return err
-	case <-time.After(nvimCallTimeout):
+	case <-time.After(timeout):
 		c.markDead()
 		return fmt.Errorf("nvim RPC timed out")
 	}

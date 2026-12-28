@@ -356,6 +356,15 @@ type grideditor struct {
 	mouseQ    chan mouseEvent
 	closeOnce sync.Once
 	deliver   func(mouseEvent) // mouseLoop's sink; the nvim call, or a test hook
+
+	typed  []gridKeys // see queueKeys
+	typing bool       // typeLoop is running
+
+	// The nvim may have another screen, on another computer; see
+	// app.NvimShare. notMine: that one is in use and decides on the size.
+	notMine      bool
+	gridW, gridH int  // the model's size, for the UI goroutine
+	far          bool // nvim is on another computer, and so is its clipboard
 }
 
 // mouseEvent is one queued nvim_input_mouse call.
@@ -392,11 +401,48 @@ func (g *grideditor) CreateRenderer() fyne.WidgetRenderer { return widget.NewSim
 // attach wires the nvim connection and starts the UI stream at the current size.
 func (g *grideditor) attach(client *app.NvimClient) {
 	g.mu.Lock()
-	g.client = client
+	g.client, g.notMine = client, false
 	cols, rows := g.lastCols, g.lastRows
 	g.attached = true
 	g.mu.Unlock()
 	_ = client.AttachUI(cols, rows)
+}
+
+// onTurn hears whether this screen or another one is in use from now on.
+func (g *grideditor) onTurn(mine bool) {
+	g.mu.Lock()
+	g.notMine = !mine
+	client, cols, rows := g.client, g.lastCols, g.lastRows
+	g.mu.Unlock()
+	if client == nil {
+		return
+	}
+	if mine {
+		_ = client.ResizeUI(cols, rows)
+	} else {
+		client.YieldSize()
+	}
+}
+
+// use takes the turn when the user does something here.
+func (g *grideditor) use() {
+	g.mu.Lock()
+	client, take := g.client, g.notMine
+	g.notMine = false
+	g.mu.Unlock()
+	if take && client != nil {
+		go client.TakeTurn()
+	}
+}
+
+// onYank puts what was copied in an nvim elsewhere on this clipboard.
+func (g *grideditor) onYank(text string) {
+	g.mu.Lock()
+	mine := !g.notMine
+	g.mu.Unlock()
+	if mine {
+		fyne.Do(func() { fyne.CurrentApp().Clipboard().SetContent(text) })
+	}
 }
 
 func (g *grideditor) currentClient() *app.NvimClient {
@@ -473,6 +519,9 @@ func (g *grideditor) resizeModel(w, h int) {
 		}
 	}
 	g.cells, g.w, g.h = cells, w, h
+	g.mu.Lock()
+	g.gridW, g.gridH = w, h
+	g.mu.Unlock()
 }
 
 func (g *grideditor) clearModel() {
@@ -588,11 +637,13 @@ func (g *grideditor) render() {
 	cw, ch := at.cellW, at.cellH
 	// The surface spans the whole widget in device pixels so it maps 1:1; fall
 	// back to the exact grid extent before the first Resize.
-	if devW < g.w*cw {
-		devW = g.w * cw
-	}
-	if devH < g.h*ch {
-		devH = g.h * ch
+	scaleMode := canvas.ImageScalePixels
+	if devW <= 0 || devH <= 0 {
+		devW, devH = g.w*cw, g.h*ch
+	} else if over := max(float64(g.w*cw)/float64(devW), float64(g.h*ch)/float64(devH)); over > 1 {
+		// Another screen's size, which is larger: shrink it to fit.
+		devW, devH = max(int(float64(devW)*over), g.w*cw), max(int(float64(devH)*over), g.h*ch)
+		scaleMode = canvas.ImageScaleSmooth
 	}
 	buf := image.NewRGBA(image.Rect(0, 0, devW, devH))
 	pix, stride := buf.Pix, buf.Stride
@@ -614,7 +665,7 @@ func (g *grideditor) render() {
 	fillRect(pix, stride, 0, g.h*ch, g.w*cw, devH, g.defBg)
 
 	fyne.Do(func() {
-		g.img.Image = buf
+		g.img.Image, g.img.ScaleMode = buf, scaleMode
 		g.img.Refresh()
 		g.syncScale()
 	})
@@ -639,9 +690,63 @@ func (g *grideditor) syncScale() {
 // ---- widget: focus, keyboard, shortcuts, mouse ----
 
 func (g *grideditor) send(keys string) {
-	if c := g.currentClient(); c != nil {
-		go c.Input(keys)
+	g.use()
+	g.queueKeys(gridKeys{keys: keys})
+}
+
+// gridKeys is something typed or pasted that nvim hasn't got yet.
+type gridKeys struct{ keys, paste string }
+
+// queueKeys passes keys on in the order they were typed, off the UI goroutine.
+func (g *grideditor) queueKeys(k gridKeys) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.client == nil {
+		return
 	}
+	g.typed = append(g.typed, k)
+	if !g.typing {
+		g.typing = true
+		go g.typeLoop()
+	}
+}
+
+func (g *grideditor) typeLoop() {
+	for {
+		g.mu.Lock()
+		k, n, ok := nextKeys(g.typed)
+		g.typed = g.typed[n:]
+		client := g.client
+		if !ok || client == nil {
+			g.typed, g.typing = nil, false
+			g.mu.Unlock()
+			return
+		}
+		g.mu.Unlock()
+		if k.paste != "" {
+			client.Paste(k.paste)
+		} else {
+			client.Input(k.keys)
+		}
+	}
+}
+
+// nextKeys joins the keys that can be sent at once: each call takes a round
+// trip, which is long to another computer. Ctrl+C goes alone, as nvim drops what
+// came along with an interrupt.
+func nextKeys(typed []gridKeys) (k gridKeys, n int, ok bool) {
+	for _, t := range typed {
+		alone := t.paste != "" || t.keys == "<C-c>"
+		if n > 0 && alone {
+			break
+		}
+		k.keys, k.paste = k.keys+t.keys, t.paste
+		n++
+		if alone {
+			break
+		}
+	}
+	return k, n, n > 0
 }
 
 // Focusable
@@ -667,6 +772,13 @@ func (g *grideditor) TypedShortcut(s fyne.Shortcut) {
 	case "Copy":
 		g.send("<C-c>")
 	case "Paste":
+		if g.far {
+			g.use()
+			if text := fyne.CurrentApp().Clipboard().Content(); text != "" {
+				g.queueKeys(gridKeys{paste: text})
+			}
+			return
+		}
 		g.send("<C-v>")
 	case "Cut":
 		g.send("<C-x>")
@@ -735,6 +847,7 @@ func (g *grideditor) Scrolled(ev *fyne.ScrollEvent) {
 // mouse queues an event for nvim; a full queue drops it rather than stalling
 // the UI goroutine (the worker is only ever behind if nvim is wedged).
 func (g *grideditor) mouse(button, action string, col, row int) {
+	g.use()
 	select {
 	case g.mouseQ <- mouseEvent{button, action, row, col}:
 	default:
@@ -789,6 +902,9 @@ func (g *grideditor) cellAt(pos fyne.Position) (col, row int) {
 	// tracks the requested size even before nvim's grid_resize lands.
 	g.mu.Lock()
 	cols, rows, scale, at := g.lastCols, g.lastRows, g.scale, g.at
+	if g.notMine && g.gridW > 0 {
+		cols, rows = g.gridW, g.gridH
+	}
 	g.mu.Unlock()
 	if at == nil || cols == 0 || rows == 0 || at.cellW == 0 || at.cellH == 0 {
 		return 0, 0
@@ -837,7 +953,7 @@ func (g *grideditor) Resize(size fyne.Size) {
 	g.at, g.scale = at, scale
 	g.devW, g.devH = devW, devH
 	g.lastCols, g.lastRows = cols, rows
-	attached := g.attached
+	attached := g.attached && !g.notMine
 	client := g.client
 	if g.resizeTimer != nil {
 		g.resizeTimer.Stop()

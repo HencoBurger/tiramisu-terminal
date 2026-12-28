@@ -116,7 +116,6 @@ func (tb *tabBar) showAddMenu() {
 		term.ChildMenu = fyne.NewMenu("", sub...)
 	}
 	items := []*fyne.MenuItem{
-		fyne.NewMenuItem("New Chat", func() { u.addTab("chat", "", "") }),
 		term,
 		u.newClaudeMenuItem(),
 		fyne.NewMenuItem("Open Claude Session…", func() { u.showClaudeSessionPicker() }),
@@ -156,8 +155,12 @@ func newTabItem(u *UI, t *Tab, index int, active bool) *tabItem {
 }
 
 func (it *tabItem) typeGlyph() string {
-	switch it.tab.State.Type {
-	case "terminal", remoteTabType:
+	typ := it.tab.State.Type
+	if typ == remoteTabType {
+		typ = it.tab.State.RemoteType
+	}
+	switch typ {
+	case "terminal":
 		return "❯ "
 	case "ide":
 		return "✎ "

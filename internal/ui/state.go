@@ -196,6 +196,11 @@ func tabFromConfig(c app.TabConfig) *TabState {
 	if typ == "" {
 		typ = "chat"
 	}
+	// Chats are deprecated: sessions used to begin with one, and one that was
+	// never used is a terminal now.
+	if typ == "chat" && c.SessionID == "" && (c.Provider == "" || c.Provider == "claude") {
+		typ = "terminal"
+	}
 	return &TabState{
 		ID:            c.ID,
 		Name:          c.Name,

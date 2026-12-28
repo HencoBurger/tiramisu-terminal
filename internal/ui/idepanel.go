@@ -63,6 +63,10 @@ type idePanel struct {
 	bufOpen   map[string]bool
 	activeBuf string
 	viewMode  int // viewCode | viewSplit | viewFull
+
+	// far is set when nvim is on another computer: this is one more screen of
+	// it, and everything else is taken care of there (see remoteeditor.go).
+	far bool
 }
 
 func newIDEPanel(u *UI, st *TabState) *idePanel {
@@ -154,6 +158,9 @@ func (p *idePanel) startEmbed() {
 		p.client = client
 		p.mu.Unlock()
 		p.embed.attach(client)
+		if err := client.ShareSize(p.embed.onTurn); err != nil {
+			debugf("ide %s: share: %v", p.tab.ID, err)
+		}
 
 		// VSCode-like colors, unless the user's config sets a colorscheme.
 		client.ApplyColorscheme(rtp, app.EditorThemeName)
@@ -481,7 +488,9 @@ func (p *idePanel) restartEmbed() {
 		}
 		p.applyViewMode() // rebuild the editor area around the new grid editor
 		p.startEmbed()
-		p.focus()
+		if t := p.ui.activeTab(); t != nil && t.State == p.tab {
+			p.focus() // it may have been restarted from another computer
+		}
 	})
 }
 
@@ -506,6 +515,9 @@ func (p *idePanel) buildToolbar() *fyne.Container {
 	p.codeBtn = widget.NewButtonWithIcon("Code", theme.DocumentCreateIcon(), func() { p.setViewMode(viewCode) })
 	p.splitBtn = widget.NewButtonWithIcon("Split", theme.GridIcon(), func() { p.setViewMode(viewSplit) })
 	p.fullBtn = widget.NewButtonWithIcon("Preview", theme.VisibilityIcon(), func() { p.setViewMode(viewFull) })
+	if p.far { // the scripts and the preview need the files
+		return container.NewHBox(filesBtn, findBtn, openBtn, searchBtn, gotoBtn, helpBtn)
+	}
 	p.styleModeButtons()
 	p.modeBox = container.NewHBox(p.codeBtn, p.splitBtn, p.fullBtn)
 	p.modeBox.Hide() // shown by syncModeUI once an .md buffer is active
@@ -531,7 +543,20 @@ func (p *idePanel) pluginAction(action func(*app.NvimClient)) {
 // aborts on a blocking "ripgrep is a required dependency" prompt, so we ask for
 // the pattern up front and grep with git/grep instead.
 func (p *idePanel) startSearch() {
-	if app.HaveRipgrep() {
+	if p.far {
+		if c := p.currentClient(); c != nil {
+			go func() {
+				have := c.HasRipgrep()
+				p.ui.do(func() { p.search(have) })
+			}()
+		}
+		return
+	}
+	p.search(app.HaveRipgrep())
+}
+
+func (p *idePanel) search(ripgrep bool) {
+	if ripgrep {
 		p.pluginAction((*app.NvimClient).LiveGrep)
 		return
 	}
@@ -587,7 +612,7 @@ func (p *idePanel) promptGotoLine() {
 			return
 		}
 		if c := p.currentClient(); c != nil {
-			_ = c.GotoLine(n)
+			go func() { _ = c.GotoLine(n) }()
 		}
 		p.focus()
 	})

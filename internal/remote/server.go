@@ -31,8 +31,11 @@ type Host interface {
 	OpenTerminal(tab string) (started bool, err error)
 	// CreateSession makes a session with one terminal, without showing it.
 	CreateSession(name, dir string) (id string, err error)
-	// NewTerminal adds a terminal to a session.
-	NewTerminal(session string) (tab string, err error)
+	// NewTab adds a tab to a session: a "terminal" or an "ide".
+	NewTab(session, typ string) (tab string, err error)
+	// Open prepares a tab that isn't a terminal, starting it if need be. serve
+	// then talks to the viewer until the channel is closed.
+	Open(tab string) (serve func(*Channel), err error)
 	// Seen tells that the user has looked at a tab.
 	Seen(tab string)
 }
@@ -365,13 +368,25 @@ func (s *Server) serve(ctx context.Context, raw net.Conn) {
 	case "attach":
 		s.attach(ctx, f, key, req)
 		return
+	case "open":
+		serve, err := s.host.Open(req.Tab)
+		if err != nil {
+			refuse(true, err.Error())
+			return
+		}
+		if f.writeJSON(resp) == nil {
+			ch := newChannel(f)
+			defer ch.Close()
+			serve(ch)
+		}
+		return
 	case "dial":
 		s.dial(f, idle, req.Port)
 		return
 	case "create":
 		resp.ID, err = s.create(req)
 	case "newtab":
-		resp.ID, err = s.host.NewTerminal(req.Session)
+		resp.ID, err = s.host.NewTab(req.Session, req.Type)
 	case "seen":
 		s.host.Seen(req.Tab)
 	case "folders":

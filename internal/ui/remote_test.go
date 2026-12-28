@@ -2,14 +2,21 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"image/png"
+	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"fyne.io/fyne/v2"
+
 	"tiramisu/internal/app"
 	"tiramisu/internal/remote"
+	"tiramisu/internal/stage"
 )
 
 // newPairForTest builds two windows, a main computer with the named sessions
@@ -199,13 +206,15 @@ func TestRemoteSession(t *testing.T) {
 // that isn't a terminal says so.
 func TestRemoteTabsFollow(t *testing.T) {
 	home, laptop, ids := newPairForTest(t, "api")
-	home.selectSession(ids["api"]) // has a chat
+	home.selectSession(ids["api"])
+	home.addTab("chat", "", "")
+	home.doCloseTab(home.tabs[0])
 	settle()
 	home.pump()
 	link := laptop.remotes.links[0]
 	term := ""
 	go func() {
-		id, _ := link.NewTerminal(ids["api"])
+		id, _ := link.NewTab(ids["api"], "terminal")
 		home.do(func() { term = id })
 	}()
 	waitFor(t, "a terminal", home, func() bool { return term != "" })
@@ -230,4 +239,208 @@ func TestRemoteTabsFollow(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "deleted", laptop, func() bool { return laptop.session == nil })
+}
+
+// gridText is what an editor shows.
+func gridText(g *grideditor) string {
+	var b strings.Builder
+	for _, row := range g.cells {
+		for _, c := range row {
+			b.WriteRune(c.r)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func gridSize(g *grideditor) (int, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.gridW, g.gridH
+}
+
+// An editor opened from the laptop is the main computer's nvim, at the size of
+// whoever uses it.
+func TestRemoteEditor(t *testing.T) {
+	if _, err := exec.LookPath("nvim"); err != nil {
+		t.Skip("no nvim")
+	}
+	home, laptop, _ := newPairForTest(t)
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("DISPLAY", "") // leave the user's clipboard alone
+	t.Setenv("WAYLAND_DISPLAY", "")
+	link := laptop.remotes.links[0]
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("first line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := link.CreateSession("code", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	laptop.remotes.open = remoteViewID(link, id)
+	waitFor(t, "opened", laptop, func() bool { return laptop.session != nil })
+	laptop.remote.newTab("ide")
+	waitFor(t, "an editor", laptop, func() bool { return len(laptop.tabs) == 2 && laptop.active == 1 })
+	here := laptop.tabs[1].content.(*remotePanel).body.(*remoteEditor)
+	waitFor(t, "connected", laptop, func() bool { return here.currentClient() != nil })
+	there := home.hostedTab(laptop.tabs[1].State.ID).content.(*idePanel)
+
+	if err := here.currentClient().OpenFile(filepath.Join(dir, "a.txt"), 1); err != nil {
+		t.Fatal(err)
+	}
+	here.embed.TypedRune('O')
+	here.embed.send("from afar<Esc>")
+	waitFor(t, "text on both", laptop, func() bool {
+		return strings.Contains(gridText(here.embed), "from afar") && strings.Contains(gridText(there.embed), "from afar")
+	})
+	wide := func(g *grideditor) bool {
+		g.mu.Lock()
+		cols, rows := g.lastCols, g.lastRows
+		g.mu.Unlock()
+		w, h := gridSize(g)
+		return w == cols && h == rows
+	}
+	waitFor(t, "the laptop's size", laptop, func() bool { return wide(here.embed) })
+
+	// Copying there arrives on this clipboard, and this one is pasted there.
+	here.currentClient().Input("V")
+	time.Sleep(100 * time.Millisecond) // sent at once, Ctrl+C would interrupt
+	here.embed.TypedShortcut(&fyne.ShortcutCopy{})
+	waitFor(t, "clipboard", laptop, func() bool { return fyne.CurrentApp().Clipboard().Content() == "from afar\n" })
+	fyne.CurrentApp().Clipboard().SetContent("pasted here")
+	here.embed.TypedShortcut(&fyne.ShortcutPaste{})
+	waitFor(t, "paste", laptop, func() bool { return strings.Contains(gridText(there.embed), "pasted here") })
+
+	// Keys arrive in the order they were typed, however fast.
+	fast := strings.Repeat("abcdefghijklmnopqrstuvwxyz", 4)
+	here.embed.TypedKey(&fyne.KeyEvent{Name: fyne.KeyEscape})
+	for _, r := range "o" + fast {
+		here.embed.TypedRune(r)
+	}
+	waitFor(t, "keys in order", laptop, func() bool {
+		return strings.Contains(strings.ReplaceAll(gridText(there.embed), "\n", ""), fast[:60])
+	})
+
+	// Using it at home takes the size back; so does the laptop's leaving.
+	there.embed.Resize(fyne.NewSize(500, 300))
+	there.embed.send("<Esc>")
+	waitFor(t, "home's size", laptop, func() bool { return wide(there.embed) && !wide(here.embed) })
+	here.embed.send("<Esc>")
+	waitFor(t, "the laptop's size again", laptop, func() bool { return wide(here.embed) && !wide(there.embed) })
+	laptop.closeTab(1)
+	waitFor(t, "home's size after leaving", laptop, func() bool { return wide(there.embed) })
+	if there.currentClient() == nil {
+		t.Error("closing the tab on the laptop ended the editor")
+	}
+
+	// :q there is no dead end here.
+	laptop.selectSession(laptop.session.ID)
+	waitFor(t, "back", laptop, func() bool { return len(laptop.tabs) == 2 })
+	laptop.setActive(1)
+	here = laptop.tabs[1].content.(*remotePanel).body.(*remoteEditor)
+	waitFor(t, "connected again", laptop, func() bool { return here.currentClient() != nil })
+	old := there.currentClient()
+	here.embed.send(":qa!<CR>")
+	waitFor(t, "a new nvim", laptop, func() bool {
+		c := there.currentClient()
+		return c != nil && c != old && here.currentClient() != nil && wide(here.embed)
+	})
+	laptop.stopSession(laptop.sessionView)
+	home.stopSession(home.viewFor(id))
+}
+
+// A stage can be watched and used from the laptop.
+func TestRemoteStage(t *testing.T) {
+	for _, bin := range []string{"Xvfb", "xmessage"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip("no " + bin)
+		}
+	}
+	home, laptop, ids := newPairForTest(t, "app")
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("DISPLAY", "")
+	link := laptop.remotes.links[0]
+	home.selectSession(ids["app"])
+	settle()
+	home.pump()
+	owner := home.tabs[0].State.ID
+	sock := strings.TrimPrefix(home.app.StageEnv(owner)[0], stage.SockEnv+"=")
+	open := func(command string) {
+		t.Helper()
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		args, _ := json.Marshal(map[string]string{"command": command})
+		_ = json.NewEncoder(c).Encode(stage.Request{Owner: owner, Tool: "stage_open", Args: args, Env: os.Environ(), Dir: t.TempDir()})
+		var rep stage.Reply
+		if err := json.NewDecoder(c).Decode(&rep); err != nil || rep.Error != "" {
+			t.Fatal(err, rep.Error)
+		}
+	}
+	open("xmessage -default okay -center hello")
+	t.Cleanup(func() { home.app.StageClose(owner) })
+	home.showStageTab(owner)
+	waitFor(t, "its tab", laptop, func() bool {
+		_, s := laptop.remotes.find(remoteViewID(link, ids["app"]))
+		return len(s.Tabs) == 2 && s.Tabs[1].Type == "stage"
+	})
+	laptop.selectSession(remoteViewID(link, ids["app"]))
+	laptop.setActive(1)
+	r := laptop.tabs[1].content.(*remotePanel).body.(*remoteStage)
+	waitFor(t, "a picture", laptop, func() bool { return r.screen.img.Image != nil && r.shown != nil })
+	if b := r.screen.img.Image.Bounds(); b.Dx() != 1280 || b.Dy() != 800 {
+		t.Errorf("the picture is %v", b)
+	}
+
+	if err := r.src.StageInput("", stage.Input{Kind: stage.InputKey, Keys: "return"}); err != nil {
+		t.Fatal(err)
+	}
+	r.takeOrHandBack()
+	waitFor(t, "control", laptop, func() bool { return r.control.Taken && home.app.StageControl(owner).Taken })
+	if home.app.Stage(owner) == nil {
+		t.Fatal("a key got through before the user took over")
+	}
+	r.resize(800, 600)
+	waitFor(t, "another size", laptop, func() bool {
+		img := r.screen.img.Image
+		return img != nil && img.Bounds().Dx() == 800 && r.screen.w == 800
+	})
+	if path := os.Getenv("TIRAMISU_TEST_SHOT"); path != "" {
+		saveShot(t, laptop, path)
+	}
+	r.takeOrHandBack()
+	waitFor(t, "handed back", laptop, func() bool { return !r.control.Taken && !home.app.StageControl(owner).Taken && !r.take.Disabled() })
+
+	// Off screen, nothing is sent.
+	laptop.setActive(0)
+	waitFor(t, "disconnected", laptop, func() bool { r.src.mu.Lock(); defer r.src.mu.Unlock(); return r.src.ch == nil })
+	laptop.setActive(1)
+	waitFor(t, "connected", laptop, func() bool { r.src.mu.Lock(); defer r.src.mu.Unlock(); return r.src.ch != nil })
+	r.takeOrHandBack()
+	waitFor(t, "control again", laptop, func() bool { return r.control.Taken })
+	r.screen.push(stage.Input{Kind: stage.InputDown, X: 631, Y: 412, Button: "left"}) // okay, which ends the app
+	r.screen.push(stage.Input{Kind: stage.InputUp, X: 631, Y: 412})
+	waitFor(t, "the click", laptop, func() bool { return !strings.Contains(home.app.Stage(owner).Status(), "is running") })
+	r.stop.OnTapped()
+	waitFor(t, "the end", laptop, func() bool { return home.app.Stage(owner) == nil && r.shown == nil })
+	laptop.stopSession(laptop.sessionView)
+	home.stopSession(home.sessionView)
+}
+
+// A saved chat that was never used is a terminal; one with a conversation stays.
+func TestChatsAreDeprecated(t *testing.T) {
+	for want, c := range map[string]app.TabConfig{
+		"terminal": {ID: "a"},
+		"chat":     {ID: "b", SessionID: "s"},
+	} {
+		if got := tabFromConfig(c).Type; got != want {
+			t.Errorf("%+v is a %s", c, got)
+		}
+	}
+	if got := tabFromConfig(app.TabConfig{ID: "c", Provider: "ollama"}).Type; got != "chat" {
+		t.Error("a chat with a history of its own became a " + got)
+	}
 }

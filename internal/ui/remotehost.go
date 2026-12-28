@@ -63,9 +63,6 @@ func sharedTabs(t *Tab) []remote.Tab {
 	tab := remote.Tab{ID: st.ID, Name: st.Name, Type: st.Type, Status: st.Status,
 		Claude: st.ClaudeLive, Idle: st.ShellIdle || st.Dormant, Stopped: st.Stopped}
 	st.mu.Unlock()
-	if tab.Type == "stage" {
-		return nil
-	}
 	out := []remote.Tab{tab}
 	if p, ok := t.content.(*terminalPanel); ok {
 		p.mu.Lock()
@@ -114,33 +111,55 @@ func (u *UI) startOffScreen(want func(app.WindowSession) bool) *sessionView {
 	return nil
 }
 
+// runningTab finds a tab, and starts it and its session if they aren't running.
+// UI goroutine.
+func (u *UI) runningTab(id string) (tab *Tab, started bool) {
+	if tab = u.hostedTab(id); tab == nil {
+		u.startOffScreen(func(ws app.WindowSession) bool {
+			for _, c := range ws.Tabs {
+				if c.ID == id {
+					return true
+				}
+			}
+			return false
+		})
+		tab = u.hostedTab(id)
+	}
+	if tab != nil && tab.State.Stopped {
+		started = true
+		u.startTab(tab)
+	}
+	return tab, started
+}
+
+func (h remoteHost) Open(id string) (serve func(*remote.Channel), err error) {
+	u := h.ui
+	var content TabContent
+	owner := ""
+	u.doAndWait(func() {
+		if tab, _ := u.runningTab(id); tab != nil {
+			content, owner = tab.content, tab.State.StageOwner
+		}
+	})
+	switch p := content.(type) {
+	case *idePanel:
+		return h.serveEditor(p)
+	case *stagePanel:
+		return h.serveStage(owner), nil
+	case nil:
+		return nil, errTabGone
+	}
+	return nil, errors.New("This tab can't be opened from another computer.")
+}
+
 func (h remoteHost) OpenTerminal(id string) (started bool, err error) {
 	u := h.ui
 	u.doAndWait(func() {
 		tabID := paneTab(id)
-		tab := u.hostedTab(tabID)
-		if tab == nil {
-			u.startOffScreen(func(ws app.WindowSession) bool {
-				for _, c := range ws.Tabs {
-					if c.ID == tabID {
-						return true
-					}
-				}
-				return false
-			})
-			tab = u.hostedTab(tabID)
-		}
-		if tab == nil {
+		var tab *Tab
+		if tab, started = u.runningTab(tabID); tab == nil {
 			err = errTabGone
 			return
-		}
-		if tab.State.Type != "terminal" {
-			err = errors.New("Only terminals can be opened from another computer.")
-			return
-		}
-		if tab.State.Stopped {
-			started = true
-			u.startTab(tab)
 		}
 		p, ok := tab.content.(*terminalPanel)
 		if !ok {
@@ -178,7 +197,7 @@ func newTerminalConfig(n int, dir string) app.TabConfig {
 	return app.TabConfig{ID: generateTabID(n), Name: "Tab " + itoa(n), WorkDir: dir, Type: "terminal"}
 }
 
-func (h remoteHost) NewTerminal(session string) (id string, err error) {
+func (h remoteHost) NewTab(session, typ string) (id string, err error) {
 	u := h.ui
 	u.doAndWait(func() {
 		v := u.startOffScreen(func(ws app.WindowSession) bool { return ws.ID == session })
@@ -187,7 +206,11 @@ func (h remoteHost) NewTerminal(session string) (id string, err error) {
 			return
 		}
 		v.tabCounter++
-		id = u.mountTabIn(v, tabFromConfig(newTerminalConfig(v.tabCounter, v.session.DefaultWorkDir))).State.ID
+		c := newTerminalConfig(v.tabCounter, v.session.DefaultWorkDir)
+		if typ == "ide" {
+			c.Type = typ
+		}
+		id = u.mountTabIn(v, tabFromConfig(c)).State.ID
 	})
 	return id, err
 }
