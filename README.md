@@ -33,9 +33,24 @@ Tiramisu runs and manages multiple AI coding sessions side by side. Each session
 - **Editor control:** [neovim/go-client](https://github.com/neovim/go-client) over msgpack-RPC
 - **Chat integration:** the `claude` CLI (`--output-format stream-json`) or provider HTTP APIs
 
+## Installing
+
+On Ubuntu, Linux Mint and other Debian-based systems, from the repo root:
+
+```bash
+./install.sh
+```
+
+It installs the missing packages (asking for your password), downloads Go if yours
+is missing or too old, builds Tiramisu, and adds it to `~/.local/bin` and the
+applications menu. Run it again after `git pull` to update. `./install.sh --help`
+lists the options, including `--uninstall`.
+
+To do it by hand, follow the next sections.
+
 ## Prerequisites
 
-- [Go](https://go.dev/) 1.23+ (cgo enabled — Fyne needs a C toolchain)
+- [Go](https://go.dev/) 1.24.2+ (cgo enabled — Fyne needs a C toolchain)
 - [Neovim](https://neovim.io/) 0.9+ on `PATH` (only for editor tabs)
 - [Claude CLI](https://docs.anthropic.com/en/docs/claude-cli) installed and authenticated (only for the Claude backend)
 - Linux build dependencies for Fyne/OpenGL:
