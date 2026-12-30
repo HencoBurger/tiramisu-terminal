@@ -560,7 +560,13 @@ func (v *termView) TypedShortcut(s fyne.Shortcut) {
 		// With text selected Ctrl+C copies (the VS Code / Windows Terminal
 		// rule); otherwise it interrupts. Sending 0x03 regardless cancelled
 		// whatever was running — e.g. a Claude CLI request — on every copy.
-		if !v.copyActiveSelection() {
+		// Ctrl+Insert (Secondary) only ever copies: it has no meaning as a
+		// control byte, and key remappers send it for a Mac-style Cmd+C.
+		copied := v.copyActiveSelection()
+		if c, ok := s.(*fyne.ShortcutCopy); ok && c.Secondary {
+			return
+		}
+		if !copied {
 			v.write([]byte{0x03})
 		}
 	case "Cut":

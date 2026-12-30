@@ -278,6 +278,35 @@ func TestCtrlCWithSelectionCopiesWithoutInterrupt(t *testing.T) {
 	}
 }
 
+// Ctrl+Insert reaches the terminal as a Secondary copy. A Mac-style Cmd+C is
+// sent as it, and must not interrupt when nothing is selected.
+func TestCtrlInsertCopiesAndNeverInterrupts(t *testing.T) {
+	a := test.NewApp()
+	a.Clipboard().SetContent("before")
+
+	v := newTestView()
+	v.renderScheduled = true // no widget or atlas here: keep scheduleRender from rendering
+	var sent [][]byte
+	v.sendPTY = func(b []byte) { sent = append(sent, append([]byte{}, b...)) }
+	v.emWrite([]byte("hello world"))
+	ctrlInsert := &fyne.ShortcutCopy{Secondary: true}
+
+	v.TypedShortcut(ctrlInsert)
+	if got := a.Clipboard().Content(); got != "before" {
+		t.Fatalf("Ctrl+Insert without a selection set the clipboard to %q", got)
+	}
+
+	v.selActive = true
+	v.selAnchor, v.selHead = cellPos{0, 0}, cellPos{4, 0}
+	v.TypedShortcut(ctrlInsert)
+	if got := a.Clipboard().Content(); got != "hello" {
+		t.Fatalf("clipboard = %q, want \"hello\"", got)
+	}
+	if len(sent) != 0 {
+		t.Fatalf("Ctrl+Insert sent %q to the program, want nothing", sent)
+	}
+}
+
 // Fyne reports Ctrl+Shift+C/V as custom shortcuts; they used to fall through to
 // the Ctrl+<letter> control bytes, so Ctrl+Shift+C interrupted too.
 func TestCtrlShiftClipboardKeys(t *testing.T) {
